@@ -1,160 +1,260 @@
-ComfyUI-ImageSequencer
+\# 🎞️ ComfyUI ImageSequencer
+
+
+
+!\[Version](https://img.shields.io/badge/version-1.0.0--beta-blue)
+
+!\[License](https://img.shields.io/badge/license-MIT-green)
+
+!\[ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
+
+!\[Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
+
+!\[Status](https://img.shields.io/badge/status-private%20WIP-red)
+
+
+
+<p align="center">
+
+&#x20; <img src="assets/panel\_preview.png" alt="Image Sequencer Panel Preview"><br>
+
+&#x20; <sub><i>Four-row DOM panel: status bar, directory row, navigation row, and dual thumbnails.</i></sub>
+
+</p>
+
+
+
+> \*\*Private Project — Currently in Development\*\*
+
+> This repository is private and under active development. APIs, node structures, and file persistence formats may change without notice. Do not use in production until the first stable release.
+
+
 
 A lightweight image sequence processing engine for ComfyUI. Scans a folder, sorts images naturally, and loads them one by one. Supports graceful stop with progress persistence, so you can resume from where you left off.
 
 
 
-Features
+\---
 
-Scan a directory, natural sort, load images one by one
 
 
+\## 📌 Where to Find It
 
-4 outputs: IMAGE / MASK / FILENAME / TOTAL
+Right-click the canvas → \*\*image/sequencer\*\*, or search \*\*`Image Sequencer`\*\*.
 
 
 
-5 widgets: directory / index / sort\_order / file\_types / include\_subdirs
+\---
 
 
 
-Four-row DOM panel: status bar, directory row, navigation row, thumbnail row
+\## ✨ Features
 
 
 
-localStorage snapshot: graceful stop + resume on next open
+\* 📂 \*\*Folder Scanning\*\*: Scans a directory, natural sort, loads images one by one.
 
+\* 🖼️ \*\*Dual Thumbnails\*\*: Preview current and next images directly in the node.
 
+\* 💾 \*\*Progress Persistence\*\*: Automatically saves your position in `localStorage`.
 
-Continue / Restart buttons for recovery
+\* ⏸️ \*\*Graceful Stop\*\*: Stop waits for the current image to finish before halting. (V2)
 
+\* 📊 \*\*Batch Ready\*\*: `TOTAL` output can connect directly to Batch Image Timer.
 
+\* 🎭 \*\*Alpha Channel Support\*\*: `MASK` output follows ComfyUI's official LoadImage spec.
 
-MASK follows ComfyUI official LoadImage spec (alpha channel, or 64x64 zero tensor if absent)
 
 
+\---
 
-TOTAL output can connect directly to Batch Image Timer
 
 
+\## 🚀 Usage \& Interactions
 
-Installation
 
-Clone or copy this folder into ComfyUI/custom\_nodes/
 
+1\. Add \*\*Image Sequencer\*\* to your graph.
 
+2\. Click \*\*Browse\*\* to pick a folder, or type the path into the `directory` widget.
 
-Restart ComfyUI
+3\. Use \*\*Prev\*\* / \*\*Next\*\* to navigate without queuing.
 
+4\. Click \*\*Queue all\*\* to start. After execution, `index` automatically advances.
 
+5\. \*(V2)\* Click \*\*Stop\*\* to gracefully stop after the current image finishes.
 
-Find the node under image/sequencer → Image Sequencer (folder)
 
 
+The DOM panel has \*\*four zones\*\*:
 
-No extra dependencies beyond ComfyUI's own (PIL, numpy, torch).
 
 
+| Zone | Interaction |
 
-Usage
+|---|---|
 
-Drag the node onto the canvas
+| \*\*1. Status Bar\*\* | Displays current state (IDLE / STOPPING / COMPLETED). Includes `Queue all`, `Stop`, `Continue`, `Restart` buttons. |
 
+| \*\*2. Directory Row\*\* | Displays current path. \*\*Browse\*\* opens the directory picker; \*\*Rescan\*\* re-scans the current path. |
 
+| \*\*3. Navigation Row\*\* | \*\*Prev\*\* / \*\*Next\*\* modifies the `index` widget without queuing. Displays current index and filename. |
 
-Click Browse to pick a folder, or type the path into the directory widget
+| \*\*4. Thumbnails\*\* | Visual preview of the current and next images. |
 
 
 
-Use Prev / Next to navigate without queuing
+\---
 
 
 
-Click Queue all to start
+\## 📦 Installation
 
 
 
-Click Stop to gracefully stop after the current image finishes
+> \*\*Note:\*\* This node relies strictly on ComfyUI's native dependencies (`PIL`, `numpy`, `torch`, `aiohttp`). No external Python dependencies or `requirements.txt` are required.
 
 
 
-Screenshots
+\### Manual Installation (Git Clone)
 
-Node layout:
+1\. Navigate to your ComfyUI `custom\_nodes` directory:
 
+&#x20;  ```bash
 
+&#x20;  cd ComfyUI/custom\_nodes
 
-https://assets/node\_preview.png
+&#x20;  ```
 
+2\. Clone this repository:
 
+&#x20;  ```bash
 
-Panel detail:
+&#x20;  git clone https://github.com/hermankwan/ComfyUI-ImageSequencer
 
+&#x20;  ```
 
+3\. Restart your ComfyUI instance.
 
-https://assets/panel\_preview.png
 
 
+\---
 
-Replace these images with actual screenshots once V1 is verified.
 
 
+\## 📋 Node Parameters
 
-Example Workflows
 
-Sample workflows are in the workflows/ folder. To use:
 
+| Parameter | Type | Default | Description |
 
+| :--- | :--- | :--- | :--- |
 
-Download the .json file
+| `directory` | STRING | `""` | Folder path. Can be typed or set via Browse. |
 
+| `index` | INT | `0` | Current index. Modified by Prev/Next. |
 
+| `sort\_order` | COMBO | `natural` | Sorting method: `natural`, `mtime`, `name`, `size`. |
 
-In ComfyUI, Workflow → Open and select the file
+| `file\_types` | COMBO | `all` | Filter: `all`, `png`, `jpg`, `webp`, `bmp`, `gif`, `tiff`. |
 
+| `include\_subdirs` | BOOLEAN | `False` | Whether to recurse into subdirectories. |
 
 
-Available examples:
 
+\---
 
 
-workflows/basic\_example.json — minimal setup: Image Sequencer → Save Image
 
+\## 🔌 Outputs
 
 
-Outputs
 
-Name	Type	Description
+| Output | Type | Description |
 
-IMAGE	IMAGE	Current image tensor
+| :--- | :--- | :--- |
 
-MASK	MASK	Alpha channel (or 64x64 zero tensor if no alpha)
+| `IMAGE` | IMAGE | Current image tensor. |
 
-FILENAME	STRING	Current filename (with extension, no path)
+| `MASK` | MASK | Alpha channel (or 64x64 zero tensor if no alpha). |
 
-TOTAL	INT	Total image count in the folder
+| `FILENAME` | STRING | Current filename (with extension, no path). |
 
-Widgets
+| `TOTAL` | INT | Total image count in the folder. |
 
-Name	Type	Default	Description
 
-directory	STRING	""	Folder path. Can be typed or set via Browse
 
-index	INT	0	Current index. Modified by Prev/Next
+\---
 
-sort\_order	COMBO	natural	natural / mtime / name / size
 
-file\_types	COMBO	all	all / png / jpg / webp / bmp / gif / tiff
 
-include\_subdirs	BOOLEAN	False	Whether to recurse into subdirectories
+\## 💡 How It Works
 
-Architecture
 
-See docs/ARCHITECTURE.md for full contract details.
 
+\### Architecture \& Persistence
 
+See `docs/ARCHITECTURE.md` for the full technical contract (states, events, persistence schema, route contracts).
 
-License
 
-See LICENSE.
+
+\* \*\*Frontend-driven auto-queue\*\*: Python node has no cross-execution state.
+
+\* \*\*localStorage persistence\*\*: `ISeq.lastDir`, `ISeq.progress.<workflowId>.<nodeId>`
+
+\* \*\*Four-state memory machine\*\*: `IDLE` / `AUTO\_RUNNING` / `STOPPING` / `ABORTED`
+
+\* \*\*Three-state persistence\*\*: `IDLE` / `STOPPED` / `COMPLETED`
+
+
+
+\### Graceful Stop \& Resume
+
+When you click \*\*Stop\*\* (V2), the node finishes processing the current image before halting. The snapshot is saved with `status: "STOPPED"` and the next index. On next load, the UI displays a recovery banner: `⏸ 上次停在第 N / total 张`.
+
+
+
+\---
+
+
+
+\## ⚠️ Known Limitations (V1)
+
+
+
+\* \*\*Auto-queue is not yet active\*\*: V1 `Queue all` executes the workflow exactly once per click. Continuous execution arrives in V2.
+
+\* \*\*Stop button is hidden in V1\*\*: Since there is no continuous run yet, the `STOPPING` state is structurally present but not triggerable.
+
+\* \*\*localStorage tied to browser\*\*: Progress is lost if you switch browsers or clear cache. This is accepted for V1.
+
+
+
+\---
+
+
+
+\## 📋 Changelog
+
+
+
+\### v1.0.0-beta (Current)
+
+\* \*\*Initial V1 Release\*\*: Folder scan, natural sort, subdirectory recursion, dual thumbnails, navigation, localStorage snapshot, and recovery UI.
+
+\* \*\*Python Backend\*\*: `/iseq/list`, `/iseq/browse`, `/iseq/thumb` routes.
+
+\* \*\*Frontend Modules\*\*: `state.js`, `api.js`, `dom.js`, `timer.js`, `queue.js` (empty shells).
+
+
+
+\---
+
+
+
+\## 📄 License
+
+
+
+This project is licensed under the MIT License - see the \[LICENSE](LICENSE) file for details.
 
