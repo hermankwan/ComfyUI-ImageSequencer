@@ -2,12 +2,8 @@
 ComfyUI-ImageSequencer — 图片处理模块
 
 职责边界：
-- ImageScanner / ImageSorter / ImageValidator / ImageLoader 四个类
+- ImageScanner / ImageSorter / ImageValidator / ImageLoader
 - 只依赖 models.py 和 utils/helpers.py
-- 不依赖 ComfyUI 内部 API（PromptServer 等）
-- 不依赖 nodes/ 或 routes/
-
-物理上合并为一个文件，逻辑上四个类职责独立。
 """
 
 from __future__ import annotations
@@ -25,6 +21,7 @@ from ..modules.models import (
     MASK_FALLBACK_SIZE,
     ImageItem,
     ScanResult,
+    SourceInput,
 )
 from ..utils.helpers import is_supported_ext, natural_sort_key, normalize_dir
 
@@ -63,7 +60,7 @@ class ImageScanner:
                         ImageItem(
                             name=fn,
                             path=full,
-                            rel_path=os.path.relpath(full, d),  # 计算相对路径
+                            rel_path=os.path.relpath(full, d),
                             mtime=st.st_mtime,
                             size=st.st_size,
                             ext=os.path.splitext(fn)[1].lower(),
@@ -87,7 +84,7 @@ class ImageScanner:
                     ImageItem(
                         name=entry.name,
                         path=entry.path,
-                        rel_path=entry.name,  # 单层情况下，相对路径就是文件名
+                        rel_path=entry.name,
                         mtime=st.st_mtime,
                         size=st.st_size,
                         ext=os.path.splitext(entry.name)[1].lower(),
@@ -108,7 +105,6 @@ class ImageSorter:
     def sort(items: Iterable[ImageItem], order: str = "natural") -> list[ImageItem]:
         lst = list(items)
         if order == "natural":
-            # 自然排序按 (相对路径或文件名) —— 递归时用 path 保证层级稳定
             lst.sort(key=lambda it: [natural_sort_key(it.path)])
         elif order == "name":
             lst.sort(key=lambda it: it.name.lower())
@@ -117,7 +113,6 @@ class ImageSorter:
         elif order == "size":
             lst.sort(key=lambda it: (it.size, it.name.lower()))
         else:
-            # 未知 order 退回自然排序，不抛异常（前端 COMBO 已约束）
             lst.sort(key=lambda it: [natural_sort_key(it.path)])
         return lst
 
@@ -127,7 +122,7 @@ class ImageSorter:
 # ────────────────────────────────────────────────────────────────
 
 class ImageValidator:
-    """校验图片可用性。只做轻量检查，不做完整解码。"""
+    """校验图片可用性。"""
 
     @staticmethod
     def exists(path: str) -> bool:
@@ -139,7 +134,7 @@ class ImageValidator:
             return False
         try:
             with Image.open(path) as im:
-                im.verify()          # 轻量校验，不解码像素
+                im.verify()
             return True
         except Exception:
             return False
@@ -161,9 +156,8 @@ class ImageLoader:
             im = ImageOps.exif_transpose(im)
             rgb = im.convert("RGB")
             arr = np.asarray(rgb).astype(np.float32) / 255.0
-            image_tensor = torch.from_numpy(arr)[None, ...]  # [1, H, W, 3]
+            image_tensor = torch.from_numpy(arr)[None, ...]
 
-            # MASK：遵循 ComfyUI 官方 LoadImage 规范
             if "A" in im.getbands():
                 alpha = np.asarray(im.getchannel("A")).astype(np.float32) / 255.0
                 mask = 1.0 - torch.from_numpy(alpha)
@@ -174,23 +168,74 @@ class ImageLoader:
 
 
 # ────────────────────────────────────────────────────────────────
-# 便捷函数（供节点和路由调用，避免层层 .静态方法）
+# V2 新增：统一 SourceInput 解析
 # ────────────────────────────────────────────────────────────────
 
-def scan_and_sort(
-    directory: str,
+def process_source(
+    source: SourceInput,
     file_types: str = "all",
     include_subdirs: bool = False,
     sort_order: str = "natural",
 ) -> ScanResult:
-    """扫描 + 排序一步到位。返回的 ScanResult.files 已排序。"""
-    result = ImageScanner.scan(directory, file_types, include_subdirs)
+    """
+    核心入口：根据前端传来的 SourceInput 返回排好序的 ScanResult。
+    - 如果 files 列表有值，直接将这些文件转成 ImageItem。
+    - 如果 files 为空，则走传统的目录扫描逻辑。
+    """
+    items: list[ImageItem] = []
+    root_dir = normalize_dir(source.base_dir)
+
+    # 场景 A：前端传入了具体的文件列表（多选/拖拽）
+    if source.files:
+        exts = FILE_TYPE_MAP.get(file_types, IMAGE_EXTS)
+        for f_path in source.files:
+            f_path = os.path.abspath(os.path.expanduser(f_path))
+            if not os.path.isfile(f_path):
+                continue
+            if not is_supported_ext(f_path, exts):
+                continue
+            try:
+                st = os.stat(f_path)
+            except OSError:
+                continue
+            
+            # 计算相对路径用于前端展示
+            if root_dir and f_path.startswith(root_dir):
+                rel_path = os.path.relpath(f_path, root_dir)
+            else:
+                rel_path = os.path.basename(f_path)
+                
+            items.append(
+                ImageItem(
+                    name=os.path.basename(f_path),
+                    path=f_path,
+                    rel_path=rel_path,
+                    mtime=st.st_mtime,
+                    size=st.st_size,
+                    ext=os.path.splitext(f_path)[1].lower(),
+                )
+            )
+        
+        if root_dir and os.path.isdir(root_dir):
+            result_dir = root_dir
+        else:
+            result_dir = os.path.dirname(source.files[0]) if source.files else ""
+
+        result = ScanResult(dir=result_dir, total=len(items), files=items)
+        result.files = ImageSorter.sort(result.files, sort_order)
+        return result
+
+    # 场景 B：走传统的目录扫描
+    if not root_dir or not os.path.isdir(root_dir):
+        raise FileNotFoundError(f"目录不存在: {source.base_dir!r}")
+
+    result = ImageScanner.scan(root_dir, file_types, include_subdirs)
     result.files = ImageSorter.sort(result.files, sort_order)
     return result
 
 
 def pick_by_index(files: list[ImageItem], index: int) -> Optional[ImageItem]:
-    """按 index 取 ImageItem；越界返回 None（调用方决定如何处理）。"""
+    """按 index 取 ImageItem；越界返回 None。"""
     if not files:
         return None
     if index < 0 or index >= len(files):
