@@ -1,5 +1,5 @@
-Python
-pycache/
+# Python
+__pycache__/
 *.py[cod]
 *$py.class
 *.so
@@ -9,29 +9,34 @@ dist/
 *.egg-info/
 .eggs/
 
-Virtual environments
+# Virtual environments
 venv/
 .venv/
 env/
 ENV/
 
-IDE
+# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-OS
+# OS
 .DS_Store
 Thumbs.db
 desktop.ini
 
-Logs and temp
+# Logs and temp
 *.log
 *.tmp
 *.bak
 
-Local test data (not tracked)
+# Local test data (not tracked)
 test_images/
 test_output/
+
+# Runtime state and local config files
+loader_sequences.json
+queuer_checkpoints.json
+saver_infofields.json

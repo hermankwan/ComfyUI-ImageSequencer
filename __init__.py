@@ -1,36 +1,62 @@
-from .nodes.loader import NODE_CLASS_MAPPINGS as LOADER_MAPS, NODE_DISPLAY_NAME_MAPPINGS as LOADER_NAMES
-from .nodes.queuer import NODE_CLASS_MAPPINGS as QUEUER_MAPS, NODE_DISPLAY_NAME_MAPPINGS as QUEUER_NAMES
-from .nodes.viewer import NODE_CLASS_MAPPINGS as VIEWER_MAPS, NODE_DISPLAY_NAME_MAPPINGS as VIEWER_NAMES
-from .nodes.timer import NODE_CLASS_MAPPINGS as TIMER_MAPS, NODE_DISPLAY_NAME_MAPPINGS as TIMER_NAMES
-from .nodes.saver import NODE_CLASS_MAPPINGS as SAVER_MAPS, NODE_DISPLAY_NAME_MAPPINGS as SAVER_NAMES
+"""ComfyUI-ImageSequencer package entry point."""
 
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
-
-NODE_CLASS_MAPPINGS.update(LOADER_MAPS)
-NODE_CLASS_MAPPINGS.update(QUEUER_MAPS)
-NODE_CLASS_MAPPINGS.update(VIEWER_MAPS)
-NODE_CLASS_MAPPINGS.update(TIMER_MAPS)
-NODE_CLASS_MAPPINGS.update(SAVER_MAPS)
-
-NODE_DISPLAY_NAME_MAPPINGS.update(LOADER_NAMES)
-NODE_DISPLAY_NAME_MAPPINGS.update(QUEUER_NAMES)
-NODE_DISPLAY_NAME_MAPPINGS.update(VIEWER_NAMES)
-NODE_DISPLAY_NAME_MAPPINGS.update(TIMER_NAMES)
-NODE_DISPLAY_NAME_MAPPINGS.update(SAVER_NAMES)
-
-WEB_DIRECTORY = "./web"
+from __future__ import annotations
 
 import logging
+
+from .nodes.loader import (
+    NODE_CLASS_MAPPINGS as LOADER_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as LOADER_DISPLAY_MAPPINGS,
+)
+from .nodes.queuer import (
+    NODE_CLASS_MAPPINGS as QUEUER_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as QUEUER_DISPLAY_MAPPINGS,
+)
+from .nodes.saver import (
+    NODE_CLASS_MAPPINGS as SAVER_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as SAVER_DISPLAY_MAPPINGS,
+)
+from .nodes.timer import (
+    NODE_CLASS_MAPPINGS as TIMER_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as TIMER_DISPLAY_MAPPINGS,
+)
+from .nodes.viewer import (
+    NODE_CLASS_MAPPINGS as VIEWER_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as VIEWER_DISPLAY_MAPPINGS,
+)
+
 logger = logging.getLogger("ComfyUI-ImageSequencer")
+
+NODE_CLASS_MAPPINGS: dict = {}
+NODE_DISPLAY_NAME_MAPPINGS: dict = {}
+
+for _class_map, _display_map in (
+    (LOADER_CLASS_MAPPINGS, LOADER_DISPLAY_MAPPINGS),
+    (QUEUER_CLASS_MAPPINGS, QUEUER_DISPLAY_MAPPINGS),
+    (VIEWER_CLASS_MAPPINGS, VIEWER_DISPLAY_MAPPINGS),
+    (TIMER_CLASS_MAPPINGS, TIMER_DISPLAY_MAPPINGS),
+    (SAVER_CLASS_MAPPINGS, SAVER_DISPLAY_MAPPINGS),
+):
+    NODE_CLASS_MAPPINGS.update(_class_map)
+    NODE_DISPLAY_NAME_MAPPINGS.update(_display_map)
+
+WEB_DIRECTORY = "web"
+
 try:
     from server import PromptServer
-    if getattr(PromptServer, "instance", None) is not None:
-        from . import routes
-        logger.info("[ImageSequencer] /iseq/* 路由已注册")
-    else:
-        logger.warning("[ImageSequencer] PromptServer.instance 未就绪，路由未注册")
-except ImportError:
-    pass
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
+    if getattr(PromptServer, "instance", None) is not None:
+        from . import routes  # noqa: F401
+        logger.info("[ImageSequencer] HTTP routes registered.")
+    else:
+        logger.warning(
+            "[ImageSequencer] PromptServer.instance is not ready; HTTP routes were not registered."
+        )
+except ImportError:
+    logger.debug("[ImageSequencer] ComfyUI server module not available during import.")
+
+__all__ = [
+    "NODE_CLASS_MAPPINGS",
+    "NODE_DISPLAY_NAME_MAPPINGS",
+    "WEB_DIRECTORY",
+]

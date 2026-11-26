@@ -1,127 +1,94 @@
 # 🎞️ ComfyUI ImageSequencer
 
-![Version](https://img.shields.io/badge/version-1.0.0--beta-blue)
+![Version](https://img.shields.io/badge/version-0.2.5%20beta-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
 ![Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
-![Status](https://img.shields.io/badge/status-private%20WIP-red)
+![Status](https://img.shields.io/badge/status-beta-yellow)
 
-![Image Sequencer Panel Preview](assets/panel_preview.png)
-*Four-row DOM panel: status bar, directory row, navigation row, and dual thumbnails.*
-
-> **Private Project — Currently in Development**
-> This repository is private and under active development. APIs, node structures, and file persistence formats may change without notice. Do not use in production until the first stable release.
-
-A lightweight image sequence processing engine for ComfyUI. Scans a folder, sorts images naturally, and loads them one by one. Supports graceful stop with progress persistence, so you can resume from where you left off.
+A clean, modular batch image sequence toolkit for ComfyUI. ComfyUI ImageSequencer brings together five dedicated nodes—**Loader**, **Queuer**, **Viewer**, **Timer**, and **Saver**—so you can scan, step through, inspect, time, and save image sequences smoothly within a single workflow.
 
 ---
 
 ## 📌 Where to Find It
-Right-click the canvas → **image/sequencer**, or search **`Image Sequencer`**.
+
+Right-click on the ComfyUI canvas → **`image/sequencer`**, or search for **`ImageSeq`**.
 
 ---
 
-## ✨ Features
+## ✨ Key Features
 
-* 📂 **Folder Scanning**: Scans a directory, natural sort, loads images one by one.
-* 🖼️ **Dual Thumbnails**: Preview current and next images directly in the node.
-* 💾 **Progress Persistence**: Automatically saves your position in `localStorage`.
-* ⏸️ **Graceful Stop**: Stop waits for the current image to finish before halting. (V2)
-* 📊 **Batch Ready**: `TOTAL` output can connect directly to Batch Image Timer.
-* 🎭 **Alpha Channel Support**: `MASK` output follows ComfyUI's official LoadImage spec.
-
----
-## 📦 Installation
-
-> **Note:** This node relies strictly on ComfyUI's native dependencies (`PIL`, `numpy`, `torch`, `aiohttp`). No external Python dependencies or `requirements.txt` are required.
-
-### Manual Installation (Git Clone)
-1. Navigate to your ComfyUI `custom_nodes` directory:
-   ```bash
-   cd ComfyUI/custom_nodes
-   ```
-2. Clone this repository:
-   ```bash
-   git clone https://github.com/hermankwan/ComfyUI-ImageSequencer
-   ```
-3. Restart your ComfyUI instance.
+* 📂 **ImageSeq Loader**: Scan folders, browse directories, or drag-and-drop images into isolated upload batches, with natural sorting, subfolder recursion, and file-type filtering.
+* 🎛️ **ImageSeq Queuer**: Three-slot equal-priority sequence driver (`1`–`3`) featuring interactive progress scrubbing, step controls (`Prev` / `Next`), `Queue all` / `Stop`, `Hold last` / `Hold next`, checkpoint save/restore, and optional max-side sizing.
+* 🖼️ **ImageSeq Viewer**: Built-in preview stage with `image_a` / `image_b` A/B comparison (`Wipe` & `Toggle`), bottom filmstrip with review flags (`Keep` / `Rework` / `Reject`), and `Follow` / `Locked` view modes.
+* ⏱️ **ImageSeq Timer**: Crisp 7-segment LED readout with `ETA`, `COMPUTE`, and `TOTAL` modes, selectable LED colors, and live progress indicators.
+* 💾 **ImageSeq Saver**: Flexible batch saving with path prefixes, suffixes, filename templates, date overrides, format/quality controls, workflow embedding, conflict modes (`unique` / `overwrite` / `skip`), live parameter-to-panel preview, and customizable display fields.
 
 ---
 
-## 🚀 Usage & Interactions
+## 🚀 Quick Start
 
-1. Add **Image Sequencer** to your graph.
-2. Click **Browse** to pick a folder, or type the path into the `directory` widget.
-3. Use **Prev** / **Next** to navigate without queuing.
-4. Click **Queue all** to start. After execution, `index` automatically advances.
-5. *(V2)* Click **Stop** to gracefully stop after the current image finishes.
+A typical pipeline connects directly from input to output:
 
-The DOM panel has **four zones**:
+`[Loader] → [Queuer] → [Your Processing Nodes] → [Saver] → [Viewer]`  
+*(Place **`Timer`** alongside your queue or processing chain whenever you want live timing feedback.)*
 
-| Zone | Interaction |
-|---|---|
-| **1. Status Bar** | Displays current state (IDLE / STOPPING / COMPLETED). Includes `Queue all`, `Stop`, `Continue`, `Restart` buttons. |
-| **2. Directory Row** | Displays current path. **Browse** opens the directory picker; **Rescan** re-scans the current path. |
-| **3. Navigation Row** | **Prev** / **Next** modifies the `index` widget without queuing. Displays current index and filename. |
-| **4. Thumbnails** | Visual preview of the current and next images. |
+1. **Load your sequence (`ImageSeq Loader`)**: Pick a folder or drag files/folders onto the node. Adjust `include_subfolders`, `file_types`, or `sort_order`, and use `Rescan` or `Clear` whenever needed.
+2. **Drive steps (`ImageSeq Queuer`)**: Wire `FILE_LIST` and/or `IMAGE` outputs into slots `1`–`3`. Step manually with `Prev` / `Next`, scrub the progress bar, hold a frame with `Hold last` / `Hold next`, save a checkpoint when pausing long runs, or run the batch with `Queue all` / `Stop`.
+3. **Inspect results (`ImageSeq Viewer`)**: Connect `image_a`, `image_b`, and `image_path` to review sequence frames, flag candidates on the filmstrip, or compare before-and-after results in A/B mode.
+4. **Save cleanly (`ImageSeq Saver`)**: Connect `images` and `image_path`, set your naming template, format, quality, and overwrite policy, and check the `Image` and `Status` tabs as images are saved.
 
 ---
 
-## 📋 Node Parameters
+## 📋 Nodes at a Glance
 
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `directory` | STRING | `""` | Folder path. Can be typed or set via Browse. |
-| `index` | INT | `0` | Current index. Modified by Prev/Next. |
-| `sort_order` | COMBO | `natural` | Sorting method: `natural`, `mtime`, `name`, `size`. |
-| `file_types` | COMBO | `all` | Filter: `all`, `png`, `jpg`, `webp`, `bmp`, `gif`, `tiff`. |
-| `include_subdirs` | BOOLEAN | `False` | Whether to recurse into subdirectories. |
+### ImageSeq Loader
+* **Controls**: `directory`, `include_subfolders`, `file_types`, `sort_order`, plus `Rescan`, `Clear`, file/folder picking, and drag-and-drop upload.
+* **Outputs**: `DIRECTORY`, `TOTAL`, `FILE_LIST`.
 
----
+### ImageSeq Queuer
+* **Inputs & Controls**: Three slot pairs (`file_list_1` / `image_1` through `file_list_3` / `image_3`), `index`, `delay_sec`, `uniform_max_side`, `target_max_side`, `proportional_only`, plus transport, hold, checkpoint, `Rescan`, and `Reset` actions.
+* **Outputs**: `IMAGE_1`–`3`, `IMAGE_PATH_1`–`3`, `INDEX`, `MAX_TOTAL`.
 
-## 🔌 Outputs
+### ImageSeq Viewer
+* **Inputs**: `image_a`, `image_b`, `image_path`.
+* **Outputs**: `IMAGE` (pass-through).
 
-| Output | Type | Description |
-| :--- | :--- | :--- |
-| `IMAGE` | IMAGE | Current image tensor. |
-| `MASK` | MASK | Alpha channel (or 64x64 zero tensor if no alpha). |
-| `FILENAME` | STRING | Current filename (with extension, no path). |
-| `TOTAL` | INT | Total image count in the folder. |
+### ImageSeq Timer
+* **Inputs & Controls**: `total_images` fallback count, paired with live queue/execution progress tracking and LED display modes/colors.
 
----
-
-## 💡 How It Works
-
-### Architecture & Persistence
-See `docs/ARCHITECTURE.md` for the full technical contract (states, events, persistence schema, route contracts).
-
-* **Frontend-driven auto-queue**: Python node has no cross-execution state.
-* **localStorage persistence**: `ISeq.lastDir`, `ISeq.progress.<workflowId>.<nodeId>`
-* **Four-state memory machine**: `IDLE` / `AUTO_RUNNING` / `STOPPING` / `ABORTED`
-* **Three-state persistence**: `IDLE` / `STOPPED` / `COMPLETED`
-
-### Graceful Stop & Resume
-When you click **Stop** (V2), the node finishes processing the current image before halting. The snapshot is saved with `status: "STOPPED"` and the next index. On next load, the UI displays a recovery banner: `⏸ 上次停在第 N / total 张`.
+### ImageSeq Saver
+* **Inputs & Controls**: `images`, `image_path`, `index`, `counter`, `prefix`, `suffix`, `filename_template`, `date_override`, `format`, `quality`, `save_workflow`, `overwrite_mode`, plus `Image` / `Status` tabs and right-click **Refresh Info Fields Config**.
+* **Outputs**: `IMAGE` (pass-through).
 
 ---
 
-## ⚠️ Known Limitations (V1)
+## ⚙️ Customizing Saver Display Fields
 
-* **Auto-queue is not yet active**: V1 `Queue all` executes the workflow exactly once per click. Continuous execution arrives in V2.
-* **Stop button is hidden in V1**: Since there is no continuous run yet, the `STOPPING` state is structurally present but not triggerable.
-* **localStorage tied to browser**: Progress is lost if you switch browsers or clear cache. This is accepted for V1.
+`ImageSeq Saver` automatically creates and maintains `config/saver_infofields.json` per node when needed without overwriting your manual edits afterward.
+
+* Toggle visible fields using `true` / `false` (or `//` comments) in `config/saver_infofields.json`, with `quality` and `save_workflow` enabled by default alongside core file and batch status fields.
+* Changing parameter controls updates previewable values in the node panel right away, and right-clicking the node → **Refresh Info Fields Config** reloads updated field visibility settings immediately without re-running the workflow.
+* For fuller node-by-node details, see [docs/nodes_guide_en.md](docs/nodes_guide_en.md) and [docs/nodes_guide_cn.md](docs/nodes_guide_cn.md).
 
 ---
 
 ## 📋 Changelog
 
-### v1.0.0-beta (Current)
-* **Initial V1 Release**: Folder scan, natural sort, subdirectory recursion, dual thumbnails, navigation, localStorage snapshot, and recovery UI.
-* **Python Backend**: `/iseq/list`, `/iseq/browse`, `/iseq/thumb` routes.
-* **Frontend Modules**: `state.js`, `api.js`, `dom.js`, `timer.js`, `queue.js` (empty shells).
+### 0.2.5 beta
+* **Saver Live Sync & Field Config**: Added real-time panel updates when adjusting saver parameters, expanded available image/status display fields (with `quality` and `save_workflow` enabled by default), and added right-click **Refresh Info Fields Config** for instant config reloading.
+* **Unified Node Panels & Sizing**: Refined shared upper/lower panel layout and sizing behavior across nodes for cleaner visual consistency.
+* **Queuer & Loader Polish**: Streamlined multi-slot queuing controls, progress scrubbing, and folder/file selection interactions.
+
+### 0.2.2 beta
+* Integrated `Loader`, `Queuer`, `Saver`, and `Viewer` into an end-to-end sequence workflow.
+* Added LED `Timer` display modes (`ETA`, `COMPUTE`, `TOTAL`) and subfolder-aware saving with filename templates.
+
+### 0.1.0 beta
+* Initial sequence loading, natural sorting, previewing, and core backend/frontend scaffolding.
 
 ---
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Released under the [MIT License](LICENSE).

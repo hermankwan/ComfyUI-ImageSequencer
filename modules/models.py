@@ -1,19 +1,23 @@
-"""
-ComfyUI-ImageSequencer — 数据模型与常量
-"""
+"""ComfyUI-ImageSequencer data models and constants."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
-
+from typing import Any, Optional
 
 # ────────────────────────────────────────────────────────────────
-# 常量
+# Constants
 # ────────────────────────────────────────────────────────────────
 
 IMAGE_EXTS: tuple[str, ...] = (
-    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".gif",
+    ".tif",
+    ".tiff",
 )
 
 FILE_TYPE_MAP: dict[str, tuple[str, ...]] = {
@@ -26,7 +30,13 @@ FILE_TYPE_MAP: dict[str, tuple[str, ...]] = {
     "tiff": (".tif", ".tiff"),
 }
 
-SORT_ORDERS: tuple[str, ...] = ("natural", "name", "mtime", "size")
+SORT_ORDERS: tuple[str, ...] = (
+    "natural",
+    "name",
+    "type",
+    "size",
+    "modified_time",
+)
 
 THUMB_MIN: int = 32
 THUMB_MAX: int = 512
@@ -35,20 +45,21 @@ MASK_FALLBACK_SIZE: int = 64
 
 
 # ────────────────────────────────────────────────────────────────
-# 数据模型
+# Data Models
 # ────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class ImageItem:
-    """单个图片文件的元信息。"""
-    name: str               # 文件名（含扩展名，不含路径）
-    path: str               # 绝对路径
-    rel_path: str           # 相对于扫描根目录的相对路径
-    mtime: float            # 修改时间
-    size: int               # 字节数
-    ext: str                # 小写扩展名（含点）
+    """Metadata for a single image file."""
 
-    def to_dict(self) -> dict:
+    name: str
+    path: str
+    rel_path: str
+    mtime: float
+    size: int
+    ext: str
+
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "rel_path": self.rel_path.replace("\\", "/"),
@@ -59,29 +70,31 @@ class ImageItem:
 
 @dataclass
 class ScanResult:
-    """扫描结果。"""
+    """Result of scanning a directory or explicit file list."""
+
     dir: str
     total: int
     files: list[ImageItem] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "ok": True,
             "dir": self.dir,
             "total": self.total,
-            "files": [f.to_dict() for f in self.files],
+            "files": [item.to_dict() for item in self.files],
         }
 
 
 @dataclass
 class BrowseItem:
-    """目录选择器中的一项。"""
+    """Entry item displayed in the directory browser."""
+
     name: str
     is_dir: bool
     mtime: float
     size: int
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "is_dir": self.is_dir,
@@ -91,24 +104,25 @@ class BrowseItem:
 
 
 # ────────────────────────────────────────────────────────────────
-# V2 新增：前端传入的显式文件列表模型
+# Source Input Model (V2)
 # ────────────────────────────────────────────────────────────────
 
 @dataclass
 class SourceInput:
-    """
-    统一的数据输入模型。
-    当用户通过“选目录”触发时，base_dir 有值，files 为空。
-    当用户通过“多选/拖拽”触发时，base_dir 为空（或作为根），files 里存满绝对路径。
-    """
+    """Unified input model for directory scans or explicit file lists."""
+
     base_dir: str = ""
     files: list[str] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, data: dict) -> "SourceInput":
-        if not data:
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> "SourceInput":
+        if not isinstance(data, dict):
             return cls()
-        return cls(
-            base_dir=data.get("base_dir", ""),
-            files=data.get("files", []),
-        )
+
+        raw_dir = data.get("base_dir", "")
+        base_dir = raw_dir if isinstance(raw_dir, str) else ""
+
+        raw_files = data.get("files", [])
+        files = [f for f in raw_files if isinstance(f, str) and f] if isinstance(raw_files, list) else []
+
+        return cls(base_dir=base_dir, files=files)

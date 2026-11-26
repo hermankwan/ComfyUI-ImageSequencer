@@ -1,15 +1,18 @@
-"""
-ImageSeqTimer — 批处理计时器节点
-"""
+"""ImageSeqTimer — batch execution timer node."""
+
+from __future__ import annotations
 
 from typing import Any
 
 
 class ImageSeqTimer:
+    """Monitor batch execution time with frontend events and total count fallback."""
+
     CATEGORY = "image/sequencer"
     FUNCTION = "timer"
-    RETURN_TYPES = ("INT",)
-    RETURN_NAMES = ("total_images",)
+    RETURN_TYPES = ()
+    RETURN_NAMES = ()
+    OUTPUT_NODE = True
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
@@ -19,9 +22,16 @@ class ImageSeqTimer:
             }
         }
 
-    def timer(self, total_images: int):
-        # V1 骨架：仅做数据透传
-        return (total_images,)
+    def timer(self, total_images: int = 1) -> dict[str, Any]:
+        try:
+            safe_total = max(1, min(int(total_images), 999999))
+        except (TypeError, ValueError):
+            safe_total = 1
+
+        return {
+            "ui": {"total_images": [safe_total]},
+            "result": (),
+        }
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqTimer": ImageSeqTimer}

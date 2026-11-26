@@ -1,54 +1,64 @@
-"""
-ComfyUI-ImageSequencer — 公共工具
+"""ComfyUI-ImageSequencer shared pure helper functions.
 
-职责边界：
-- 纯函数，无副作用
-- 不依赖 ComfyUI 内部 API
-- 不 import modules/ 下任何东西（避免反向依赖）
+Responsibility boundaries:
+- Pure functions with no side effects
+- No dependency on ComfyUI runtime APIs
+- No imports from modules/ or nodes/ to avoid reverse coupling
 """
 
 from __future__ import annotations
 
 import os
 import re
+from typing import Collection
 
-
-# 把连续数字切成独立 token，用于自然排序
+# Split consecutive digits into separate tokens for natural sorting.
 _NUM_RE = re.compile(r"(\d+)")
 
 
-def natural_sort_key(name: str) -> list:
-    """
-    自然排序 key：'img2.png' < 'img10.png'。
-    返回混合 list（str 与 int 交替），可安全比较。
-    """
+def natural_sort_key(name: str) -> list[int | str]:
+    """Return a natural sort key where 'img2.png' sorts before 'img10.png'."""
+    if not isinstance(name, str):
+        return [""]
     parts = _NUM_RE.split(name)
-    return [int(p) if p.isdigit() else p.lower() for p in parts]
+    return [int(part) if part.isdigit() else part.lower() for part in parts if part != ""]
 
 
 def normalize_dir(path: str) -> str:
+    """Normalize a directory path without resolving symlinks via realpath.
+
+    Steps:
+    - Strip leading/trailing whitespace
+    - Expand '~'
+    - Convert to absolute path
+    - Trim trailing separators while preserving root paths
     """
-    规范化目录路径：
-    - 去首尾空白
-    - 展开 ~
-    - 转绝对路径
-    - 去尾部分隔符（保留根 '/'）
-    - 不做 realpath（避免符号链接导致的意外）
-    """
-    if not path:
+    if not isinstance(path, str):
         return ""
-    p = os.path.expanduser(path.strip())
-    p = os.path.abspath(p)
-    if len(p) > 1 and p.endswith(os.sep):
-        p = p.rstrip(os.sep) or os.sep
-    return p
+    cleaned = path.strip()
+    if not cleaned:
+        return ""
+
+    expanded = os.path.expanduser(cleaned)
+    absolute = os.path.abspath(expanded)
+
+    if len(absolute) > 1 and absolute.endswith(os.sep):
+        trimmed = absolute.rstrip(os.sep)
+        return trimmed or os.sep
+
+    return absolute
 
 
-def is_supported_ext(filename: str, exts: tuple[str, ...]) -> bool:
-    """判断文件名是否在给定的扩展名集合内（大小写不敏感）。"""
-    return os.path.splitext(filename)[1].lower() in exts
+def is_supported_ext(filename: str, exts: Collection[str]) -> bool:
+    """Return True if filename has an extension in exts (case-insensitive)."""
+    if not isinstance(filename, str) or not filename:
+        return False
+    ext = os.path.splitext(filename)[1].lower()
+    return ext in exts
 
 
 def clamp(value: int, lo: int, hi: int) -> int:
-    """整数钳制。"""
+    """Clamp an integer value into [lo, hi]."""
+    if lo > hi:
+        lo, hi = hi, lo
     return max(lo, min(hi, value))
