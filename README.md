@@ -1,6 +1,6 @@
 # 🎞️ ComfyUI ImageSequencer
 
-![Version](https://img.shields.io/badge/version-1.0.0-rc-blue)
+![Version](https://img.shields.io/badge/version-1.0.0--rc-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
 ![Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
