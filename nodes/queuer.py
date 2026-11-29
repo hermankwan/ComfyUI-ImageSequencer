@@ -1,4 +1,4 @@
-"""ImageSeqQueuer — 3-slot equal-priority sequence scheduler and multi-ref image loader."""
+"""ImageSeqQueuer — multi-slot sequence and image queue controller node."""
 
 from __future__ import annotations
 
@@ -10,50 +10,136 @@ from typing import Any
 import torch
 
 from ..modules.image_processor import ImageLoader, ImageTransformer, SizePolicy
+from ..utils.helpers import clamp
 
-
-def _parse_sequence(raw: Any) -> list[str]:
-    """Parse JSON sequence list of path strings or dicts into clean file paths."""
-    if not isinstance(raw, str) or not raw.strip():
-        return []
-    try:
-        data = json.loads(raw)
-    except Exception:
-        return []
-    if not isinstance(data, list):
-        return []
-
-    paths: list[str] = []
-    for item in data:
-        if isinstance(item, str) and item.strip():
-            paths.append(item.strip().replace("\\", "/"))
-        elif isinstance(item, dict):
-            p = item.get("path") or item.get("fullPath") or ""
-            if isinstance(p, str) and p.strip():
-                paths.append(p.strip().replace("\\", "/"))
-    return paths
+SLOT_COUNT = 3
+DEFAULT_TARGET_MAX_SIDE = 1024
 
 
 def _empty_image() -> torch.Tensor:
     return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
 
-def _apply_size_policy_to_slot(
-    image: torch.Tensor,
-    policy: SizePolicy,
-) -> torch.Tensor:
-    """Apply Queuer sizing/cropping policy to a slot IMAGE [B, H, W, C] tensor."""
-    if not policy.uniform_max_side or image is None or image.numel() == 0:
-        return image
-    return ImageTransformer.apply_size_policy_tensor(image, policy=policy)
+def _ensure_image_bhwc(tensor: Any) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
+        return _empty_image()
+    t = tensor.detach().float()
+    if t.ndim == 3:
+        t = t.unsqueeze(0)
+    elif t.ndim != 4:
+        return _empty_image()
+    if t.shape[-1] == 1:
+        t = t.repeat(1, 1, 1, 3)
+    elif t.shape[-1] > 3:
+        t = t[..., :3]
+    return t
+
+
+def _parse_sequence_json(raw_seq: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_seq, list):
+        return [item for item in raw_seq if isinstance(item, dict)]
+    if not isinstance(raw_seq, str):
+        return []
+    text = raw_seq.strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return []
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+        return [item for item in parsed["items"] if isinstance(item, dict)]
+    return []
+
+
+def _resolve_item_path(item: dict[str, Any]) -> str:
+    raw_path = str(item.get("path") or item.get("fullPath") or "").strip()
+    if raw_path and not raw_path.startswith("/view"):
+        expanded = os.path.abspath(os.path.expanduser(raw_path))
+        if os.path.isfile(expanded):
+            return expanded.replace("\\", "/")
+    src_dir = str(item.get("source_dir") or "").strip()
+    fname = str(item.get("filename") or item.get("name") or "").strip()
+    if src_dir and fname:
+        joined = os.path.abspath(os.path.expanduser(os.path.join(src_dir, fname)))
+        if os.path.isfile(joined):
+            return joined.replace("\\", "/")
+    return raw_path.replace("\\", "/") if raw_path else ""
+
+
+def _resolve_slot_frame(
+    slot_num: int,
+    img_tensor: Any,
+    seq_items: list[dict[str, Any]],
+    step_index: int,
+) -> tuple[torch.Tensor, str, dict[str, Any]]:
+    if seq_items:
+        idx = clamp(step_index, 0, len(seq_items) - 1)
+        item = seq_items[idx]
+        resolved_path = _resolve_item_path(item)
+        if resolved_path and os.path.isfile(resolved_path):
+            loaded_img, _ = ImageLoader.load(resolved_path)
+            frame = _ensure_image_bhwc(loaded_img)
+            return (
+                frame,
+                resolved_path,
+                {
+                    "slot": slot_num,
+                    "count": len(seq_items),
+                    "kind": "list",
+                    "hasList": True,
+                },
+            )
+        return (
+            _empty_image(),
+            resolved_path,
+            {
+                "slot": slot_num,
+                "count": len(seq_items),
+                "kind": "list",
+                "hasList": True,
+            },
+        )
+
+    if isinstance(img_tensor, torch.Tensor) and img_tensor.numel() > 0:
+        batch = _ensure_image_bhwc(img_tensor)
+        batch_len = int(batch.shape[0])
+        frame = batch[step_index % batch_len : (step_index % batch_len) + 1]
+        return (
+            frame,
+            "",
+            {
+                "slot": slot_num,
+                "count": batch_len,
+                "kind": "image",
+                "hasList": batch_len > 1,
+            },
+        )
+
+    return (
+        _empty_image(),
+        "",
+        {"slot": slot_num, "count": 0, "kind": "empty", "hasList": False},
+    )
 
 
 class ImageSeqQueuer:
-    """3-slot equal-priority sequence scheduler supporting sequence_1..3 or IMAGE inputs."""
+    """Queue and step through up to 3 image/sequence slots with shared index and policy."""
 
     CATEGORY = "image/sequencer"
-    FUNCTION = "execute"
-    RETURN_TYPES = ("IMAGE", "STRING", "IMAGE", "STRING", "IMAGE", "STRING", "INT", "INT")
+    FUNCTION = "step"
+    RETURN_TYPES = (
+        "IMAGE",
+        "STRING",
+        "IMAGE",
+        "STRING",
+        "IMAGE",
+        "STRING",
+        "INT",
+        "INT",
+    )
     RETURN_NAMES = (
         "IMAGE_1",
         "IMAGE_PATH_1",
@@ -69,150 +155,170 @@ class ImageSeqQueuer:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "index": ("INT", {"default": 0, "min": 0, "max": 999999}),
-                "delay_sec": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.1}),
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
+                "delay_sec": (
+                    "FLOAT",
+                    {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1},
+                ),
                 "uniform_max_side": ("BOOLEAN", {"default": False}),
-                "target_max_side": ("INT", {"default": 1024, "min": 64, "max": 8192, "step": 8}),
+                "target_max_side": (
+                    "INT",
+                    {
+                        "default": DEFAULT_TARGET_MAX_SIDE,
+                        "min": 64,
+                        "max": 8192,
+                        "step": 8,
+                    },
+                ),
                 "proportional_only": ("BOOLEAN", {"default": True}),
             },
             "optional": {
-                "images_1": ("IMAGE",),
-                "sequence_1": ("STRING", {"default": "[]", "forceInput": True}),
-                "image_2": ("IMAGE",),
-                "sequence_2": ("STRING", {"default": "[]", "forceInput": True}),
-                "image_3": ("IMAGE",),
-                "sequence_3": ("STRING", {"default": "[]", "forceInput": True}),
+                "image_1": ("IMAGE", {"forceInput": True}),
+                "sequence_1": ("STRING", {"default": "", "forceInput": True}),
+                "image_2": ("IMAGE", {"forceInput": True}),
+                "sequence_2": ("STRING", {"default": "", "forceInput": True}),
+                "image_3": ("IMAGE", {"forceInput": True}),
+                "sequence_3": ("STRING", {"default": "", "forceInput": True}),
+                "max_total": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 999999,
+                        "step": 1,
+                        "forceInput": True,
+                    },
+                ),
             },
         }
 
-    def _resolve_slot(
-        self,
-        step_index: int,
-        seq_list: list[str],
-        fallback_image: torch.Tensor | None,
-        policy: SizePolicy,
-    ) -> tuple[torch.Tensor, str, int, bool]:
-        """Return (image_tensor, path_str, slot_length, is_wrapped)."""
-        if seq_list:
-            slot_len = len(seq_list)
-            picked_idx = step_index % slot_len
-            is_wrapped = step_index >= slot_len
-            target_path = seq_list[picked_idx]
-            if not os.path.isfile(target_path):
-                raise FileNotFoundError(
-                    f"Sequence image not found. Please Rescan Loader: {target_path}"
-                )
-            img, _ = ImageLoader.load(target_path)
-            img = _apply_size_policy_to_slot(img, policy)
-            return img, target_path, slot_len, is_wrapped
-
-        if fallback_image is not None:
-            img = _apply_size_policy_to_slot(fallback_image, policy)
-            return img, "", 1, step_index > 0
-
-        return _empty_image(), "", 0, False
-
-    def execute(
-        self,
+    @classmethod
+    def IS_CHANGED(
+        cls,
         index: int,
         delay_sec: float,
         uniform_max_side: bool,
         target_max_side: int,
         proportional_only: bool,
-        images_1: torch.Tensor | None = None,
-        sequence_1: str = "[]",
-        image_2: torch.Tensor | None = None,
-        sequence_2: str = "[]",
-        image_3: torch.Tensor | None = None,
-        sequence_3: str = "[]",
+        image_1: Any = None,
+        sequence_1: str = "",
+        image_2: Any = None,
+        sequence_2: str = "",
+        image_3: Any = None,
+        sequence_3: str = "",
+        max_total: int = 0,
+    ) -> float:
+        return float("nan")
+
+    def step(
+        self,
+        index: int = 0,
+        delay_sec: float = 0.0,
+        uniform_max_side: bool = False,
+        target_max_side: int = DEFAULT_TARGET_MAX_SIDE,
+        proportional_only: bool = True,
+        image_1: Any = None,
+        sequence_1: str = "",
+        image_2: Any = None,
+        sequence_2: str = "",
+        image_3: Any = None,
+        sequence_3: str = "",
+        max_total: int = 0,
     ) -> dict[str, Any]:
-        lists = [
-            _parse_sequence(sequence_1),
-            _parse_sequence(sequence_2),
-            _parse_sequence(sequence_3),
+        delay = float(delay_sec or 0.0)
+        if delay > 0:
+            time.sleep(delay)
+
+        seqs = [
+            _parse_sequence_json(sequence_1),
+            _parse_sequence_json(sequence_2),
+            _parse_sequence_json(sequence_3),
         ]
-        imgs = [images_1, image_2, image_3]
+        imgs = [image_1, image_2, image_3]
 
-        lengths = [
-            len(lists[i]) if lists[i] else (1 if imgs[i] is not None else 0)
-            for i in range(3)
-        ]
-        max_total = max(lengths) if lengths else 0
-        if max_total <= 0:
-            raise ValueError("No sequence or image connected to any slot (1..3).")
+        slot_counts: list[int] = []
+        max_seq_len = 0
+        max_any_len = 0
+        for idx_slot in range(SLOT_COUNT):
+            seq_items = seqs[idx_slot]
+            img_t = imgs[idx_slot]
+            if seq_items:
+                cnt = len(seq_items)
+                if cnt > max_seq_len:
+                    max_seq_len = cnt
+            elif isinstance(img_t, torch.Tensor) and img_t.numel() > 0:
+                cnt = int(_ensure_image_bhwc(img_t).shape[0])
+            else:
+                cnt = 0
+            slot_counts.append(cnt)
+            if cnt > max_any_len:
+                max_any_len = cnt
 
-        safe_index = max(0, min(int(index), max_total - 1))
+        override_total = max(0, int(max_total or 0))
+        if max_seq_len > 0:
+            effective_total = max_seq_len
+            total_source = "sequence"
+        elif override_total > 0:
+            effective_total = override_total
+            total_source = "max_total"
+        elif max_any_len > 0:
+            effective_total = max_any_len
+            total_source = "image_batch" if max_any_len > 1 else "image_single"
+        else:
+            effective_total = 0
+            total_source = "none"
 
-        safe_delay = max(0.0, min(float(delay_sec), 60.0))
-        if safe_delay > 0.0:
-            time.sleep(safe_delay)
+        safe_idx = max(0, int(index or 0))
+        if effective_total > 0:
+            safe_idx = clamp(safe_idx, 0, effective_total - 1)
 
         policy = SizePolicy(
             uniform_max_side=bool(uniform_max_side),
-            target_max_side=max(64, int(target_max_side)),
+            target_max_side=max(64, int(target_max_side or DEFAULT_TARGET_MAX_SIDE)),
             proportional_only=bool(proportional_only),
         )
 
-        resolved = [
-            self._resolve_slot(
-                safe_index,
-                lists[i],
-                imgs[i],
-                policy,
+        out_imgs: list[torch.Tensor] = []
+        out_paths: list[str] = []
+        slot_infos: list[dict[str, Any]] = []
+
+        for idx_slot in range(SLOT_COUNT):
+            frame, path_str, s_info = _resolve_slot_frame(
+                idx_slot + 1, imgs[idx_slot], seqs[idx_slot], safe_idx
             )
-            for i in range(3)
-        ]
+            processed = _ensure_image_bhwc(
+                ImageTransformer.apply_size_policy_tensor(frame, policy)
+            )
+            out_imgs.append(processed)
+            out_paths.append(path_str)
+            slot_infos.append(s_info)
 
-        (img1, path1, len1, wrap1), (img2, path2, len2, wrap2), (img3, path3, len3, wrap3) = resolved
-
-        slot_summary = [
-            {
-                "slot": 1,
-                "count": len1,
-                "kind": "list" if lists[0] else ("image" if imgs[0] is not None else "empty"),
-                "wrapped": wrap1,
-                "path": path1,
-            },
-            {
-                "slot": 2,
-                "count": len2,
-                "kind": "list" if lists[1] else ("image" if imgs[1] is not None else "empty"),
-                "wrapped": wrap2,
-                "path": path2,
-            },
-            {
-                "slot": 3,
-                "count": len3,
-                "kind": "list" if lists[2] else ("image" if imgs[2] is not None else "empty"),
-                "wrapped": wrap3,
-                "path": path3,
-            },
-        ]
-
-        primary_path = path1 or path2 or path3
-        primary_files = lists[0] or lists[1] or lists[2] or []
-
-        ui_data = {
-            "image_path": [primary_path],
-            "paths": [[path1, path2, path3]],
-            "files": [primary_files],
-            "current_index": [safe_index],
-            "total_images": [max_total],
-            "slots": [slot_summary],
-            "size_policy": [bool(uniform_max_side), max(64, int(target_max_side)), bool(proportional_only)],
-        }
+        primary_path = next((p for p in out_paths if p), "")
 
         return {
-            "ui": ui_data,
+            "ui": {
+                "current_index": [safe_idx],
+                "total_images": [effective_total],
+                "total_source": [total_source],
+                "slots": [slot_infos],
+                "image_path": [primary_path],
+                "size_policy": [
+                    [
+                        bool(uniform_max_side),
+                        max(64, int(target_max_side or DEFAULT_TARGET_MAX_SIDE)),
+                        bool(proportional_only),
+                    ]
+                ],
+            },
             "result": (
-                img1,
-                path1,
-                img2,
-                path2,
-                img3,
-                path3,
-                safe_index,
-                max_total,
+                out_imgs[0],
+                out_paths[0],
+                out_imgs[1],
+                out_paths[1],
+                out_imgs[2],
+                out_paths[2],
+                safe_idx,
+                effective_total,
             ),
         }
 

@@ -1,10 +1,18 @@
 // web/js/nodes/queuer_ui.js
+// View and UI layer for ImageSeqQueuer.
+
 import { MODE } from "../core/state.js";
 import { createNodeUIDOMBox } from "../core/dombox.js";
 
 const STYLE_ID = "iseq-queuer-style";
 const INITIAL_NODE_W = 360;
-const INITIAL_NODE_H = 500;
+const INITIAL_NODE_H = 520;
+const MONO_FONT =
+  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+const MISMATCH_MSG =
+  "Sequence mismatch detected. Click Reset or reload on ImageSeq Loader.";
+
+// --- UI Builders & Helpers ---
 
 function ensureQueuerStyles() {
   if (typeof document === "undefined") return;
@@ -40,6 +48,9 @@ function ensureQueuerStyles() {
     .iseq-q-progress.has-checkpoint {
       border-color: #29b6f6;
     }
+    .iseq-q-progress.ckpt-mismatch {
+      border-color: #ff4d5e;
+    }
     .iseq-q-progress.disabled {
       cursor: default;
       opacity: 0.85;
@@ -62,7 +73,7 @@ function ensureQueuerStyles() {
       align-items: center;
       padding: 0 10px;
       font-size: 12px;
-      font-family: monospace;
+      font-family: ${MONO_FONT};
       color: #d4dde4;
       white-space: nowrap;
       overflow: hidden;
@@ -103,6 +114,11 @@ function ensureQueuerStyles() {
       border-color: #4caf50;
       background: #223d28;
       color: #a5f3b4;
+    }
+    .iseq-q-ckpt-btn.mismatch {
+      border-color: #f5b921;
+      background: #3d3114;
+      color: #ffd95a;
     }
     .iseq-q-row {
       display: flex;
@@ -153,7 +169,8 @@ function ensureQueuerStyles() {
     .iseq-q-lower-wrap {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      align-items: flex-start;
+      gap: 6px;
       width: 100%;
       min-width: 0;
     }
@@ -163,13 +180,24 @@ function ensureQueuerStyles() {
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .iseq-q-ckpt-note {
-      width: 100%;
-      color: #f5d77f;
-      font-family: inherit;
-      font-size: 11px;
-      line-height: 1.35;
+    .iseq-q-warning-box {
+      display: none;
+      align-items: flex-start;
+      gap: 6px;
+      width: fit-content;
+      max-width: 100%;
+      padding: 5px 8px;
+      background: rgba(245, 190, 24, 0.08);
+      border-left: 2px solid #e0b238;
+      border-radius: 2px;
+      color: #e55365;
+      font-family: ${MONO_FONT};
+      font-size: 11.5px;
+      font-weight: 400;
+      line-height: 1.4;
       overflow-wrap: anywhere;
+      box-sizing: border-box;
+      pointer-events: none;
     }
   `;
 }
@@ -182,7 +210,7 @@ function createCheckpointTriangleSVG(size = 13) {
   svg.setAttribute("viewBox", "0 0 14 14");
   svg.style.cssText = `
     position: absolute;
-    bottom: 0px;
+    bottom: -1px;
     left: 0%;
     display: none;
     transform: translateX(-50%);
@@ -201,6 +229,46 @@ function createCheckpointTriangleSVG(size = 13) {
   svg.appendChild(tri);
   return svg;
 }
+
+function createWarningTriangleSVG(size = 10) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.style.cssText = `
+    display: block;
+    pointer-events: none;
+    flex: 0 0 auto;
+    margin-top: 2px;
+  `;
+
+  const tri = document.createElementNS(svgNS, "polygon");
+  tri.setAttribute("points", "8,1.5 15,14 1,14");
+  tri.setAttribute("fill", "#f5be18");
+  tri.setAttribute("stroke", "#ffe885");
+  tri.setAttribute("stroke-width", "0.9");
+  tri.setAttribute("stroke-linejoin", "round");
+
+  const stem = document.createElementNS(svgNS, "rect");
+  stem.setAttribute("x", "7.2");
+  stem.setAttribute("y", "5.3");
+  stem.setAttribute("width", "1.6");
+  stem.setAttribute("height", "4.5");
+  stem.setAttribute("rx", "0.6");
+  stem.setAttribute("fill", "#1d1808");
+
+  const dot = document.createElementNS(svgNS, "circle");
+  dot.setAttribute("cx", "8");
+  dot.setAttribute("cy", "11.6");
+  dot.setAttribute("r", "0.95");
+  dot.setAttribute("fill", "#1d1808");
+
+  svg.append(tri, stem, dot);
+  return svg;
+}
+
+// --- Node UI Setup ---
 
 export function setupQueuerUI(nodeType) {
   const origNodeCreated = nodeType.prototype.onNodeCreated;
@@ -250,7 +318,9 @@ export function setupQueuerUI(nodeType) {
     const upperDOMBtnSaveCkpt = document.createElement("button");
     upperDOMBtnSaveCkpt.type = "button";
     upperDOMBtnSaveCkpt.className = "iseq-q-ckpt-btn";
-    upperDOMBtnSaveCkpt.textContent = "💾";
+    const upperDOMCkptIconSpan = document.createElement("span");
+    upperDOMCkptIconSpan.textContent = "💾";
+    upperDOMBtnSaveCkpt.append(upperDOMCkptIconSpan);
     upperDOMBtnSaveCkpt.title = "Save checkpoint";
 
     upperDOMProgressRow.append(upperDOMProgressWrap, upperDOMBtnSaveCkpt);
@@ -313,11 +383,13 @@ export function setupQueuerUI(nodeType) {
     lowerDOMSummaryEl.className = "iseq-q-info-text";
     lowerDOMSummaryEl.textContent = "Slots: S1=0  S2=0  S3=0  -> Max Total: 0";
 
-    const lowerDOMCkptNoteEl = document.createElement("div");
-    lowerDOMCkptNoteEl.className = "iseq-q-ckpt-note";
-    lowerDOMCkptNoteEl.style.display = "none";
+    const lowerDOMMismatchBox = document.createElement("div");
+    lowerDOMMismatchBox.className = "iseq-q-warning-box";
+    const lowerDOMWarnTri = createWarningTriangleSVG(10);
+    const lowerDOMMismatchTextSpan = document.createElement("span");
+    lowerDOMMismatchBox.append(lowerDOMWarnTri, lowerDOMMismatchTextSpan);
 
-    lowerDOMWrap.append(lowerDOMSummaryEl, lowerDOMCkptNoteEl);
+    lowerDOMWrap.append(lowerDOMSummaryEl, lowerDOMMismatchBox);
     lowerDOM.appendChild(lowerDOMWrap);
 
     let seekLocked = true;
@@ -397,10 +469,11 @@ export function setupQueuerUI(nodeType) {
       upperDOMProgressFill.style.borderRight =
         clampedPct > 0 ? "1px solid rgba(255, 255, 255, 0.28)" : "none";
       upperDOMProgressText.textContent = vm.progressLabel || "[ 0 / 0 ]";
-      upperDOMProgressText.title = upperDOMProgressText.textContent;
 
       const hasCkpt = !!vm.hasCheckpoint;
-      upperDOMProgressWrap.classList.toggle("has-checkpoint", hasCkpt);
+      const isMismatch = !!vm.checkpointMismatch;
+      upperDOMProgressWrap.classList.toggle("has-checkpoint", hasCkpt && !isMismatch);
+      upperDOMProgressWrap.classList.toggle("ckpt-mismatch", isMismatch);
       if (hasCkpt) {
         const triPct =
           typeof vm.checkpointPct === "number"
@@ -412,20 +485,27 @@ export function setupQueuerUI(nodeType) {
         upperDOMCheckpointTri.style.display = "none";
       }
 
-      upperDOMBtnSaveCkpt.textContent = vm.checkpointButtonIcon || (hasCkpt ? "🚩" : "💾");
+      upperDOMCkptIconSpan.style.display = "inline";
+      upperDOMCkptIconSpan.textContent =
+        vm.checkpointButtonIcon || (hasCkpt ? "🚩" : "💾");
+
       upperDOMBtnSaveCkpt.disabled = !!vm.saveCheckpointDisabled;
-      if (vm.saveCheckpointJustSaved) {
+      if (isMismatch) {
+        upperDOMBtnSaveCkpt.className = "iseq-q-ckpt-btn mismatch";
+      } else if (vm.saveCheckpointJustSaved) {
         upperDOMBtnSaveCkpt.className = "iseq-q-ckpt-btn saved";
       } else if (hasCkpt) {
         upperDOMBtnSaveCkpt.className = "iseq-q-ckpt-btn has-ckpt";
       } else {
         upperDOMBtnSaveCkpt.className = "iseq-q-ckpt-btn";
       }
-      upperDOMBtnSaveCkpt.title =
-        vm.checkpointTitle ||
-        (hasCkpt
-          ? "Click 🚩 to load, Reset to clear."
-          : "Save checkpoint");
+
+      const ckptTooltip =
+        vm.checkpointTooltip ||
+        (hasCkpt ? "Click 🚩 to load or Reset to clear" : "Save checkpoint");
+      upperDOMBtnSaveCkpt.title = isMismatch
+        ? vm.mismatchMessage || MISMATCH_MSG
+        : ckptTooltip;
 
       const mode = vm.mode || MODE.IDLE;
       const isRunning = mode === MODE.AUTO_RUNNING;
@@ -462,31 +542,29 @@ export function setupQueuerUI(nodeType) {
         upperDOMProgressWrap._scrubbing = false;
         upperDOMProgressWrap.classList.add("disabled");
         upperDOMProgressWrap.title = hasCkpt
-          ? vm.checkpointTitle || "Checkpoint marked · Available while running"
+          ? ckptTooltip
           : "Available while running";
       } else {
         upperDOMProgressWrap.classList.remove("disabled");
-        upperDOMProgressWrap.title = hasCkpt
-          ? `${vm.checkpointTitle || "Checkpoint marked"} • Click to jump • drag left/right to scrub`
-          : "Click to jump • drag left/right to scrub";
+        upperDOMProgressWrap.title =
+          "Click to jump or drag left/right to scrub";
       }
 
       const summaryText = vm.slotSummary || "Slots: S1=0  S2=0  S3=0  -> Max Total: 0";
       lowerDOMSummaryEl.textContent = summaryText;
 
-      if (hasCkpt && vm.checkpointNotice) {
-        lowerDOMCkptNoteEl.style.display = "block";
-        lowerDOMCkptNoteEl.textContent = vm.checkpointNotice;
-        lowerDOMCkptNoteEl.title = vm.checkpointNotice;
+      const alertText = isMismatch ? vm.mismatchMessage || MISMATCH_MSG : "";
+      if (alertText) {
+        lowerDOMMismatchBox.style.display = "flex";
+        lowerDOMMismatchTextSpan.textContent = alertText;
+        lowerDOMMismatchBox.title = alertText;
       } else {
-        lowerDOMCkptNoteEl.style.display = "none";
-        lowerDOMCkptNoteEl.textContent = "";
-        lowerDOMCkptNoteEl.title = "";
+        lowerDOMMismatchBox.style.display = "none";
+        lowerDOMMismatchTextSpan.textContent = "";
+        lowerDOMMismatchBox.title = "";
       }
 
-      lowerDOM.title = hasCkpt && vm.checkpointNotice
-        ? `${summaryText}\n${vm.checkpointNotice}`
-        : summaryText;
+      lowerDOM.title = alertText ? `${summaryText}\n${alertText}` : summaryText;
     };
 
     node.renderQueuerUI({
@@ -494,9 +572,10 @@ export function setupQueuerUI(nodeType) {
       progressPct: 0,
       progressLabel: "[ 0 / 0 ]",
       hasCheckpoint: false,
+      checkpointMismatch: false,
       checkpointPct: 0,
       checkpointButtonIcon: "💾",
-      checkpointNotice: "",
+      checkpointTooltip: "Save checkpoint",
       saveCheckpointDisabled: true,
       saveCheckpointJustSaved: false,
       queueBtnLabel: "Queue all",

@@ -1,6 +1,5 @@
 // web/js/nodes/viewer_logic.js
-// Engine and controller layer for ImageSeqViewer (image_a primary + image_b comparison,
-// per-node isolated state & scoped event routing).
+// Engine and controller layer for ImageSeqViewer.
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -8,18 +7,53 @@ import { setupViewerUI } from "./viewer_ui.js";
 
 export const FLAG_CYCLE = ["none", "keep", "rework", "reject"];
 export const COMPARE_CYCLE = ["off", "wipe", "toggle"];
+const VIEWER_STATE_PREFIX = "iseq_viewer_state_v1";
 
-// ────────────────────────────────────────────────────────────────
-// Viewer Engine (Pure State, Playlist Deduplication & A/B Logic)
-// ────────────────────────────────────────────────────────────────
+// --- Logic & Algorithm ---
+
+class ViewerStateStore {
+  constructor(prefix = VIEWER_STATE_PREFIX) {
+    this.prefix = prefix;
+  }
+
+  getStorageKey(nodeId) {
+    const wfName =
+      app?.graph?.extra?.ds?.filename ||
+      app?.ui?.lastGraphName ||
+      "default";
+    return `${this.prefix}:${String(wfName)}:${String(nodeId ?? "0")}`;
+  }
+
+  readLocal(nodeId) {
+    if (typeof localStorage === "undefined") return null;
+    try {
+      const raw = localStorage.getItem(this.getStorageKey(nodeId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  writeLocal(nodeId, snapshot) {
+    if (typeof localStorage === "undefined") return;
+    try {
+      const key = this.getStorageKey(nodeId);
+      if (!snapshot) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(snapshot));
+      }
+    } catch (_) {}
+  }
+}
 
 export class ViewerPlaylistEngine {
-  /** Normalize file paths or URLs using forward slashes. */
   normalizePath(rawPath) {
     return String(rawPath || "").trim().replace(/\\/g, "/");
   }
 
-  /** Convert a raw path or URL into a displayable image URL. */
   toDisplayUrl(rawPath, size = 512) {
     const normalized = this.normalizePath(rawPath);
     if (!normalized) return "";
@@ -29,7 +63,6 @@ export class ViewerPlaylistEngine {
     return `/iseq/thumb?path=${encodeURIComponent(normalized)}&size=${size}`;
   }
 
-  /** Build a ComfyUI /view URL from a preview descriptor object. */
   buildComfyViewUrl(imgObj) {
     if (!imgObj || typeof imgObj !== "object" || !imgObj.filename) return "";
     const params = new URLSearchParams();
@@ -41,7 +74,6 @@ export class ViewerPlaylistEngine {
     return `/view?${params.toString()}`;
   }
 
-  /** Extract a human-readable filename without exposing raw temp preview hashes. */
   extractDisplayFilename(rawPath, displayName = "") {
     const cleanName = String(displayName || "").trim();
     if (cleanName) {
@@ -71,7 +103,6 @@ export class ViewerPlaylistEngine {
     return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
   }
 
-  /** Construct a normalized playlist image record with optional A/B comparison metadata. */
   buildImageEntry(rawPath, meta = {}) {
     const normalized = this.normalizePath(rawPath);
     const isViewUrl = normalized.startsWith("/view?");
@@ -111,7 +142,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Construct a normalized comparison item entry. */
   buildCompareEntry(rawPath) {
     const normalized = this.normalizePath(rawPath);
     if (!normalized) return null;
@@ -123,7 +153,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Clamp an arbitrary index within [0, length - 1]. */
   clampIndex(index, length) {
     const safeLen = Math.max(0, Number(length) || 0);
     if (safeLen <= 0) return 0;
@@ -131,7 +160,6 @@ export class ViewerPlaylistEngine {
     return Math.max(0, Math.min(safeIdx, safeLen - 1));
   }
 
-  /** Return clean initial state when a new batch run starts. */
   clearForNewBatch() {
     return {
       images: [],
@@ -143,7 +171,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Deduplicate and sync upstream comparison image list. */
   syncCompareList({ state, comparePaths }) {
     const prevList = Array.isArray(state?.compareImages) ? state.compareImages : [];
     if (!Array.isArray(comparePaths) || comparePaths.length === 0) {
@@ -162,7 +189,6 @@ export class ViewerPlaylistEngine {
     return nextList.length > 0 ? nextList : prevList;
   }
 
-  /** Append or update a single image frame in the playlist with deduplication. */
   appendSingleImage({ state, rawPath, userLocked, meta = {} }) {
     const images = Array.isArray(state?.images) ? [...state.images] : [];
     const compareImages = Array.isArray(state?.compareImages) ? [...state.compareImages] : [];
@@ -227,7 +253,6 @@ export class ViewerPlaylistEngine {
     return { images, compareImages, currentIndex, hasUnseenNewFrame, added: true };
   }
 
-  /** Assign a comparison target to a specific frame index. */
   assignCompareToImage({ state, index, rawComparePath }) {
     const images = Array.isArray(state?.images) ? [...state.images] : [];
     const safeIdx = this.clampIndex(index, images.length);
@@ -250,7 +275,6 @@ export class ViewerPlaylistEngine {
     return { images, changed: true };
   }
 
-  /** Merge dimension, byte size, and source path metadata for a frame. */
   applyImageMeta({ state, index, meta = {} }) {
     const images = Array.isArray(state?.images) ? [...state.images] : [];
     if (index < 0 || index >= images.length) {
@@ -290,7 +314,6 @@ export class ViewerPlaylistEngine {
     return { images, changed: true };
   }
 
-  /** Cycle review flag (none -> keep -> rework -> reject). */
   cycleImageFlag({ state, index }) {
     const images = Array.isArray(state?.images) ? [...state.images] : [];
     const safeIdx = this.clampIndex(index, images.length);
@@ -308,13 +331,11 @@ export class ViewerPlaylistEngine {
     return { images, changed: true, flag: nextFlag };
   }
 
-  /** Cycle A/B comparison mode (off -> wipe -> toggle). */
   cycleCompareMode(currentMode) {
     const idx = COMPARE_CYCLE.indexOf(currentMode);
     return COMPARE_CYCLE[(idx + 1) % COMPARE_CYCLE.length];
   }
 
-  /** Select a specific frame index. */
   selectIndex({ state, targetIndex }) {
     const images = Array.isArray(state?.images) ? state.images : [];
     if (images.length === 0) return { changed: false, currentIndex: 0 };
@@ -322,7 +343,6 @@ export class ViewerPlaylistEngine {
     return { changed: clamped !== state.currentIndex, currentIndex: clamped };
   }
 
-  /** Step backward by one frame. */
   stepPrev({ state }) {
     const images = Array.isArray(state?.images) ? state.images : [];
     if (images.length === 0 || state.currentIndex <= 0) {
@@ -334,7 +354,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Step forward by one frame. */
   stepNext({ state }) {
     const images = Array.isArray(state?.images) ? state.images : [];
     if (images.length === 0 || state.currentIndex >= images.length - 1) {
@@ -346,7 +365,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Jump index to the latest frame and clear unseen indicator. */
   jumpToLatest({ state }) {
     const images = Array.isArray(state?.images) ? state.images : [];
     if (images.length === 0) {
@@ -358,7 +376,6 @@ export class ViewerPlaylistEngine {
     };
   }
 
-  /** Extract primary image path or ComfyUI /view URL from execution payload. */
   extractSinglePath(message) {
     if (!message || typeof message !== "object") return null;
 
@@ -395,7 +412,6 @@ export class ViewerPlaylistEngine {
     return null;
   }
 
-  /** Extract comparison (image_b) path or ComfyUI /view URL from execution payload. */
   extractComparePath(message) {
     if (!message || typeof message !== "object") return null;
 
@@ -424,7 +440,6 @@ export class ViewerPlaylistEngine {
     return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
   }
 
-  /** Extract original image dimensions, size, source directory/filename, and comparison target. */
   extractSingleMeta(message) {
     if (!message || typeof message !== "object") return {};
     const meta = {};
@@ -485,9 +500,9 @@ export class ViewerPlaylistEngine {
   }
 }
 
-// ────────────────────────────────────────────────────────────────
-// Controller Helpers (Network Probe, Graph Routing & Preview Guard)
-// ────────────────────────────────────────────────────────────────
+// --- Node Control ---
+
+const viewerStateStore = new ViewerStateStore(VIEWER_STATE_PREFIX);
 
 async function probeFileBytes(url) {
   if (!url) return null;
@@ -536,9 +551,8 @@ function getNodeById(nodeId) {
   return app.graph.getNodeById(nodeId) || null;
 }
 
-/** Route batch queue events to matching Viewer nodes while keeping multi-Viewer instances isolated. */
 function shouldViewerReceiveQueueEvent(viewerNode, detail = {}) {
-  if (!viewerNode || !viewerNode.graph) return false;
+  if (!viewerNode || viewerNode._iseqViewerDisposed || !viewerNode.graph) return false;
 
   if (Array.isArray(detail.targetViewerIds)) {
     return detail.targetViewerIds.map(String).includes(String(viewerNode.id));
@@ -593,9 +607,8 @@ function shouldViewerReceiveQueueEvent(viewerNode, detail = {}) {
   return hasQueuerUpstream;
 }
 
-/** Prevent ComfyUI native image/widget preview from overlapping custom Viewer UI. */
 function suppressNativeComfyPreview(node) {
-  if (!node) return;
+  if (!node || node._iseqViewerDisposed) return;
   node.imgs = null;
   if (Array.isArray(node.widgets)) {
     for (const w of node.widgets) {
@@ -606,10 +619,6 @@ function suppressNativeComfyPreview(node) {
     }
   }
 }
-
-// ────────────────────────────────────────────────────────────────
-// Node Controller
-// ────────────────────────────────────────────────────────────────
 
 export function registerViewerLogic(nodeType) {
   if (!nodeType || !nodeType.prototype) return;
@@ -629,6 +638,7 @@ export function registerViewerLogic(nodeType) {
     const node = this;
     if (node._iseqViewerLogicInitialized) return ret;
     node._iseqViewerLogicInitialized = true;
+    node._iseqViewerDisposed = false;
 
     const viewerEngine = new ViewerPlaylistEngine();
 
@@ -658,7 +668,30 @@ export function registerViewerLogic(nodeType) {
     let batchSequenceFiles = [];
     let lastExecSignature = "";
 
+    const persistViewerPreferences = () => {
+      if (node._iseqViewerDisposed) return;
+      node.properties = node.properties || {};
+      node.properties.userLocked = !!node.properties.userLocked;
+      node.properties.compareMode = COMPARE_CYCLE.includes(node.properties.compareMode)
+        ? node.properties.compareMode
+        : "off";
+      node.properties.splitRatio =
+        typeof node.properties.splitRatio === "number" &&
+        Number.isFinite(node.properties.splitRatio)
+          ? Math.max(0, Math.min(1, node.properties.splitRatio))
+          : 0.5;
+
+      viewerStateStore.writeLocal(node.id, {
+        userLocked: node.properties.userLocked,
+        compareMode: node.properties.compareMode,
+        splitRatio: node.properties.splitRatio,
+        currentIndex: node._viewerState?.currentIndex ?? 0,
+        updatedAt: Date.now(),
+      });
+    };
+
     const pushState = () => {
+      if (node._iseqViewerDisposed) return;
       suppressNativeComfyPreview(node);
       if (typeof node.updateUI === "function") {
         node.updateUI({
@@ -673,6 +706,7 @@ export function registerViewerLogic(nodeType) {
     node._pushView = pushState;
 
     const ensureBytesForIndex = async (idx) => {
+      if (node._iseqViewerDisposed) return;
       const target = node._viewerState?.images?.[idx];
       if (!target || !target.url) return;
       if (typeof target.sizeBytes === "number" && target.sizeBytes > 0) return;
@@ -680,7 +714,7 @@ export function registerViewerLogic(nodeType) {
       probedUrls.add(target.url);
 
       const bytes = await probeFileBytes(target.url);
-      if (typeof bytes !== "number" || bytes <= 0) return;
+      if (node._iseqViewerDisposed || typeof bytes !== "number" || bytes <= 0) return;
 
       const updated = viewerEngine.applyImageMeta({
         state: node._viewerState,
@@ -697,6 +731,7 @@ export function registerViewerLogic(nodeType) {
     };
 
     node.onImageDimensionsLoaded = (idx, width, height) => {
+      if (node._iseqViewerDisposed) return;
       const existing = node._viewerState?.images?.[idx];
       const safeW = existing?.width ?? width;
       const safeH = existing?.height ?? height;
@@ -716,6 +751,7 @@ export function registerViewerLogic(nodeType) {
     };
 
     node.onAssignCompareImage = (targetIdx, rawComparePath) => {
+      if (node._iseqViewerDisposed) return;
       const idx =
         typeof targetIdx === "number" ? targetIdx : node._viewerState?.currentIndex ?? 0;
       const res = viewerEngine.assignCompareToImage({
@@ -732,6 +768,7 @@ export function registerViewerLogic(nodeType) {
     };
 
     node.onSetCurrentAsCompare = (targetIdx) => {
+      if (node._iseqViewerDisposed) return;
       const idx =
         typeof targetIdx === "number" ? targetIdx : node._viewerState?.currentIndex ?? 0;
       const currentImg = node._viewerState?.images?.[idx];
@@ -744,25 +781,31 @@ export function registerViewerLogic(nodeType) {
     };
 
     node.onCycleCompareMode = () => {
+      if (node._iseqViewerDisposed) return;
       const nextMode = viewerEngine.cycleCompareMode(node.properties.compareMode || "off");
       node.properties.compareMode = nextMode;
       node._viewerState.toggleShowCompareB = false;
+      persistViewerPreferences();
       pushState();
     };
 
     node.onSplitRatioChange = (ratio) => {
+      if (node._iseqViewerDisposed) return;
       const clamped = Math.max(0, Math.min(1, Number(ratio)));
       if (!Number.isFinite(clamped)) return;
       node.properties.splitRatio = clamped;
+      persistViewerPreferences();
       pushState();
     };
 
     node.onToggleCompareSide = () => {
+      if (node._iseqViewerDisposed) return;
       node._viewerState.toggleShowCompareB = !node._viewerState.toggleShowCompareB;
       pushState();
     };
 
     node.onToggleFollowLock = () => {
+      if (node._iseqViewerDisposed) return;
       const nextLocked = !node.properties.userLocked;
       node.properties.userLocked = nextLocked;
       if (!nextLocked) {
@@ -774,10 +817,12 @@ export function registerViewerLogic(nodeType) {
         };
         ensureBytesForIndex(jumped.currentIndex);
       }
+      persistViewerPreferences();
       pushState();
     };
 
     node.onJumpToLatest = () => {
+      if (node._iseqViewerDisposed) return;
       node.properties.userLocked = false;
       const jumped = viewerEngine.jumpToLatest({ state: node._viewerState });
       node._viewerState = {
@@ -785,11 +830,13 @@ export function registerViewerLogic(nodeType) {
         currentIndex: jumped.currentIndex,
         hasUnseenNewFrame: jumped.hasUnseenNewFrame,
       };
+      persistViewerPreferences();
       pushState();
       ensureBytesForIndex(jumped.currentIndex);
     };
 
     node.onCycleFlag = (targetIdx) => {
+      if (node._iseqViewerDisposed) return;
       const idx =
         typeof targetIdx === "number" ? targetIdx : node._viewerState?.currentIndex ?? 0;
       const res = viewerEngine.cycleImageFlag({
@@ -805,6 +852,7 @@ export function registerViewerLogic(nodeType) {
     };
 
     node.onThumbnailSelected = (idx) => {
+      if (node._iseqViewerDisposed) return;
       const res = viewerEngine.selectIndex({
         state: node._viewerState,
         targetIndex: idx,
@@ -816,11 +864,13 @@ export function registerViewerLogic(nodeType) {
           ? node._viewerState.hasUnseenNewFrame
           : false;
       node.properties.userLocked = true;
+      persistViewerPreferences();
       pushState();
       ensureBytesForIndex(res.currentIndex);
     };
 
     node.onPrevImage = () => {
+      if (node._iseqViewerDisposed) return;
       const res = viewerEngine.stepPrev({ state: node._viewerState });
       if (!res.changed) return;
       node._viewerState.currentIndex = res.currentIndex;
@@ -829,11 +879,13 @@ export function registerViewerLogic(nodeType) {
           ? node._viewerState.hasUnseenNewFrame
           : false;
       node.properties.userLocked = true;
+      persistViewerPreferences();
       pushState();
       ensureBytesForIndex(res.currentIndex);
     };
 
     node.onNextImage = () => {
+      if (node._iseqViewerDisposed) return;
       const res = viewerEngine.stepNext({ state: node._viewerState });
       if (!res.changed) return;
       node._viewerState.currentIndex = res.currentIndex;
@@ -841,11 +893,13 @@ export function registerViewerLogic(nodeType) {
         node._viewerState.hasUnseenNewFrame = false;
       }
       node.properties.userLocked = true;
+      persistViewerPreferences();
       pushState();
       ensureBytesForIndex(res.currentIndex);
     };
 
     node._iseqApplyExecuted = (message) => {
+      if (node._iseqViewerDisposed) return;
       suppressNativeComfyPreview(node);
       if (!message || typeof message !== "object") return;
 
@@ -903,12 +957,13 @@ export function registerViewerLogic(nodeType) {
           hasUnseenNewFrame: next.hasUnseenNewFrame,
         };
 
+        persistViewerPreferences();
         pushState();
 
         const activeUrl = next.images[next.currentIndex]?.url;
         if (activeUrl && !(meta.sizeBytes > 0)) {
           probeFileBytes(activeUrl).then((bytes) => {
-            if (typeof bytes !== "number" || bytes <= 0) return;
+            if (node._iseqViewerDisposed || typeof bytes !== "number" || bytes <= 0) return;
             const updated = viewerEngine.applyImageMeta({
               state: node._viewerState,
               index: next.currentIndex,
@@ -926,7 +981,7 @@ export function registerViewerLogic(nodeType) {
     const eventBus = getEventBus();
     if (eventBus?.addEventListener) {
       const onQueueStart = (e) => {
-        if (!shouldViewerReceiveQueueEvent(node, e?.detail || {})) return;
+        if (node._iseqViewerDisposed || !shouldViewerReceiveQueueEvent(node, e?.detail || {})) return;
         probedUrls.clear();
         lastExecSignature = "";
         const detail = e?.detail || {};
@@ -941,12 +996,13 @@ export function registerViewerLogic(nodeType) {
           }),
         };
         node.properties.userLocked = false;
+        persistViewerPreferences();
         pushState();
       };
 
       const onQueueTick = (e) => {
         const detail = e?.detail || {};
-        if (!shouldViewerReceiveQueueEvent(node, detail)) return;
+        if (node._iseqViewerDisposed || !shouldViewerReceiveQueueEvent(node, detail)) return;
         if (Array.isArray(detail.files) && detail.files.length > 0) {
           batchSequenceFiles = [...detail.files];
         }
@@ -964,7 +1020,7 @@ export function registerViewerLogic(nodeType) {
       };
 
       const onQueueEnd = (e) => {
-        if (!shouldViewerReceiveQueueEvent(node, e?.detail || {})) return;
+        if (node._iseqViewerDisposed || !shouldViewerReceiveQueueEvent(node, e?.detail || {})) return;
         node._viewerState = {
           ...node._viewerState,
           isBatchRunning: false,
@@ -973,7 +1029,7 @@ export function registerViewerLogic(nodeType) {
       };
 
       const onGlobalExecuted = (e) => {
-        if (!node.graph) return;
+        if (node._iseqViewerDisposed || !node.graph) return;
         const detail = e?.detail || {};
         if (String(detail.node) !== String(node.id)) return;
         if (detail.output && typeof node._iseqApplyExecuted === "function") {
@@ -1000,17 +1056,21 @@ export function registerViewerLogic(nodeType) {
 
   nodeType.prototype.onConfigure = function () {
     if (origOnConfigure) origOnConfigure.apply(this, arguments);
+    if (this._iseqViewerDisposed) return;
     suppressNativeComfyPreview(this);
     this.properties = this.properties || {};
-    this.properties.compareMode = "off";
-    if (this._viewerState) {
-      this._viewerState.toggleShowCompareB = false;
-    }
-    if (
+    const localSaved = viewerStateStore.readLocal(this.id);
+    if (localSaved && typeof localSaved.splitRatio === "number" && Number.isFinite(localSaved.splitRatio)) {
+      this.properties.splitRatio = Math.max(0, Math.min(1, localSaved.splitRatio));
+    } else if (
       typeof this.properties.splitRatio !== "number" ||
       !Number.isFinite(this.properties.splitRatio)
     ) {
       this.properties.splitRatio = 0.5;
+    }
+    this.properties.compareMode = "off";
+    if (this._viewerState) {
+      this._viewerState.toggleShowCompareB = false;
     }
     if (typeof this.updateUI === "function" && this._viewerState) {
       this.updateUI({
@@ -1026,6 +1086,7 @@ export function registerViewerLogic(nodeType) {
     const ret = origOnConnectionsChange
       ? origOnConnectionsChange.apply(this, arguments)
       : undefined;
+    if (this._iseqViewerDisposed) return ret;
     if (typeof this._pushView === "function") {
       this._pushView();
     } else if (typeof this.updateUI === "function" && this._viewerState) {
@@ -1040,8 +1101,10 @@ export function registerViewerLogic(nodeType) {
   };
 
   nodeType.prototype.onExecuted = function (message) {
+    if (this._iseqViewerDisposed) return;
     suppressNativeComfyPreview(this);
     if (origOnExecuted) origOnExecuted.apply(this, arguments);
+    if (this._iseqViewerDisposed) return;
     suppressNativeComfyPreview(this);
     if (typeof this._iseqApplyExecuted === "function") {
       this._iseqApplyExecuted(message);
@@ -1049,6 +1112,7 @@ export function registerViewerLogic(nodeType) {
   };
 
   nodeType.prototype.onRemoved = function () {
+    this._iseqViewerDisposed = true;
     if (typeof this._iseqViewerCleanup === "function") {
       this._iseqViewerCleanup();
       this._iseqViewerCleanup = null;

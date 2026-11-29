@@ -1,19 +1,18 @@
 // web/js/nodes/loader_logic.js
-// Engine and controller layer for ImageSeqLoader (pure file-list generator, per-node isolated state).
+// Engine and controller layer for ImageSeqLoader.
 
 import * as coreApi from "../core/api.js";
 import { setupLoaderUI } from "./loader_ui.js";
 
-const UPLOAD_RETRY_DELAY_MS = 300;
-const DEFAULT_UPLOAD_RETRIES = 5;
-const INIT_SYNC_DELAY_MS = 100;
+const UPLOAD_RETRY_DELAY_MS = 250;
+const DEFAULT_UPLOAD_RETRIES = 4;
+const INIT_SYNC_DELAY_MS = 80;
 const LOCAL_SEQUENCE_PREFIX = "iseq_loader_sequences_v1:";
+const LOCAL_PENDING_CLEAR_PREFIX = "iseq_loader_pending_clear_v1:";
 
 let loaderFallbackSeq = 0;
 
-// ────────────────────────────────────────────────────────────────
-// Pure Loader Engines (Sequence State, Path & File Entry Logic)
-// ────────────────────────────────────────────────────────────────
+// --- Logic & Algorithm ---
 
 export class LoaderSequenceEngine {
   normalizePath(rawPath) {
@@ -33,6 +32,8 @@ export class LoaderSequenceEngine {
         filename,
         source_type: fallbackSourceType,
         size_bytes: null,
+        width: null,
+        height: null,
       };
     }
 
@@ -40,6 +41,15 @@ export class LoaderSequenceEngine {
     const slashIdx = norm.lastIndexOf("/");
     const fallbackDir = slashIdx >= 0 ? norm.slice(0, slashIdx) : "";
     const fallbackName = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+
+    const width =
+      typeof rawItem?.width === "number" && rawItem.width > 0
+        ? Math.floor(rawItem.width)
+        : null;
+    const height =
+      typeof rawItem?.height === "number" && rawItem.height > 0
+        ? Math.floor(rawItem.height)
+        : null;
 
     return {
       index: typeof rawItem?.index === "number" ? rawItem.index : index,
@@ -51,6 +61,8 @@ export class LoaderSequenceEngine {
         typeof rawItem?.size_bytes === "number" && rawItem.size_bytes >= 0
           ? rawItem.size_bytes
           : null,
+      width,
+      height,
     };
   }
 
@@ -74,6 +86,25 @@ export class LoaderSequenceEngine {
     };
   }
 
+  hasResolutionMismatch(items = [], explicitMismatch = null) {
+    if (typeof explicitMismatch === "boolean") {
+      return explicitMismatch;
+    }
+    const dims = new Set();
+    for (const it of Array.isArray(items) ? items : []) {
+      if (
+        it &&
+        typeof it.width === "number" &&
+        it.width > 0 &&
+        typeof it.height === "number" &&
+        it.height > 0
+      ) {
+        dims.add(`${Math.floor(it.width)}x${Math.floor(it.height)}`);
+      }
+    }
+    return dims.size > 1;
+  }
+
   isRemoteEnvironment() {
     if (typeof window === "undefined" || !window.location) return false;
     const host = String(window.location.hostname || "").toLowerCase();
@@ -89,14 +120,6 @@ export class LoaderFileEngine {
     }
     const name = typeof file.name === "string" ? file.name.toLowerCase() : "";
     return /\.(png|jpe?g|webp|gif|bmp|tiff?|avif)$/i.test(name);
-  }
-
-  isTopLevelInSelectedFolder(entry) {
-    const rel = String(entry?.relativePath || entry?.name || "")
-      .replace(/\\/g, "/")
-      .replace(/^\/+/, "");
-    const parts = rel.split("/").filter(Boolean);
-    return parts.length <= 2;
   }
 
   normalizeFileEntries(files) {
@@ -223,7 +246,7 @@ export class LoaderFileEngine {
   }
 }
 
-class LoaderStatusEngine {
+export class LoaderStatusEngine {
   emptyState() {
     return { text: "No folder or files selected", tone: "muted", title: "" };
   }
@@ -260,13 +283,54 @@ class LoaderStatusEngine {
   }
 }
 
+// --- Node Control ---
+
+class LoaderStateStore {
+  constructor(endpoint = "/iseq/loader_sequences") {
+    this.endpoint = endpoint;
+  }
+
+  readLocal(storageKey) {
+    if (typeof window === "undefined" || !window.localStorage || !storageKey) return null;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  writeLocal(storageKey, val) {
+    if (typeof window === "undefined" || !window.localStorage || !storageKey) return;
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(val));
+    } catch (_) {}
+  }
+
+  removeLocal(storageKey) {
+    if (typeof window === "undefined" || !window.localStorage || !storageKey) return;
+    try {
+      window.localStorage.removeItem(storageKey);
+    } catch (_) {}
+  }
+
+  async post(payload) {
+    const resp = await fetch(this.endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return resp.json();
+  }
+}
+
 const sequenceEngine = new LoaderSequenceEngine();
 const loaderFileEngine = new LoaderFileEngine();
 const loaderStatusEngine = new LoaderStatusEngine();
-
-// ────────────────────────────────────────────────────────────────
-// Transport & Persistence Helpers
-// ────────────────────────────────────────────────────────────────
+const loaderStateStore = new LoaderStateStore("/iseq/loader_sequences");
 
 async function requestListImages(params) {
   if (typeof coreApi.listImages === "function") {
@@ -317,7 +381,7 @@ async function requestUploadEntries(entries, nodeId = "") {
     return coreApi.uploadFiles(validEntries, nodeId);
   }
   const formData = new FormData();
-  if (nodeId != null && String(nodeId).trim() !== "") {
+  if (nodeId != null && String(nodeId).trim() !== "" && String(nodeId).trim() !== "-1") {
     formData.append("node_id", String(nodeId).trim());
   }
   for (const item of validEntries) {
@@ -347,52 +411,17 @@ async function requestDeleteUploadedFiles(files) {
   return resp.json();
 }
 
-async function postLoaderSequence(payload) {
-  const resp = await fetch("/iseq/loader_sequences", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return resp.json();
-}
-
 function getLoaderInstanceKey(node) {
   if (!node._iseqLoaderInstanceSeq) {
     loaderFallbackSeq += 1;
     node._iseqLoaderInstanceSeq = loaderFallbackSeq;
   }
+  const rawId = node && node.id != null ? String(node.id).trim() : "";
   const nodePart =
-    node && node.id != null && String(node.id).trim() !== ""
-      ? String(node.id).trim()
+    rawId && rawId !== "-1" && !rawId.startsWith("-")
+      ? rawId
       : `inst_${node._iseqLoaderInstanceSeq}`;
   return `loader:${nodePart}`;
-}
-
-function readLocalLoaderSequence(key) {
-  if (typeof window === "undefined" || !window.localStorage || !key) return null;
-  try {
-    const raw = window.localStorage.getItem(`${LOCAL_SEQUENCE_PREFIX}${key}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writeLocalLoaderSequence(key, seq) {
-  if (typeof window === "undefined" || !window.localStorage || !key) return;
-  try {
-    window.localStorage.setItem(`${LOCAL_SEQUENCE_PREFIX}${key}`, JSON.stringify(seq));
-  } catch (_) {}
-}
-
-function removeLocalLoaderSequence(key) {
-  if (typeof window === "undefined" || !window.localStorage || !key) return;
-  try {
-    window.localStorage.removeItem(`${LOCAL_SEQUENCE_PREFIX}${key}`);
-  } catch (_) {}
 }
 
 function pickLatestSequence(...candidates) {
@@ -400,13 +429,30 @@ function pickLatestSequence(...candidates) {
   let bestTs = -1;
   for (const c of candidates) {
     if (!c || typeof c !== "object") continue;
-    const ts = Number(c.updatedAt) || 0;
+    const ts = Number(c.updatedAt ?? c.markedAt) || 0;
     if (ts >= bestTs) {
       bestTs = ts;
       best = c;
     }
   }
   return best;
+}
+
+function getSnapshotEntryCount(seq) {
+  if (!seq || typeof seq !== "object") return 0;
+  const itemsLen = Array.isArray(seq.items) ? seq.items.length : 0;
+  const filesLen = Array.isArray(seq.files) ? seq.files.length : 0;
+  const uploadedLen = Array.isArray(seq.uploadedFiles) ? seq.uploadedFiles.length : 0;
+  if (itemsLen > 0) return itemsLen;
+  if (filesLen > 0) return filesLen;
+  if (uploadedLen > 0) return uploadedLen;
+  return typeof seq.total === "number" && seq.total > 0 ? Math.floor(seq.total) : 0;
+}
+
+function hasSequencePayload(seq) {
+  if (!seq || typeof seq !== "object") return false;
+  const hasDir = typeof seq.directory === "string" && seq.directory.trim() !== "";
+  return hasDir || getSnapshotEntryCount(seq) > 0;
 }
 
 function findWidget(node, name) {
@@ -418,10 +464,6 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ────────────────────────────────────────────────────────────────
-// Node Controller
-// ────────────────────────────────────────────────────────────────
-
 export function registerLoaderLogic(nodeType) {
   if (!nodeType || !nodeType.prototype) return;
   if (!nodeType.prototype._iseqLoaderUiHooked) {
@@ -431,12 +473,29 @@ export function registerLoaderLogic(nodeType) {
 
   const origNodeCreated = nodeType.prototype.onNodeCreated;
   const origOnConfigure = nodeType.prototype.onConfigure;
+  const origOnExecuted = nodeType.prototype.onExecuted;
   const origOnRemoved = nodeType.prototype.onRemoved;
 
   nodeType.prototype.onConfigure = function () {
     const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
-    if (typeof this._iseqRestoreLoaderSequence === "function") {
-      this._iseqRestoreLoaderSequence({ syncAfter: true });
+    if (this._iseqLoaderLogicInitialized && !this._iseqDisposed) {
+      if (typeof this._iseqRestoreLoaderSequence === "function") {
+        this._iseqRestoreLoaderSequence({ syncAfter: true });
+      }
+      if (typeof this._iseqSyncResolutionMismatchWarning === "function") {
+        this._iseqSyncResolutionMismatchWarning();
+      }
+    }
+    return ret;
+  };
+
+  nodeType.prototype.onExecuted = function (output) {
+    const ret = origOnExecuted ? origOnExecuted.apply(this, arguments) : undefined;
+    if (!this._iseqDisposed && output && Array.isArray(output.resolution_mismatch) && output.resolution_mismatch.length > 0) {
+      this._iseqExplicitMismatch = Boolean(output.resolution_mismatch[0]);
+      if (typeof this._iseqSyncResolutionMismatchWarning === "function") {
+        this._iseqSyncResolutionMismatchWarning();
+      }
     }
     return ret;
   };
@@ -458,26 +517,95 @@ export function registerLoaderLogic(nodeType) {
 
     node._iseqDisposed = false;
     node._iseqApplyingSequence = false;
+    node._iseqOpSeq = 0;
     node._iseqSourceType = initialSourceType;
+    node._iseqExplicitMismatch = null;
     node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
       sourceType: initialSourceType,
     });
+
+    const beginOp = () => {
+      node._iseqOpSeq = (node._iseqOpSeq || 0) + 1;
+      return node._iseqOpSeq;
+    };
+
+    const isStale = (opId) => node._iseqDisposed || opId !== node._iseqOpSeq;
 
     node.getSequenceSnapshot = function () {
       return node._sequenceSnapshot || sequenceEngine.buildSequenceSnapshot();
     };
 
-    const pushStatus = (statusObj) => {
+    const pushStatus = (statusObj, opId = null) => {
       if (node._iseqDisposed || !statusObj) return;
+      if (opId != null && isStale(opId)) return;
       if (typeof node.updateStatus === "function") {
         node.updateStatus(statusObj.text, statusObj.tone, statusObj.title || "");
       }
+    };
+
+    const syncResolutionMismatchWarning = () => {
+      if (node._iseqDisposed || typeof node.setResolutionMismatchWarning !== "function") return;
+      const outW = findWidget(node, "output_method");
+      const method = String(outW?.value || "sequence").toLowerCase();
+      const isImageMode = method === "image";
+
+      const mismatch = sequenceEngine.hasResolutionMismatch(
+        node._sequenceSnapshot?.items || [],
+        node._iseqExplicitMismatch,
+      );
+
+      node.setResolutionMismatchWarning(isImageMode && mismatch);
+    };
+
+    node.setResolutionMismatch = function (mismatch) {
+      node._iseqExplicitMismatch = typeof mismatch === "boolean" ? mismatch : null;
+      syncResolutionMismatchWarning();
     };
 
     const setWidgetValueSilent = (widgetName, nextValue) => {
       const w = findWidget(node, widgetName);
       if (!w) return;
       w.value = nextValue;
+    };
+
+    const getPendingClearRecord = () => {
+      const key = getLoaderInstanceKey(node);
+      const propRec = node.properties?.iseq_pending_clear_sequence;
+      const localRec = loaderStateStore.readLocal(`${LOCAL_PENDING_CLEAR_PREFIX}${key}`);
+      const best = pickLatestSequence(
+        propRec && propRec.markedForDelete ? { ...propRec, updatedAt: propRec.markedAt || 0 } : null,
+        localRec && localRec.markedForDelete ? { ...localRec, updatedAt: localRec.markedAt || 0 } : null,
+      );
+      if (best && best.markedForDelete && hasSequencePayload(best.sequence)) {
+        return best;
+      }
+      return null;
+    };
+
+    const syncReloadButtonState = () => {
+      if (node._iseqDisposed || typeof node.setReloadAvailable !== "function") return;
+      const pending = getPendingClearRecord();
+      const seq = pending?.sequence;
+      if (pending && pending.markedForDelete && hasSequencePayload(seq)) {
+        const count = getSnapshotEntryCount(seq);
+        const countPart = count > 0 ? ` (${count} images)` : "";
+        const dirPart = seq.directory ? ` @ ${seq.directory}` : "";
+        node.setReloadAvailable(true, `Reload previous sequence${countPart}${dirPart}`);
+      } else {
+        node.setReloadAvailable(false);
+      }
+    };
+
+    const setPendingClearRecord = (record) => {
+      const key = getLoaderInstanceKey(node);
+      if (!record) {
+        delete node.properties.iseq_pending_clear_sequence;
+        loaderStateStore.removeLocal(`${LOCAL_PENDING_CLEAR_PREFIX}${key}`);
+      } else {
+        node.properties.iseq_pending_clear_sequence = record;
+        loaderStateStore.writeLocal(`${LOCAL_PENDING_CLEAR_PREFIX}${key}`, record);
+      }
+      syncReloadButtonState();
     };
 
     const collectCurrentSequence = (nowMs = Date.now()) => {
@@ -508,6 +636,18 @@ export function registerLoaderLogic(nodeType) {
         node._iseqSourceType ||
         node.properties?.iseq_loader_sequence?.sourceType ||
         (uploadedFiles.length > 0 ? "uploaded" : "local_path");
+      const snap = node._sequenceSnapshot;
+
+      const items = Array.isArray(snap?.items) ? [...snap.items] : [];
+      const files = Array.isArray(snap?.files) ? [...snap.files] : [];
+      const total =
+        items.length > 0
+          ? items.length
+          : files.length > 0
+            ? files.length
+            : typeof snap?.total === "number" && snap.total >= 0
+              ? Math.floor(snap.total)
+              : uploadedFiles.length;
 
       return {
         directory,
@@ -516,18 +656,24 @@ export function registerLoaderLogic(nodeType) {
         sortOrder,
         sourceType,
         uploadedFiles,
+        total,
+        items,
+        files,
         updatedAt: nowMs,
       };
     };
 
-    const persistSequenceNow = () => {
+    const persistSequenceNow = async (seqOverride = null, opId = null) => {
       if (node._iseqDisposed || node._iseqApplyingSequence) return;
+      if (opId != null && isStale(opId)) return;
       const key = getLoaderInstanceKey(node);
-      const seq = collectCurrentSequence(Date.now());
+      const seq = seqOverride || collectCurrentSequence(Date.now());
       node.properties.iseq_loader_sequence = seq;
-      node.properties.iseq_uploaded_files = [...seq.uploadedFiles];
-      writeLocalLoaderSequence(key, seq);
-      postLoaderSequence({ action: "save", key, sequence: seq }).catch(() => {});
+      node.properties.iseq_uploaded_files = [...(seq.uploadedFiles || [])];
+      loaderStateStore.writeLocal(`${LOCAL_SEQUENCE_PREFIX}${key}`, seq);
+      try {
+        await loaderStateStore.post({ action: "save", key, sequence: seq });
+      } catch (_) {}
     };
 
     const applySequenceToNode = (seq) => {
@@ -552,26 +698,56 @@ export function registerLoaderLogic(nodeType) {
         if (typeof seq.sourceType === "string" && seq.sourceType) {
           node._iseqSourceType = seq.sourceType;
         }
-        node.properties.iseq_loader_sequence = {
-          directory: typeof seq.directory === "string" ? seq.directory : "",
-          includeSubfolders: Boolean(seq.includeSubfolders),
-          fileTypes: typeof seq.fileTypes === "string" ? seq.fileTypes : "all",
-          sortOrder: typeof seq.sortOrder === "string" ? seq.sortOrder : "natural",
+
+        const rawEntries =
+          Array.isArray(seq.items) && seq.items.length > 0
+            ? seq.items
+            : Array.isArray(seq.files) && seq.files.length > 0
+              ? seq.files
+              : Array.isArray(seq.uploadedFiles)
+                ? seq.uploadedFiles
+                : [];
+        const fallbackCount =
+          typeof seq.total === "number" && seq.total >= 0
+            ? Math.floor(seq.total)
+            : rawEntries.length;
+
+        const snap = sequenceEngine.buildSequenceSnapshot({
+          dir: typeof seq.directory === "string" ? seq.directory : "",
+          total: rawEntries.length > 0 ? rawEntries.length : fallbackCount,
+          rawItems: rawEntries,
           sourceType:
             typeof seq.sourceType === "string" && seq.sourceType
               ? seq.sourceType
               : Array.isArray(seq.uploadedFiles) && seq.uploadedFiles.length > 0
                 ? "uploaded"
                 : "local_path",
+        });
+
+        node._sequenceSnapshot = snap;
+        node._iseqExplicitMismatch =
+          typeof seq.resolution_mismatch === "boolean" ? seq.resolution_mismatch : null;
+
+        const normalizedSeq = {
+          directory: snap.directory,
+          includeSubfolders: Boolean(seq.includeSubfolders),
+          fileTypes: typeof seq.fileTypes === "string" ? seq.fileTypes : "all",
+          sortOrder: typeof seq.sortOrder === "string" ? seq.sortOrder : "natural",
+          sourceType: snap.sourceType,
           uploadedFiles: Array.isArray(seq.uploadedFiles) ? [...seq.uploadedFiles] : [],
+          total: snap.total,
+          items: snap.items,
+          files: snap.files,
           updatedAt: Number(seq.updatedAt) || Date.now(),
         };
+        node.properties.iseq_loader_sequence = normalizedSeq;
+        syncResolutionMismatchWarning();
       } finally {
         node._iseqApplyingSequence = false;
       }
     };
 
-    const setDirectoryWidgetValue = (nextDir, triggerCallback = true) => {
+    const setDirectoryWidgetValue = (nextDir, triggerCallback = false) => {
       if (node._iseqDisposed) return;
       const sourceW = findWidget(node, "directory");
       if (!sourceW) return;
@@ -579,15 +755,17 @@ export function registerLoaderLogic(nodeType) {
       if (triggerCallback && typeof sourceW.callback === "function") {
         sourceW.callback(nextDir);
       }
-      persistSequenceNow();
     };
 
     const syncDataAndUI = async (
       expectedMinCount = 0,
       retries = DEFAULT_UPLOAD_RETRIES,
       sourceType = null,
+      fallbackSnapshot = null,
+      opId = null,
     ) => {
-      if (node._iseqDisposed) return;
+      const activeOp = opId ?? node._iseqOpSeq;
+      if (isStale(activeOp)) return;
 
       if (sourceType) {
         node._iseqSourceType = sourceType;
@@ -601,11 +779,27 @@ export function registerLoaderLogic(nodeType) {
 
       const rawDir = sourceW && sourceW.value != null ? String(sourceW.value).trim() : "";
       if (!rawDir) {
+        if (fallbackSnapshot && getSnapshotEntryCount(fallbackSnapshot) > 0) {
+          applySequenceToNode(fallbackSnapshot);
+          await persistSequenceNow(null, activeOp);
+          if (isStale(activeOp)) return;
+          pushStatus(
+            loaderStatusEngine.loadedState(
+              node._sequenceSnapshot.directory,
+              node._sequenceSnapshot.total,
+            ),
+            activeOp,
+          );
+          return;
+        }
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
           sourceType: activeSourceType,
         });
-        pushStatus(loaderStatusEngine.emptyState());
-        persistSequenceNow();
+        node._iseqExplicitMismatch = null;
+        syncResolutionMismatchWarning();
+        await persistSequenceNow(null, activeOp);
+        if (isStale(activeOp)) return;
+        pushStatus(loaderStatusEngine.emptyState(), activeOp);
         return;
       }
 
@@ -617,10 +811,23 @@ export function registerLoaderLogic(nodeType) {
           sort: sortW?.value || "natural",
         });
 
-        if (node._iseqDisposed) return;
+        if (isStale(activeOp)) return;
 
         if (!res) {
-          pushStatus(loaderStatusEngine.loadErrorState("Empty response"));
+          if (fallbackSnapshot && getSnapshotEntryCount(fallbackSnapshot) > 0) {
+            applySequenceToNode(fallbackSnapshot);
+            await persistSequenceNow(null, activeOp);
+            if (isStale(activeOp)) return;
+            pushStatus(
+              loaderStatusEngine.loadedState(
+                node._sequenceSnapshot.directory,
+                node._sequenceSnapshot.total,
+              ),
+              activeOp,
+            );
+            return;
+          }
+          pushStatus(loaderStatusEngine.loadErrorState("Empty response"), activeOp);
           return;
         }
 
@@ -628,65 +835,166 @@ export function registerLoaderLogic(nodeType) {
           typeof res.total === "number" && Number.isFinite(res.total) ? res.total : 0;
         if (total === 0 && expectedMinCount > 0 && retries > 0) {
           await delay(UPLOAD_RETRY_DELAY_MS);
-          return syncDataAndUI(expectedMinCount, retries - 1, activeSourceType);
+          if (isStale(activeOp)) return;
+          return syncDataAndUI(
+            expectedMinCount,
+            retries - 1,
+            activeSourceType,
+            fallbackSnapshot,
+            activeOp,
+          );
+        }
+
+        if (total === 0 && fallbackSnapshot && getSnapshotEntryCount(fallbackSnapshot) > 0) {
+          applySequenceToNode(fallbackSnapshot);
+          await persistSequenceNow(null, activeOp);
+          if (isStale(activeOp)) return;
+          pushStatus(
+            loaderStatusEngine.loadedState(
+              node._sequenceSnapshot.directory,
+              node._sequenceSnapshot.total,
+            ),
+            activeOp,
+          );
+          return;
         }
 
         if (res.ok === false) {
-          pushStatus(loaderStatusEngine.loadErrorState(res.error || "Invalid directory"));
+          pushStatus(loaderStatusEngine.loadErrorState(res.error || "Invalid directory"), activeOp);
           return;
         }
 
         const resolvedDir = typeof res.dir === "string" && res.dir ? res.dir : rawDir;
-        const rawEntries =
+        let rawEntries =
           Array.isArray(res.items) && res.items.length > 0
             ? res.items
             : Array.isArray(res.files)
               ? res.files
               : [];
 
+        if (
+          activeSourceType === "uploaded" &&
+          Array.isArray(node.properties?.iseq_uploaded_files) &&
+          node.properties.iseq_uploaded_files.length > 0
+        ) {
+          const allowedNames = new Set(
+            node.properties.iseq_uploaded_files.map((rel) =>
+              sequenceEngine.normalizePath(rel).split("/").pop()?.toLowerCase(),
+            ),
+          );
+          const scoped = rawEntries.filter((ent) => {
+            const p = typeof ent === "string" ? ent : ent?.path || ent?.filename || "";
+            const base = sequenceEngine.normalizePath(p).split("/").pop()?.toLowerCase();
+            return base && allowedNames.has(base);
+          });
+          if (scoped.length > 0) {
+            rawEntries = scoped;
+          }
+        }
+
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
           dir: resolvedDir,
-          total,
+          total: rawEntries.length,
           rawItems: rawEntries,
           sourceType: activeSourceType,
         });
+        node._iseqExplicitMismatch =
+          typeof res.resolution_mismatch === "boolean" ? res.resolution_mismatch : null;
+        syncResolutionMismatchWarning();
 
-        persistSequenceNow();
-        pushStatus(loaderStatusEngine.loadedState(resolvedDir, total));
+        await persistSequenceNow(null, activeOp);
+        if (isStale(activeOp)) return;
+        pushStatus(loaderStatusEngine.loadedState(resolvedDir, node._sequenceSnapshot.total), activeOp);
       } catch (err) {
-        pushStatus(loaderStatusEngine.loadErrorState(err?.message || "Error loading folder"));
+        if (isStale(activeOp)) return;
+        if (fallbackSnapshot && getSnapshotEntryCount(fallbackSnapshot) > 0) {
+          applySequenceToNode(fallbackSnapshot);
+          await persistSequenceNow(null, activeOp);
+          if (isStale(activeOp)) return;
+          pushStatus(
+            loaderStatusEngine.loadedState(
+              node._sequenceSnapshot.directory,
+              node._sequenceSnapshot.total,
+            ),
+            activeOp,
+          );
+          return;
+        }
+        pushStatus(loaderStatusEngine.loadErrorState(err?.message || "Error loading folder"), activeOp);
       }
     };
 
+    node._iseqSyncResolutionMismatchWarning = syncResolutionMismatchWarning;
+
     node._iseqRestoreLoaderSequence = async ({ syncAfter = true } = {}) => {
-      if (node._iseqDisposed) return;
+      const opId = beginOp();
+      if (isStale(opId)) return;
+
       const key = getLoaderInstanceKey(node);
       const propSeq = node.properties?.iseq_loader_sequence || null;
-      const localSeq = readLocalLoaderSequence(key);
+      const localSeq = loaderStateStore.readLocal(`${LOCAL_SEQUENCE_PREFIX}${key}`);
 
       let serverSeq = null;
+      let serverPending = null;
       try {
-        const resp = await postLoaderSequence({ action: "get", key });
-        if (resp && resp.ok && resp.sequence && typeof resp.sequence === "object") {
-          serverSeq = resp.sequence;
+        const resp = await loaderStateStore.post({ action: "get", key });
+        if (isStale(opId)) return;
+        if (resp && resp.ok) {
+          if (resp.sequence && typeof resp.sequence === "object") {
+            serverSeq = resp.sequence;
+          }
+          if (
+            resp.pendingClear &&
+            typeof resp.pendingClear === "object" &&
+            resp.pendingClear.markedForDelete
+          ) {
+            serverPending = {
+              ...resp.pendingClear,
+              updatedAt: Number(resp.pendingClear.markedAt) || 0,
+            };
+          }
         }
       } catch (_) {}
 
-      if (node._iseqDisposed) return;
+      if (isStale(opId)) return;
 
       const chosen = pickLatestSequence(propSeq, localSeq, serverSeq);
-      if (chosen) {
+      if (chosen && hasSequencePayload(chosen)) {
         applySequenceToNode(chosen);
-        writeLocalLoaderSequence(key, node.properties.iseq_loader_sequence);
+        loaderStateStore.writeLocal(
+          `${LOCAL_SEQUENCE_PREFIX}${key}`,
+          node.properties.iseq_loader_sequence,
+        );
+      } else {
+        node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
+          sourceType: "local_path",
+        });
+        node._iseqExplicitMismatch = null;
+        syncResolutionMismatchWarning();
+        pushStatus(loaderStatusEngine.emptyState(), opId);
       }
 
-      if (syncAfter) {
-        await syncDataAndUI(0, 0);
+      const localPending = getPendingClearRecord();
+      const chosenPending = pickLatestSequence(localPending, serverPending);
+      if (
+        chosenPending &&
+        chosenPending.markedForDelete &&
+        hasSequencePayload(chosenPending.sequence)
+      ) {
+        setPendingClearRecord(chosenPending);
+      } else {
+        syncReloadButtonState();
       }
+
+      if (syncAfter && chosen && hasSequencePayload(chosen)) {
+        await syncDataAndUI(0, 0, null, chosen, opId);
+      }
+      syncResolutionMismatchWarning();
     };
 
     node.onBrowseServerClicked = async (customDir = null) => {
-      if (node._iseqDisposed) return null;
+      const opId = beginOp();
+      if (isStale(opId)) return null;
 
       const sourceW = findWidget(node, "directory");
       const startDir =
@@ -696,39 +1004,46 @@ export function registerLoaderLogic(nodeType) {
             ? String(sourceW.value).trim()
             : "";
 
-      pushStatus(loaderStatusEngine.browsingState(startDir));
+      pushStatus(loaderStatusEngine.browsingState(startDir), opId);
 
       try {
         const browseRes = await requestServerBrowse({ dir: startDir });
-        if (node._iseqDisposed) return null;
+        if (isStale(opId)) return null;
 
         if (!browseRes || browseRes.ok === false) {
-          pushStatus(loaderStatusEngine.loadErrorState(browseRes?.error || "Browse failed"));
+          pushStatus(loaderStatusEngine.loadErrorState(browseRes?.error || "Browse failed"), opId);
           return browseRes || null;
         }
 
         if (typeof node.openServerBrowser === "function") {
           node.openServerBrowser(browseRes, async (pickedDir) => {
-            if (!pickedDir || node._iseqDisposed) return;
+            const pickOp = beginOp();
+            if (!pickedDir || isStale(pickOp)) return;
+            node.properties.iseq_uploaded_files = [];
+            setPendingClearRecord(null);
             setDirectoryWidgetValue(pickedDir, false);
-            await syncDataAndUI(0, 0, "server_browse");
+            await syncDataAndUI(0, 0, "server_browse", null, pickOp);
           });
         } else if (typeof browseRes.dir === "string" && browseRes.dir) {
+          node.properties.iseq_uploaded_files = [];
+          setPendingClearRecord(null);
           setDirectoryWidgetValue(browseRes.dir, false);
-          await syncDataAndUI(0, 0, "server_browse");
+          await syncDataAndUI(0, 0, "server_browse", null, opId);
         }
 
         return browseRes;
       } catch (err) {
         pushStatus(
           loaderStatusEngine.loadErrorState(err?.message || "Server browse unavailable"),
+          opId,
         );
         return null;
       }
     };
 
     node.onAutoFolderPickClicked = async (preferredDir = null) => {
-      if (node._iseqDisposed) return null;
+      const opId = beginOp();
+      if (isStale(opId)) return null;
 
       const sourceW = findWidget(node, "directory");
       const widgetDir = sourceW && sourceW.value != null ? String(sourceW.value).trim() : "";
@@ -737,14 +1052,16 @@ export function registerLoaderLogic(nodeType) {
       if (!sequenceEngine.isRemoteEnvironment()) {
         try {
           const picked = await requestNativeFolderPick(currentDir);
-          if (node._iseqDisposed) return null;
+          if (isStale(opId)) return null;
 
           if (picked && picked.ok && typeof picked.path === "string" && picked.path) {
             if (typeof node.setBrowserDrawerActive === "function") {
               node.setBrowserDrawerActive(false);
             }
+            node.properties.iseq_uploaded_files = [];
+            setPendingClearRecord(null);
             setDirectoryWidgetValue(picked.path, false);
-            await syncDataAndUI(0, 0, "local_path");
+            await syncDataAndUI(0, 0, "local_path", null, opId);
             return picked;
           }
           if (picked && picked.cancelled) {
@@ -753,9 +1070,7 @@ export function registerLoaderLogic(nodeType) {
             }
             return picked;
           }
-        } catch (_) {
-          // Native picker unavailable -> fallback to server browse drawer
-        }
+        } catch (_) {}
       }
 
       if (typeof node.setBrowserDrawerActive === "function") {
@@ -765,7 +1080,8 @@ export function registerLoaderLogic(nodeType) {
     };
 
     const handleFileOrDropEntries = async (rawEntries, { isFolderSelection = false } = {}) => {
-      if (node._iseqDisposed) return;
+      const opId = beginOp();
+      if (isStale(opId)) return;
 
       if (typeof node.setBrowserDrawerActive === "function") {
         node.setBrowserDrawerActive(false);
@@ -774,13 +1090,7 @@ export function registerLoaderLogic(nodeType) {
       const subW = findWidget(node, "include_subfolders");
       const allowSubfolders = subW ? Boolean(subW.value) : false;
 
-      let normalized = loaderFileEngine.normalizeFileEntries(rawEntries);
-      if (isFolderSelection && !allowSubfolders) {
-        normalized = normalized.filter((entry) =>
-          loaderFileEngine.isTopLevelInSelectedFolder(entry),
-        );
-      }
-
+      const normalized = loaderFileEngine.normalizeFileEntries(rawEntries);
       const imageEntries = normalized.filter((entry) =>
         loaderFileEngine.isImageFile(entry.file),
       );
@@ -788,18 +1098,27 @@ export function registerLoaderLogic(nodeType) {
       if (imageEntries.length === 0) {
         pushStatus(
           loaderStatusEngine.loadErrorState("No image files found in selected folder"),
+          opId,
         );
         return;
       }
 
-      pushStatus(loaderStatusEngine.uploadingState(imageEntries.length));
+      pushStatus(loaderStatusEngine.uploadingState(imageEntries.length), opId);
 
       try {
+        const prevUploaded = Array.isArray(node.properties?.iseq_uploaded_files)
+          ? [...node.properties.iseq_uploaded_files]
+          : [];
+        if (prevUploaded.length > 0) {
+          await requestDeleteUploadedFiles(prevUploaded).catch(() => {});
+          if (isStale(opId)) return;
+        }
+
         const data = await requestUploadEntries(imageEntries, node.id);
-        if (node._iseqDisposed) return;
+        if (isStale(opId)) return;
 
         if (!data || data.ok === false) {
-          pushStatus(loaderStatusEngine.uploadFailedState(data?.error || "Upload failed"));
+          pushStatus(loaderStatusEngine.uploadFailedState(data?.error || "Upload failed"), opId);
           return;
         }
 
@@ -808,20 +1127,15 @@ export function registerLoaderLogic(nodeType) {
           : Array.isArray(data.uploaded)
             ? data.uploaded
             : [];
-        if (uploadedList.length > 0) {
-          const existing = Array.isArray(node.properties.iseq_uploaded_files)
-            ? node.properties.iseq_uploaded_files
-            : [];
-          node.properties.iseq_uploaded_files = Array.from(
-            new Set([...existing, ...uploadedList]),
-          );
-        }
+        const uniqueUploaded = Array.from(new Set(uploadedList));
+        node.properties.iseq_uploaded_files = uniqueUploaded;
+        setPendingClearRecord(null);
+        node._iseqSourceType = "uploaded";
 
         let resolvedDir = typeof data.dir === "string" ? data.dir : "";
-        if (uploadedList.length > 0 && resolvedDir && isFolderSelection && !allowSubfolders) {
-          const firstRel = String(uploadedList[0]).replace(/\\/g, "/");
+        if (uniqueUploaded.length > 0 && resolvedDir && isFolderSelection && !allowSubfolders) {
+          const firstRel = String(uniqueUploaded[0]).replace(/\\/g, "/");
           const relParts = firstRel.split("/").filter(Boolean);
-          // relParts format: ["iseq_uploads", "node_10", "Wallpaper", "img25.jpg"]
           if (relParts.length >= 4) {
             const subFolderRel = relParts.slice(2, -1).join("/");
             const baseClean = resolvedDir.replace(/\/+$/, "");
@@ -835,81 +1149,201 @@ export function registerLoaderLogic(nodeType) {
         if (Array.isArray(data.items) && data.items.length > 0) {
           node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
             dir: resolvedDir,
-            total: typeof data.total === "number" ? data.total : data.items.length,
+            total: data.items.length,
             rawItems: data.items,
             sourceType: "uploaded",
           });
-          persistSequenceNow();
+          node._iseqExplicitMismatch =
+            typeof data.resolution_mismatch === "boolean"
+              ? data.resolution_mismatch
+              : null;
+          syncResolutionMismatchWarning();
+          const nextSeq = collectCurrentSequence(Date.now());
+          await persistSequenceNow(nextSeq, opId);
+          if (isStale(opId)) return;
           pushStatus(
             loaderStatusEngine.loadedState(resolvedDir, node._sequenceSnapshot.total),
+            opId,
+          );
+        } else if (uniqueUploaded.length > 0) {
+          const baseClean = (resolvedDir || "").replace(/\/+$/, "");
+          const batchItems = uniqueUploaded.map((relPath, idx) => {
+            const normRel = sequenceEngine.normalizePath(relPath);
+            const filename = normRel.split("/").pop() || normRel;
+            const fullPath = baseClean ? `${baseClean}/${filename}` : normRel;
+            return {
+              index: idx,
+              path: fullPath,
+              source_dir: baseClean,
+              filename,
+              source_type: "uploaded",
+            };
+          });
+          node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
+            dir: resolvedDir,
+            total: batchItems.length,
+            rawItems: batchItems,
+            sourceType: "uploaded",
+          });
+          node._iseqExplicitMismatch = null;
+          syncResolutionMismatchWarning();
+          const nextSeq = collectCurrentSequence(Date.now());
+          await persistSequenceNow(nextSeq, opId);
+          if (isStale(opId)) return;
+          pushStatus(
+            loaderStatusEngine.loadedState(resolvedDir, node._sequenceSnapshot.total),
+            opId,
           );
         } else {
-          await syncDataAndUI(imageEntries.length, DEFAULT_UPLOAD_RETRIES, "uploaded");
+          await syncDataAndUI(imageEntries.length, DEFAULT_UPLOAD_RETRIES, "uploaded", null, opId);
         }
       } catch (err) {
-        pushStatus(loaderStatusEngine.networkErrorState(err?.message));
+        if (isStale(opId)) return;
+        pushStatus(loaderStatusEngine.networkErrorState(err?.message), opId);
       }
     };
 
     node.onRescanClicked = () => {
-      syncDataAndUI(0, 0);
+      if (node._iseqDisposed) return;
+      const opId = beginOp();
+      syncDataAndUI(0, 0, null, null, opId);
     };
 
-    // Only deletes files explicitly recorded as uploaded by this node instance.
     node.onClearClicked = async () => {
-      if (node._iseqDisposed) return;
+      const opId = beginOp();
+      if (isStale(opId)) return;
 
       if (typeof node.setBrowserDrawerActive === "function") {
         node.setBrowserDrawerActive(false);
       }
 
-      const uploaded = Array.isArray(node.properties?.iseq_uploaded_files)
-        ? [...node.properties.iseq_uploaded_files]
-        : [];
+      const currentSeq = collectCurrentSequence(Date.now());
+      const hasPayload = hasSequencePayload(currentSeq);
+      const prevMarked = getPendingClearRecord();
 
-      if (uploaded.length > 0) {
-        try {
-          await requestDeleteUploadedFiles(uploaded);
-        } catch (err) {
-          if (!node._iseqDisposed) {
-            pushStatus(
-              loaderStatusEngine.loadErrorState(
-                err?.message || "Failed to clean uploaded files",
-              ),
-            );
+      if (prevMarked && prevMarked.markedForDelete && prevMarked.sequence) {
+        const currentSet = new Set(
+          (currentSeq.uploadedFiles || []).map((f) => String(f).replace(/\\/g, "/")),
+        );
+        const oldUploaded = Array.isArray(prevMarked.sequence.uploadedFiles)
+          ? prevMarked.sequence.uploadedFiles.filter(
+              (f) =>
+                typeof f === "string" &&
+                f.trim() &&
+                !currentSet.has(f.trim().replace(/\\/g, "/")),
+            )
+          : [];
+        if (oldUploaded.length > 0) {
+          try {
+            await requestDeleteUploadedFiles(oldUploaded);
+          } catch (err) {
+            if (!isStale(opId)) {
+              pushStatus(
+                loaderStatusEngine.loadErrorState(
+                  err?.message || "Failed to clean previous marked files",
+                ),
+                opId,
+              );
+            }
+            return;
           }
-          return;
         }
       }
 
-      if (node._iseqDisposed) return;
+      if (isStale(opId)) return;
 
-      node.properties.iseq_uploaded_files = [];
-      node._iseqSourceType = "local_path";
-      node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot();
-      setDirectoryWidgetValue("", false);
+      if (hasPayload) {
+        setPendingClearRecord({
+          markedForDelete: true,
+          markedAt: Date.now(),
+          sequence: currentSeq,
+        });
+      } else {
+        setPendingClearRecord(null);
+      }
+
+      node._iseqApplyingSequence = true;
+      try {
+        node.properties.iseq_uploaded_files = [];
+        node._iseqSourceType = "local_path";
+        node._iseqExplicitMismatch = null;
+        node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({
+          sourceType: "local_path",
+        });
+        setDirectoryWidgetValue("", false);
+        delete node.properties.iseq_loader_sequence;
+        syncResolutionMismatchWarning();
+      } finally {
+        node._iseqApplyingSequence = false;
+      }
 
       const key = getLoaderInstanceKey(node);
-      delete node.properties.iseq_loader_sequence;
-      removeLocalLoaderSequence(key);
-      postLoaderSequence({ action: "clear", key }).catch(() => {});
+      loaderStateStore.removeLocal(`${LOCAL_SEQUENCE_PREFIX}${key}`);
+      try {
+        await loaderStateStore.post({
+          action: "clear",
+          key,
+          pendingSequence: hasPayload ? currentSeq : null,
+        });
+      } catch (_) {}
 
-      pushStatus(loaderStatusEngine.emptyState());
+      if (isStale(opId)) return;
+      pushStatus(loaderStatusEngine.emptyState(), opId);
+    };
+
+    node.onReloadSequenceClicked = async () => {
+      const opId = beginOp();
+      if (isStale(opId)) return;
+
+      const pending = getPendingClearRecord();
+      if (!pending || !pending.markedForDelete || !hasSequencePayload(pending.sequence)) {
+        syncReloadButtonState();
+        return;
+      }
+
+      const restoredSeq = {
+        ...pending.sequence,
+        updatedAt: Date.now(),
+      };
+
+      setPendingClearRecord(null);
+      applySequenceToNode(restoredSeq);
+      await persistSequenceNow(restoredSeq, opId);
+      if (isStale(opId)) return;
+
+      const key = getLoaderInstanceKey(node);
+      loaderStateStore.post({ action: "consume_pending", key }).catch(() => {});
+
+      await syncDataAndUI(0, 0, restoredSeq.sourceType || null, restoredSeq, opId);
     };
 
     node.onFilesSelected = async (files, options = {}) => {
+      if (node._iseqDisposed) return;
       await handleFileOrDropEntries(files, options);
     };
 
     node.onItemsDropped = async (items) => {
+      if (node._iseqDisposed) return;
       const subW = findWidget(node, "include_subfolders");
       const allowSubfolders = subW ? Boolean(subW.value) : false;
       const droppedEntries = await loaderFileEngine.collectDroppedEntries(
         items,
         allowSubfolders,
       );
+      if (node._iseqDisposed) return;
       await handleFileOrDropEntries(droppedEntries, { isFolderSelection: false });
     };
+
+    const outMethodW = findWidget(node, "output_method");
+    if (outMethodW) {
+      const origOutCb = outMethodW.callback;
+      outMethodW.callback = function () {
+        if (origOutCb) origOutCb.apply(this, arguments);
+        if (!node._iseqDisposed) {
+          syncResolutionMismatchWarning();
+        }
+      };
+    }
 
     for (const widgetName of [
       "directory",
@@ -922,15 +1356,28 @@ export function registerLoaderLogic(nodeType) {
         const origCallback = widget.callback;
         widget.callback = function () {
           if (origCallback) origCallback.apply(this, arguments);
-          if (node._iseqApplyingSequence) return;
-          persistSequenceNow();
-          syncDataAndUI(0, 0);
+          if (node._iseqDisposed || node._iseqApplyingSequence) return;
+          const opId = beginOp();
+          if (widgetName === "directory") {
+            node.properties.iseq_uploaded_files = [];
+            node._iseqSourceType = "local_path";
+            setPendingClearRecord(null);
+          }
+          persistSequenceNow(null, opId).then(() => {
+            if (!isStale(opId)) {
+              syncDataAndUI(0, 0, null, null, opId);
+            }
+          });
         };
       }
     }
 
+    syncResolutionMismatchWarning();
     node._iseqLoaderInitTimer = setTimeout(() => {
-      node._iseqRestoreLoaderSequence({ syncAfter: true });
+      node._iseqLoaderInitTimer = null;
+      if (!node._iseqDisposed) {
+        node._iseqRestoreLoaderSequence({ syncAfter: true });
+      }
     }, INIT_SYNC_DELAY_MS);
 
     return ret;
@@ -938,6 +1385,7 @@ export function registerLoaderLogic(nodeType) {
 
   nodeType.prototype.onRemoved = function () {
     this._iseqDisposed = true;
+    this._iseqOpSeq = (this._iseqOpSeq || 0) + 1;
     if (this._iseqLoaderInitTimer) {
       clearTimeout(this._iseqLoaderInitTimer);
       this._iseqLoaderInitTimer = null;

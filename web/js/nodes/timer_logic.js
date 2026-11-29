@@ -1,23 +1,24 @@
 // web/js/nodes/timer_logic.js
 // Engine and controller layer for ImageSeqTimer.
-// Supports both ImageSeqQueuer-coordinated batch runs and standalone/non-Queuer workflows.
+// Includes two switchable ETA smoothing algorithms via ETA_SMOOTHING_MODE.
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 import { setupTimerUI } from "./timer_ui.js";
 
+// Switch between "history_damped" (cumulative avg weighted higher early on)
+// and "recent_weighted" (70% latest step cost, 30% cumulative avg).
+export const ETA_SMOOTHING_MODE = "history_damped";
+
 const DOUBLE_CLICK_MS = 350;
 const FLASH_DURATION_MS = 130;
 const MAX_DISPLAY_MS = (99 * 3600 + 99 * 60 + 99) * 1000;
-const ETA_FIRST_STEP_MIN_MS = 1500;
 const POLL_INTERVAL_MS = 250;
 const POLL_IDLE_GRACE_MS = 1500;
 const QUEUER_TRAIL_GUARD_MS = 2000;
 const UI_REFRESH_MS = 100;
 
-// ────────────────────────────────────────────────────────────────
-// Pure Timer & Lifecycle Engines (Decoupled from Controller/DOM)
-// ────────────────────────────────────────────────────────────────
+// --- Logic & Algorithm ---
 
 class ComputeClock {
   constructor() {
@@ -48,13 +49,13 @@ class ComputeClock {
 
   reset(keepRunning = false) {
     this.baseMs = 0;
-    this.syncAt = performance.now();
+    this.syncAt = keepRunning ? performance.now() : 0;
     this.isPaused = false;
     this.isRunning = !!keepRunning;
   }
 
   stop() {
-    if (this.isRunning && !this.isPaused) {
+    if (this.isRunning && !this.isPaused && this.syncAt > 0) {
       this.baseMs += performance.now() - this.syncAt;
     }
     this.isRunning = false;
@@ -63,9 +64,9 @@ class ComputeClock {
   }
 
   getMs() {
-    let ms = this.baseMs;
+    let ms = Math.max(0, this.baseMs);
     if (this.isRunning && !this.isPaused && this.syncAt > 0) {
-      ms += performance.now() - this.syncAt;
+      ms += Math.max(0, performance.now() - this.syncAt);
     }
     return ms;
   }
@@ -95,23 +96,42 @@ class TotalClock {
 
   stop() {
     if (this.isRunning) {
-      this.frozenMs = Date.now() - this.startTime;
+      this.frozenMs = Math.max(this.frozenMs, Date.now() - this.startTime);
       this.isRunning = false;
     }
   }
 
   getMs() {
-    return this.isRunning ? Date.now() - this.startTime : this.frozenMs;
+    if (this.isRunning && this.startTime > 0) {
+      return Math.max(0, Date.now() - this.startTime);
+    }
+    return Math.max(0, this.frozenMs);
   }
 }
 
+function computeSmoothedStepMs({ mode, completedCount, effectiveMs, thisCostMs }) {
+  const avgHistory = effectiveMs / completedCount;
+  if (mode === "recent_weighted") {
+    return avgHistory * 0.3 + thisCostMs * 0.7;
+  }
+  const latestWeight = completedCount <= 2 ? 0.2 : 0.3;
+  return avgHistory * (1 - latestWeight) + thisCostMs * latestWeight;
+}
+
 class EtaClock {
-  constructor() {
+  constructor(smoothingMode = ETA_SMOOTHING_MODE) {
+    this.smoothingMode = smoothingMode;
     this.isRunning = false;
     this.frozenEtaMs = MAX_DISPLAY_MS;
     this.completedCount = 0;
     this.smoothedCostMs = 0;
     this.lastTotalClockMs = 0;
+  }
+
+  setSmoothingMode(mode) {
+    if (mode === "history_damped" || mode === "recent_weighted") {
+      this.smoothingMode = mode;
+    }
   }
 
   start() {
@@ -131,12 +151,11 @@ class EtaClock {
     this.start();
   }
 
-  // Keep 99:99:99 until at least 1 image completes with meaningful elapsed time.
   calculateOnce(completedCount, total, currentTotalClockMs) {
     if (!this.isRunning || !total || total <= 0) return;
     const realCompleted = Math.max(0, Math.floor(Number(completedCount) || 0));
     const safeClockMs = Math.max(0, Number(currentTotalClockMs) || 0);
-    if (realCompleted < 1 || (realCompleted === 1 && safeClockMs < ETA_FIRST_STEP_MIN_MS)) {
+    if (realCompleted < 1 || safeClockMs <= 0) {
       this.frozenEtaMs = MAX_DISPLAY_MS;
       return;
     }
@@ -149,8 +168,12 @@ class EtaClock {
           : effectiveMs;
       this.lastTotalClockMs = effectiveMs;
 
-      const avgHistory = effectiveMs / this.completedCount;
-      this.smoothedCostMs = avgHistory * 0.3 + thisCostMs * 0.7;
+      this.smoothedCostMs = computeSmoothedStepMs({
+        mode: this.smoothingMode,
+        completedCount: this.completedCount,
+        effectiveMs,
+        thisCostMs,
+      });
 
       const remaining = Math.max(0, total - this.completedCount);
       this.frozenEtaMs =
@@ -171,35 +194,79 @@ class ProgressEngine {
   constructor() {
     this.current = 0;
     this.total = 0;
+    this.startStep = 1;
+    this.completedSteps = 0;
+    this.sessionCompletedSteps = 0;
     this.status = "READY";
     this.isCompleted = false;
   }
 
-  start(total = 1) {
-    this.current = 0;
-    this.total = total > 0 ? total : 1;
+  start(total = 1, startStep = 1) {
+    const safeTotal = total > 0 ? Math.floor(total) : 1;
+    const rawStart = Number(startStep);
+    const safeStart =
+      Number.isFinite(rawStart) && rawStart >= 1
+        ? Math.min(safeTotal, Math.floor(rawStart))
+        : 1;
+    this.total = safeTotal;
+    this.startStep = safeStart;
+    this.current = safeTotal > 0 ? safeStart : 0;
+    this.completedSteps = Math.max(0, safeStart - 1);
+    this.sessionCompletedSteps = 0;
     this.status = "RUNNING";
     this.isCompleted = false;
   }
 
-  update(data = {}) {
-    if (this.status !== "RUNNING") return;
-    if (data.total != null && data.total > 0) this.total = data.total;
-    if (data.current != null && Number(data.current) >= 0) {
-      const rawCur = Math.floor(Number(data.current));
-      const clamped = Math.min(
-        rawCur,
-        this.total > 0 ? this.total : rawCur,
-      );
-      if (clamped >= this.current) {
-        this.current = clamped;
-      }
+  syncTotal(total) {
+    if (this.status !== "RUNNING" && this.status !== "FINALIZING") return;
+    const n = Math.floor(Number(total) || 0);
+    if (n > 0) {
+      this.total = Math.max(this.total, n);
+      if (this.current < this.startStep) this.current = this.startStep;
+      if (this.current > this.total) this.current = this.total;
     }
   }
 
-  markCompleted() {
+  completeStep(total) {
+    if (this.status !== "RUNNING" && this.status !== "FINALIZING") return;
+    if (total != null && Number(total) > 0) {
+      this.total = Math.max(this.total, Math.floor(Number(total)));
+    }
+    this.sessionCompletedSteps += 1;
+    this.completedSteps = Math.min(
+      this.total > 0 ? this.total : Number.MAX_SAFE_INTEGER,
+      Math.max(this.completedSteps + 1, this.startStep + this.sessionCompletedSteps - 1),
+    );
+    const nextCurrent = this.startStep + this.sessionCompletedSteps;
     if (this.total > 0) {
+      this.current = Math.min(this.total, nextCurrent);
+    } else {
+      this.current = nextCurrent;
+    }
+  }
+
+  markFinalizing() {
+    if (this.status === "RUNNING") {
+      this.status = "FINALIZING";
+    }
+  }
+
+  markCompleted(explicitTotal = null) {
+    const candidateTotal =
+      explicitTotal != null && Number(explicitTotal) > 0
+        ? Math.floor(Number(explicitTotal))
+        : this.total;
+    if (candidateTotal > 0) {
+      this.total = Math.max(this.total, candidateTotal);
       this.current = this.total;
+      this.completedSteps = this.total;
+    } else if (this.total > 0) {
+      this.current = this.total;
+      this.completedSteps = this.total;
+    } else {
+      this.total = Math.max(1, this.total || 1);
+      this.current = this.total;
+      this.completedSteps = this.total;
     }
     this.isCompleted = true;
     this.status = "COMPLETED";
@@ -208,36 +275,84 @@ class ProgressEngine {
   markStopped(nextStatus = "READY") {
     this.isCompleted = false;
     this.status = nextStatus;
+    if (this.total > 0) {
+      const capped = Math.max(1, Math.min(this.total, this.completedSteps || 1));
+      this.current = capped;
+    }
   }
 
   resetAll() {
     this.current = 0;
     this.total = 0;
+    this.startStep = 1;
+    this.completedSteps = 0;
+    this.sessionCompletedSteps = 0;
     this.status = "READY";
     this.isCompleted = false;
   }
 
   getDisplayText() {
     if (this.status === "READY") return "READY";
-    if (this.current >= 0 && this.total > 0) {
-      return `${this.current} / ${this.total}`;
+    if (this.total > 0) {
+      const shown = Math.max(1, Math.min(this.total, this.current || this.startStep || 1));
+      return `${shown} / ${this.total}`;
     }
     return this.status;
   }
 }
 
+class QueuerLinkAdapter {
+  normalizeStartPayload(detail = {}) {
+    const isLinkedChannel =
+      detail?.channel === "iseq_queuer_link" ||
+      detail?.isCheckpointResume !== undefined ||
+      detail?.startStep !== undefined;
+    const rawTotal = Number(detail?.total);
+    const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : 1;
+
+    const rawStep =
+      detail?.startStep !== undefined && detail?.startStep !== null
+        ? Number(detail.startStep)
+        : detail?.current !== undefined && detail?.current !== null
+          ? Number(detail.current)
+          : 1;
+
+    const startStep =
+      isLinkedChannel && Number.isFinite(rawStep) && rawStep >= 1
+        ? Math.min(total, Math.floor(rawStep))
+        : 1;
+
+    return {
+      isLinkedChannel,
+      isCheckpointResume: Boolean(detail?.isCheckpointResume) || startStep > 1,
+      total,
+      startStep,
+      sessionRemainingTotal: Math.max(1, total - startStep + 1),
+    };
+  }
+}
+
+const queuerLinkAdapter = new QueuerLinkAdapter();
+
 class RunLifecycleEngine {
   constructor() {
-    this.phase = "IDLE"; // "IDLE" | "RUNNING" | "STOPPING" | "COMPLETED" | "INTERRUPTED" | "ERROR"
-    this.source = "NONE"; // "NONE" | "QUEUER" | "STANDALONE"
+    this.phase = "IDLE";
+    this.source = "NONE";
     this.activeNodeId = null;
     this.activeRunId = null;
     this.runSeq = 0;
     this.lastQueuerEndTime = 0;
+    this.isCheckpointResume = false;
+    this.startStep = 1;
+    this.pendingQueueEnd = false;
   }
 
   isActive() {
-    return this.phase === "RUNNING" || this.phase === "STOPPING";
+    return (
+      this.phase === "RUNNING" ||
+      this.phase === "FINALIZING" ||
+      this.phase === "STOPPING"
+    );
   }
 
   isQueuerManaged() {
@@ -254,30 +369,54 @@ class RunLifecycleEngine {
   }
 
   onQueueStart(detail = {}) {
+    const linkInfo = queuerLinkAdapter.normalizeStartPayload(detail);
     this.runSeq += 1;
     this.source = "QUEUER";
     this.lastQueuerEndTime = 0;
+    this.pendingQueueEnd = false;
     this.activeRunId =
       detail.runId != null ? String(detail.runId) : `iseq-run-${this.runSeq}`;
     this.activeNodeId = detail.nodeId != null ? String(detail.nodeId) : null;
+    this.isCheckpointResume = linkInfo.isCheckpointResume;
+    this.startStep = linkInfo.startStep;
     this.phase = "RUNNING";
     return {
       action: "START_ALL",
-      total: detail.total || 1,
+      total: linkInfo.total,
+      startStep: linkInfo.startStep,
+      isCheckpointResume: linkInfo.isCheckpointResume,
     };
   }
 
   onStandaloneStart(detail = {}) {
     if (this.isActive()) return { action: "NOOP" };
     if (this.isInQueuerTrailGuard()) return { action: "NOOP" };
+    const rawTotal = Number(detail?.total);
+    const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : 1;
+    const rawStep =
+      detail?.startStep !== undefined && detail?.startStep !== null
+        ? Number(detail.startStep)
+        : detail?.current !== undefined && detail?.current !== null
+          ? Number(detail.current)
+          : 1;
+    const startStep =
+      Number.isFinite(rawStep) && rawStep >= 1
+        ? Math.min(total, Math.floor(rawStep))
+        : 1;
+
     this.runSeq += 1;
     this.source = "STANDALONE";
+    this.pendingQueueEnd = false;
     this.activeRunId = `standalone-run-${this.runSeq}`;
     this.activeNodeId = detail.nodeId != null ? String(detail.nodeId) : null;
+    this.isCheckpointResume = false;
+    this.startStep = startStep;
     this.phase = "RUNNING";
     return {
       action: "START_ALL",
-      total: detail.total || 1,
+      total,
+      startStep,
+      isCheckpointResume: false,
     };
   }
 
@@ -286,10 +425,8 @@ class RunLifecycleEngine {
       return { action: "NOOP" };
     }
     return {
-      action: "TICK",
-      current: detail.current,
-      completed: detail.completed,
-      total: detail.total,
+      action: "SYNC_TOTAL",
+      total: detail.total || progress.total || 1,
     };
   }
 
@@ -297,6 +434,7 @@ class RunLifecycleEngine {
     if (!this.isActive() || !this.isMatchingRun(detail)) {
       return { action: "NOOP" };
     }
+    this.pendingQueueEnd = false;
     this.phase = "STOPPING";
     return { action: "KEEP_RUNNING_UNTIL_STOPPED" };
   }
@@ -307,12 +445,15 @@ class RunLifecycleEngine {
     }
     const wasQueuer = this.isQueuerManaged();
     if (this.phase === "STOPPING") {
+      this.pendingQueueEnd = false;
       if (wasQueuer) this.lastQueuerEndTime = Date.now();
       return this.settleAbort("INTERRUPT");
     }
     if (this.isActive()) {
+      this.pendingQueueEnd = true;
+      this.phase = "FINALIZING";
       if (wasQueuer) this.lastQueuerEndTime = Date.now();
-      return this.settleCompletion();
+      return { action: "WAIT_FOR_FINAL_STEP" };
     }
     return { action: "NOOP" };
   }
@@ -321,6 +462,7 @@ class RunLifecycleEngine {
     if (!this.isMatchingRun(detail)) {
       return { action: "NOOP" };
     }
+    this.pendingQueueEnd = false;
     if (this.isQueuerManaged()) {
       this.lastQueuerEndTime = Date.now();
     }
@@ -328,14 +470,24 @@ class RunLifecycleEngine {
   }
 
   onExecutionSuccess() {
-    if (!this.isActive() || this.isQueuerManaged()) {
-      return { action: "NOOP" };
+    if (!this.isActive()) return { action: "NOOP" };
+    if (this.isQueuerManaged()) {
+      if (this.phase === "FINALIZING" && this.pendingQueueEnd) {
+        this.pendingQueueEnd = false;
+        this.lastQueuerEndTime = Date.now();
+        return {
+          action: "FINALIZE_COMPLETED",
+          total: progress.total,
+        };
+      }
+      return { action: "STEP_DONE" };
     }
     return this.settleCompletion();
   }
 
   onExecutionError() {
     if (!this.isActive()) return { action: "NOOP" };
+    this.pendingQueueEnd = false;
     if (this.isQueuerManaged()) {
       this.lastQueuerEndTime = Date.now();
     }
@@ -344,6 +496,7 @@ class RunLifecycleEngine {
 
   onExecutionInterrupted() {
     if (!this.isActive()) return { action: "NOOP" };
+    this.pendingQueueEnd = false;
     if (this.isQueuerManaged()) {
       this.lastQueuerEndTime = Date.now();
     }
@@ -352,18 +505,20 @@ class RunLifecycleEngine {
 
   onIdlePollDetected({ isExecuting, queueRemaining, current = 0, total = 0 }) {
     if (isExecuting && !this.isActive()) {
-      return this.onStandaloneStart({ total: total || 1 });
+      return this.onStandaloneStart({ total: total || 1, current });
     }
     if (!this.isActive()) return { action: "NOOP" };
     if (!isExecuting && queueRemaining === 0) {
       if (this.phase === "STOPPING") {
+        this.pendingQueueEnd = false;
         if (this.isQueuerManaged()) this.lastQueuerEndTime = Date.now();
         return this.settleAbort("INTERRUPT");
       }
       if (!this.isQueuerManaged()) {
         return this.settleCompletion();
       }
-      if (total > 0 && current >= total) {
+      if (this.phase === "FINALIZING" || (total > 0 && current >= total)) {
+        this.pendingQueueEnd = false;
         this.lastQueuerEndTime = Date.now();
         return this.settleCompletion();
       }
@@ -379,6 +534,7 @@ class RunLifecycleEngine {
     this.source = "NONE";
     this.activeNodeId = null;
     this.activeRunId = null;
+    this.pendingQueueEnd = false;
     return { action: "STOP_COMPLETED" };
   }
 
@@ -391,6 +547,7 @@ class RunLifecycleEngine {
     this.source = "NONE";
     this.activeNodeId = null;
     this.activeRunId = null;
+    this.pendingQueueEnd = false;
     return { action: "STOP_ABORT", statusLabel };
   }
 
@@ -400,14 +557,17 @@ class RunLifecycleEngine {
       this.source = "NONE";
       this.activeNodeId = null;
       this.activeRunId = null;
+      this.pendingQueueEnd = false;
     }
   }
 }
 
+// --- Node Control ---
+
 const timer = {
   compute: new ComputeClock(),
   total: new TotalClock(),
-  eta: new EtaClock(),
+  eta: new EtaClock(ETA_SMOOTHING_MODE),
 };
 const progress = new ProgressEngine();
 const lifecycle = new RunLifecycleEngine();
@@ -440,22 +600,57 @@ function applyLifecycleEffect(effect) {
     timer.compute.start();
     timer.total.start();
     timer.eta.start();
-    progress.start(effect.total);
+    progress.start(effect.total, effect.startStep || 1);
     return;
   }
 
-  if (effect.action === "TICK") {
+  if (effect.action === "SYNC_TOTAL") {
     lastPollTime = Date.now();
-    const completedCount =
-      typeof effect.completed === "number"
-        ? Math.max(0, Math.floor(effect.completed))
-        : 0;
-    progress.update({ current: completedCount, total: effect.total });
-    timer.eta.calculateOnce(
-      completedCount,
-      progress.total || effect.total,
-      timer.total.getMs(),
-    );
+    progress.syncTotal(effect.total);
+    return;
+  }
+
+  if (effect.action === "WAIT_FOR_FINAL_STEP") {
+    lastPollTime = Date.now();
+    progress.markFinalizing();
+    return;
+  }
+
+  if (effect.action === "STEP_DONE") {
+    lastPollTime = Date.now();
+    progress.completeStep();
+    if (lifecycle.isCheckpointResume) {
+      const sessionRemaining = Math.max(0, progress.total - progress.completedSteps);
+      const sessionSampleSpan = Math.max(
+        1,
+        progress.sessionCompletedSteps + sessionRemaining,
+      );
+      timer.eta.calculateOnce(
+        Math.max(1, progress.sessionCompletedSteps),
+        sessionSampleSpan,
+        timer.total.getMs(),
+      );
+    } else {
+      timer.eta.calculateOnce(
+        progress.completedSteps,
+        progress.total,
+        timer.total.getMs(),
+      );
+    }
+    return;
+  }
+
+  if (effect.action === "FINALIZE_COMPLETED") {
+    lastCompletionTime = Date.now();
+    progress.completeStep(effect.total);
+    timer.compute.stop();
+    timer.total.stop();
+    timer.eta.stop();
+    progress.markCompleted(effect.total || progress.total);
+    lifecycle.phase = "COMPLETED";
+    lifecycle.source = "NONE";
+    lifecycle.activeNodeId = null;
+    lifecycle.activeRunId = null;
     return;
   }
 
@@ -464,7 +659,7 @@ function applyLifecycleEffect(effect) {
     timer.compute.stop();
     timer.total.stop();
     timer.eta.stop();
-    progress.markCompleted();
+    progress.markCompleted(progress.total);
     return;
   }
 
@@ -604,10 +799,6 @@ function resolveStatusColor(displayText, currentProgress) {
   return "#00BFFF";
 }
 
-// ────────────────────────────────────────────────────────────────
-// Node Controller
-// ────────────────────────────────────────────────────────────────
-
 export function registerTimerLogic(nodeType) {
   if (!nodeType || !nodeType.prototype) return;
   if (!nodeType.prototype._iseqTimerUiHooked) {
@@ -624,6 +815,7 @@ export function registerTimerLogic(nodeType) {
 
     if (node._iseqTimerLogicInitialized) return ret;
     node._iseqTimerLogicInitialized = true;
+    node._iseqTimerDisposed = false;
 
     node._lastDigitClick = 0;
     node._flashTime = 0;
@@ -632,6 +824,7 @@ export function registerTimerLogic(nodeType) {
     node.onColorChanged = () => {};
 
     const pushState = () => {
+      if (node._iseqTimerDisposed) return;
       const mode = node.properties?.displayMode || "COMPUTE";
       let displayMs = 0;
       if (mode === "COMPUTE") displayMs = timer.compute.getMs();
@@ -665,6 +858,7 @@ export function registerTimerLogic(nodeType) {
     };
 
     node.onLedClick = (now = Date.now()) => {
+      if (node._iseqTimerDisposed) return;
       const mode = node.properties?.displayMode || "COMPUTE";
       const prevClick = node._lastDigitClick || 0;
       const isDoubleClick = prevClick > 0 && now - prevClick < DOUBLE_CLICK_MS;
@@ -717,7 +911,7 @@ export function registerTimerLogic(nodeType) {
     }
 
     node._iseqRefreshTimer = setInterval(() => {
-      if (!node.graph) return;
+      if (node._iseqTimerDisposed || !node.graph) return;
       pushState();
     }, UI_REFRESH_MS);
 
@@ -726,6 +920,7 @@ export function registerTimerLogic(nodeType) {
   };
 
   nodeType.prototype.onRemoved = function () {
+    this._iseqTimerDisposed = true;
     if (this._iseqRefreshTimer) {
       clearInterval(this._iseqRefreshTimer);
       this._iseqRefreshTimer = null;

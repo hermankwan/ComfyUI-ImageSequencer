@@ -5,10 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-# ────────────────────────────────────────────────────────────────
-# Constants
-# ────────────────────────────────────────────────────────────────
-
 IMAGE_EXTS: tuple[str, ...] = (
     ".png",
     ".jpg",
@@ -44,10 +40,6 @@ THUMB_DEFAULT: int = 128
 MASK_FALLBACK_SIZE: int = 64
 
 
-# ────────────────────────────────────────────────────────────────
-# Data Models
-# ────────────────────────────────────────────────────────────────
-
 @dataclass(frozen=True)
 class ImageItem:
     """Metadata for a single image file."""
@@ -58,13 +50,18 @@ class ImageItem:
     mtime: float
     size: int
     ext: str
+    width: Optional[int] = None
+    height: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "path": self.path.replace("\\", "/"),
             "rel_path": self.rel_path.replace("\\", "/"),
             "mtime": self.mtime,
             "size": self.size,
+            "width": self.width,
+            "height": self.height,
         }
 
 
@@ -75,13 +72,17 @@ class ScanResult:
     dir: str
     total: int
     files: list[ImageItem] = field(default_factory=list)
+    resolution_mismatch: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        serialized_files = [item.to_dict() for item in self.files]
         return {
             "ok": True,
             "dir": self.dir,
             "total": self.total,
-            "files": [item.to_dict() for item in self.files],
+            "files": serialized_files,
+            "items": serialized_files,
+            "resolution_mismatch": bool(self.resolution_mismatch),
         }
 
 
@@ -103,10 +104,6 @@ class BrowseItem:
         }
 
 
-# ────────────────────────────────────────────────────────────────
-# Source Input Model (V2)
-# ────────────────────────────────────────────────────────────────
-
 @dataclass
 class SourceInput:
     """Unified input model for directory scans or explicit file lists."""
@@ -123,6 +120,10 @@ class SourceInput:
         base_dir = raw_dir if isinstance(raw_dir, str) else ""
 
         raw_files = data.get("files", [])
-        files = [f for f in raw_files if isinstance(f, str) and f] if isinstance(raw_files, list) else []
+        files = (
+            [f for f in raw_files if isinstance(f, str) and f]
+            if isinstance(raw_files, list)
+            else []
+        )
 
         return cls(base_dir=base_dir, files=files)

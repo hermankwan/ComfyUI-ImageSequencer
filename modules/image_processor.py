@@ -32,17 +32,37 @@ def _is_subpath(target_path: str, root_dir: str) -> bool:
     if not target_path or not root_dir:
         return False
     try:
-        return (
-            os.path.commonpath([os.path.abspath(target_path), os.path.abspath(root_dir)])
-            == os.path.abspath(root_dir)
-        )
+        return os.path.commonpath(
+            [os.path.abspath(target_path), os.path.abspath(root_dir)]
+        ) == os.path.abspath(root_dir)
     except ValueError:
         return False
 
 
-# ────────────────────────────────────────────────────────────────
-# Scanner
-# ────────────────────────────────────────────────────────────────
+def _read_dimensions(file_path: str) -> Tuple[Optional[int], Optional[int]]:
+    try:
+        with Image.open(file_path) as im:
+            oriented = ImageOps.exif_transpose(im)
+            w, h = oriented.size
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                return int(w), int(h)
+    except Exception:
+        pass
+    return None, None
+
+
+def _compute_resolution_mismatch(items: Iterable[ImageItem]) -> bool:
+    dims: set[Tuple[int, int]] = set()
+    for item in items:
+        if (
+            isinstance(item.width, int)
+            and isinstance(item.height, int)
+            and item.width > 0
+            and item.height > 0
+        ):
+            dims.add((item.width, item.height))
+    return len(dims) > 1
+
 
 class ImageScanner:
     """Scan a directory and produce an unsorted list of ImageItem objects."""
@@ -55,7 +75,9 @@ class ImageScanner:
     ) -> ScanResult:
         normalized_dir = normalize_dir(directory)
         if not normalized_dir or not os.path.isdir(normalized_dir):
-            raise FileNotFoundError(f"Directory does not exist or is inaccessible: {directory!r}")
+            raise FileNotFoundError(
+                f"Directory does not exist or is inaccessible: {directory!r}"
+            )
 
         exts = FILE_TYPE_MAP.get(file_types, IMAGE_EXTS)
         items: list[ImageItem] = []
@@ -70,6 +92,7 @@ class ImageScanner:
                         stat_info = os.stat(full_path)
                     except OSError:
                         continue
+                    w, h = _read_dimensions(full_path)
                     items.append(
                         ImageItem(
                             name=filename,
@@ -78,6 +101,8 @@ class ImageScanner:
                             mtime=stat_info.st_mtime,
                             size=stat_info.st_size,
                             ext=os.path.splitext(filename)[1].lower(),
+                            width=w,
+                            height=h,
                         )
                     )
         else:
@@ -97,6 +122,7 @@ class ImageScanner:
                     stat_info = entry.stat()
                 except OSError:
                     continue
+                w, h = _read_dimensions(entry.path)
                 items.append(
                     ImageItem(
                         name=entry.name,
@@ -105,15 +131,18 @@ class ImageScanner:
                         mtime=stat_info.st_mtime,
                         size=stat_info.st_size,
                         ext=os.path.splitext(entry.name)[1].lower(),
+                        width=w,
+                        height=h,
                     )
                 )
 
-        return ScanResult(dir=normalized_dir, total=len(items), files=items)
+        return ScanResult(
+            dir=normalized_dir,
+            total=len(items),
+            files=items,
+            resolution_mismatch=_compute_resolution_mismatch(items),
+        )
 
-
-# ────────────────────────────────────────────────────────────────
-# Sorter
-# ────────────────────────────────────────────────────────────────
 
 class ImageSorter:
     """Sort a collection of ImageItem objects without mutating the input."""
@@ -130,15 +159,13 @@ class ImageSorter:
         elif order == "size":
             sorted_items.sort(key=lambda item: (item.size, natural_sort_key(item.name)))
         elif order == "modified_time":
-            sorted_items.sort(key=lambda item: (item.mtime, natural_sort_key(item.name)))
+            sorted_items.sort(
+                key=lambda item: (item.mtime, natural_sort_key(item.name))
+            )
         else:
             sorted_items.sort(key=lambda item: natural_sort_key(item.path))
         return sorted_items
 
-
-# ────────────────────────────────────────────────────────────────
-# Validator
-# ────────────────────────────────────────────────────────────────
 
 class ImageValidator:
     """Validate image file existence and readability."""
@@ -158,10 +185,6 @@ class ImageValidator:
         except Exception:
             return False
 
-
-# ────────────────────────────────────────────────────────────────
-# Loader
-# ────────────────────────────────────────────────────────────────
 
 class ImageLoader:
     """Load an image file into ComfyUI (IMAGE tensor, MASK tensor) format."""
@@ -189,10 +212,6 @@ class ImageLoader:
         return image_tensor, mask
 
 
-# ────────────────────────────────────────────────────────────────
-# Transformer: Pure Tensor & PIL Scaling / Cropping Policy
-# ────────────────────────────────────────────────────────────────
-
 @dataclass(frozen=True)
 class SizePolicy:
     """Resolution & aspect-ratio policy for Queuer / sequence outputs."""
@@ -201,7 +220,7 @@ class SizePolicy:
     target_max_side: int = 1024
     proportional_only: bool = True
     allow_upscale: bool = False
-    crop_mode: str = "center_crop"  # "center_crop" | "fit_pad"
+    crop_mode: str = "center_crop"
     target_width: Optional[int] = None
     target_height: Optional[int] = None
 
@@ -216,7 +235,9 @@ class ImageTransformer:
         if image.ndim == 3:
             return image.unsqueeze(0)
         if image.ndim != 4:
-            raise ValueError(f"Expected 3D or 4D image tensor, got shape {tuple(image.shape)}")
+            raise ValueError(
+                f"Expected 3D or 4D image tensor, got shape {tuple(image.shape)}"
+            )
         return image
 
     @staticmethod
@@ -255,10 +276,11 @@ class ImageTransformer:
             return tensor
 
         orig_dtype = tensor.dtype
-        # [B, H, W, C] -> [B, C, H, W]
         nchw = tensor.permute(0, 3, 1, 2).to(dtype=torch.float32)
 
-        interp_mode = mode if mode in ("bilinear", "bicubic", "area", "nearest") else "bicubic"
+        interp_mode = (
+            mode if mode in ("bilinear", "bicubic", "area", "nearest") else "bicubic"
+        )
         kwargs = {}
         if interp_mode in ("bilinear", "bicubic"):
             kwargs["align_corners"] = False
@@ -307,9 +329,13 @@ class ImageTransformer:
         pad_top = (th - cur_h) // 2
         pad_bottom = th - cur_h - pad_top
 
-        # [B, H, W, C] -> [B, C, H, W] -> pad -> [B, H, W, C]
         nchw = tensor.permute(0, 3, 1, 2)
-        padded = F.pad(nchw, (pad_left, pad_right, pad_top, pad_bottom), mode="constant", value=pad_value)
+        padded = F.pad(
+            nchw,
+            (pad_left, pad_right, pad_top, pad_bottom),
+            mode="constant",
+            value=pad_value,
+        )
         return padded.permute(0, 2, 3, 1).contiguous()
 
     @staticmethod
@@ -323,10 +349,18 @@ class ImageTransformer:
     ) -> torch.Tensor:
         """Apply scaling/cropping policy to a [B, H, W, C] tensor."""
         base = policy or SizePolicy()
-        active_uniform = base.uniform_max_side if uniform_max_side is None else bool(uniform_max_side)
-        active_max = base.target_max_side if target_max_side is None else int(target_max_side)
+        active_uniform = (
+            base.uniform_max_side
+            if uniform_max_side is None
+            else bool(uniform_max_side)
+        )
+        active_max = (
+            base.target_max_side if target_max_side is None else int(target_max_side)
+        )
         active_prop = (
-            base.proportional_only if proportional_only is None else bool(proportional_only)
+            base.proportional_only
+            if proportional_only is None
+            else bool(proportional_only)
         )
 
         tensor = ImageTransformer._ensure_bhwc(image)
@@ -335,7 +369,6 @@ class ImageTransformer:
 
         _, cur_h, cur_w, _ = tensor.shape
 
-        # Pure proportional max-side scaling
         if active_prop:
             new_w, new_h = ImageTransformer.compute_proportional_size(
                 width=cur_w,
@@ -343,9 +376,10 @@ class ImageTransformer:
                 target_max_side=active_max,
                 allow_upscale=base.allow_upscale,
             )
-            return ImageTransformer.resize_tensor_bhwc(tensor, new_w, new_h, mode="bicubic")
+            return ImageTransformer.resize_tensor_bhwc(
+                tensor, new_w, new_h, mode="bicubic"
+            )
 
-        # Non-proportional / aligned mode: scale to cover or fit target box and crop/pad
         dst_w = max(1, int(base.target_width or active_max))
         dst_h = max(1, int(base.target_height or active_max))
 
@@ -353,14 +387,19 @@ class ImageTransformer:
             scale = min(dst_w / float(max(1, cur_w)), dst_h / float(max(1, cur_h)))
             scaled_w = max(1, int(math.floor(cur_w * scale)))
             scaled_h = max(1, int(math.floor(cur_h * scale)))
-            scaled = ImageTransformer.resize_tensor_bhwc(tensor, scaled_w, scaled_h, mode="bicubic")
-            return ImageTransformer.pad_to_size_tensor_bhwc(scaled, dst_w, dst_h, pad_value=0.0)
+            scaled = ImageTransformer.resize_tensor_bhwc(
+                tensor, scaled_w, scaled_h, mode="bicubic"
+            )
+            return ImageTransformer.pad_to_size_tensor_bhwc(
+                scaled, dst_w, dst_h, pad_value=0.0
+            )
 
-        # Default non-proportional mode: scale to cover (dst_w, dst_h), then center-crop
         scale = max(dst_w / float(max(1, cur_w)), dst_h / float(max(1, cur_h)))
         scaled_w = max(dst_w, int(math.ceil(cur_w * scale)))
         scaled_h = max(dst_h, int(math.ceil(cur_h * scale)))
-        scaled = ImageTransformer.resize_tensor_bhwc(tensor, scaled_w, scaled_h, mode="bicubic")
+        scaled = ImageTransformer.resize_tensor_bhwc(
+            tensor, scaled_w, scaled_h, mode="bicubic"
+        )
         return ImageTransformer.center_crop_tensor_bhwc(scaled, dst_w, dst_h)
 
     @staticmethod
@@ -374,10 +413,18 @@ class ImageTransformer:
     ) -> Image.Image:
         """Apply the same sizing/cropping policy to a PIL Image."""
         base = policy or SizePolicy()
-        active_uniform = base.uniform_max_side if uniform_max_side is None else bool(uniform_max_side)
-        active_max = base.target_max_side if target_max_side is None else int(target_max_side)
+        active_uniform = (
+            base.uniform_max_side
+            if uniform_max_side is None
+            else bool(uniform_max_side)
+        )
+        active_max = (
+            base.target_max_side if target_max_side is None else int(target_max_side)
+        )
         active_prop = (
-            base.proportional_only if proportional_only is None else bool(proportional_only)
+            base.proportional_only
+            if proportional_only is None
+            else bool(proportional_only)
         )
 
         oriented = ImageOps.exif_transpose(pil_image)
@@ -447,10 +494,6 @@ def apply_size_policy(
     raise TypeError(f"Unsupported image target type: {type(target).__name__}")
 
 
-# ────────────────────────────────────────────────────────────────
-# SourceInput Resolver (V2)
-# ────────────────────────────────────────────────────────────────
-
 def process_source(
     source: SourceInput,
     file_types: str = "all",
@@ -479,6 +522,7 @@ def process_source(
             else:
                 rel_path = os.path.basename(file_path)
 
+            w, h = _read_dimensions(file_path)
             items.append(
                 ImageItem(
                     name=os.path.basename(file_path),
@@ -487,6 +531,8 @@ def process_source(
                     mtime=stat_info.st_mtime,
                     size=stat_info.st_size,
                     ext=os.path.splitext(file_path)[1].lower(),
+                    width=w,
+                    height=h,
                 )
             )
 
@@ -495,15 +541,21 @@ def process_source(
         else:
             result_dir = os.path.dirname(items[0].path) if items else ""
 
-        result = ScanResult(dir=result_dir, total=len(items), files=items)
-        result.files = ImageSorter.sort(result.files, sort_order)
-        return result
+        sorted_files = ImageSorter.sort(items, sort_order)
+        return ScanResult(
+            dir=result_dir,
+            total=len(sorted_files),
+            files=sorted_files,
+            resolution_mismatch=_compute_resolution_mismatch(sorted_files),
+        )
 
     if not root_dir or not os.path.isdir(root_dir):
         raise FileNotFoundError(f"Directory does not exist: {source.base_dir!r}")
 
     result = ImageScanner.scan(root_dir, file_types, include_subdirs)
     result.files = ImageSorter.sort(result.files, sort_order)
+    result.total = len(result.files)
+    result.resolution_mismatch = _compute_resolution_mismatch(result.files)
     return result
 
 

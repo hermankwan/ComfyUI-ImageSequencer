@@ -28,6 +28,8 @@ from .viewer import (
     ImageSeqViewer,
 )
 
+# --- Node Mappings ---
+
 NODE_CLASS_MAPPINGS: dict = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict = {}
 
@@ -40,6 +42,10 @@ for _class_map, _display_map in (
 ):
     NODE_CLASS_MAPPINGS.update(_class_map)
     NODE_DISPLAY_NAME_MAPPINGS.update(_display_map)
+
+del _class_map, _display_map
+
+# --- Exports ---
 
 __all__ = [
     "ImageSeqLoader",

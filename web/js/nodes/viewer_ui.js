@@ -1,9 +1,11 @@
 // web/js/nodes/viewer_ui.js
+// View and UI layer for ImageSeqViewer.
+
 import { createNodeUIDOMBox } from "../core/dombox.js";
 
 const STYLE_ID = "iseq-viewer-style";
-const INITIAL_NODE_W = 560;
-const INITIAL_NODE_H = 560;
+const INITIAL_NODE_W = 500;
+const INITIAL_NODE_H = 520;
 
 const FLAG_META = {
   none: { label: "Flag", badge: "", title: "Flag: None (click to cycle)" },
@@ -11,6 +13,8 @@ const FLAG_META = {
   rework: { label: "Rework", badge: "RW", badgeColor: "#c27803", title: "Flag: Rework" },
   reject: { label: "Reject", badge: "X", badgeColor: "#c81e1e", title: "Flag: Reject" },
 };
+
+// --- UI Builders & Helpers ---
 
 function formatFileSize(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
@@ -38,6 +42,7 @@ function ensureViewerStyles() {
     .iseq-v-stage {
       position: relative;
       flex: 1 1 auto;
+      min-width: 0;
       min-height: 60px;
       background: #1d1d1d;
       display: flex;
@@ -49,9 +54,20 @@ function ensureViewerStyles() {
       position: relative;
       width: 100%;
       height: 100%;
+      min-width: 0;
+      min-height: 0;
       display: flex;
       align-items: center;
       justify-content: center;
+      overflow: hidden;
+    }
+    .iseq-v-stage-box {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
+      flex: 1 1 auto;
       overflow: hidden;
     }
     .iseq-v-img-layer {
@@ -59,16 +75,15 @@ function ensureViewerStyles() {
       inset: 0;
       width: 100%;
       height: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+      min-width: 0;
+      min-height: 0;
       pointer-events: none;
     }
     .iseq-v-img {
-      max-width: 100%;
-      max-height: 100%;
-      width: auto;
-      height: auto;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
       object-fit: contain;
       display: block;
     }
@@ -77,9 +92,8 @@ function ensureViewerStyles() {
       inset: 0;
       width: 100%;
       height: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+      min-width: 0;
+      min-height: 0;
       pointer-events: none;
       clip-path: inset(0 0 0 50%);
     }
@@ -239,6 +253,10 @@ function ensureViewerStyles() {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      transition: color 0.14s ease;
+    }
+    .iseq-v-info-text:hover {
+      color: #e6e6e6;
     }
     .iseq-v-actions {
       display: flex;
@@ -275,14 +293,18 @@ function ensureViewerStyles() {
   `;
 }
 
+// --- Node UI Setup ---
+
 export function setupViewerUI(nodeType) {
   const origNodeCreated = nodeType.prototype.onNodeCreated;
+  const origOnRemoved = nodeType.prototype.onRemoved;
 
   nodeType.prototype.onNodeCreated = function () {
     const ret = origNodeCreated ? origNodeCreated.apply(this, arguments) : undefined;
     const node = this;
     if (node._iseqViewerUiInitialized) return ret;
     node._iseqViewerUiInitialized = true;
+    node._iseqViewerUiDisposed = false;
 
     ensureViewerStyles();
 
@@ -301,6 +323,10 @@ export function setupViewerUI(nodeType) {
 
     const upperDOMStageInner = document.createElement("div");
     upperDOMStageInner.className = "iseq-v-stage-inner";
+
+    const upperDOMStageBox = document.createElement("div");
+    upperDOMStageBox.className = "iseq-v-stage-box";
+    upperDOMStageBox.style.display = "none";
 
     const upperDOMBaseLayer = document.createElement("div");
     upperDOMBaseLayer.className = "iseq-v-img-layer";
@@ -345,10 +371,14 @@ export function setupViewerUI(nodeType) {
     upperDOMNewFrameBtn.textContent = "New frame ↓";
     upperDOMNewFrameBtn.style.display = "none";
 
-    upperDOMStageInner.append(
+    upperDOMStageBox.append(
       upperDOMBaseLayer,
       upperDOMWipeOverlay,
       upperDOMWipeDivider,
+    );
+
+    upperDOMStageInner.append(
+      upperDOMStageBox,
       upperDOMEmptyLabel,
     );
     upperDOMStage.append(
@@ -371,6 +401,7 @@ export function setupViewerUI(nodeType) {
     upperDOMFilmstrip.addEventListener(
       "wheel",
       (e) => {
+        if (node._iseqViewerUiDisposed) return;
         e.preventDefault();
         e.stopPropagation();
         const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
@@ -427,8 +458,24 @@ export function setupViewerUI(nodeType) {
     let rafId = null;
     const thumbCards = [];
 
+    const cancelPendingFrame = () => {
+      if (rafId == null) return;
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      } else {
+        clearTimeout(rafId);
+      }
+      rafId = null;
+    };
+
+    node._iseqCancelViewerRaf = () => {
+      draggingWipe = false;
+      cancelPendingFrame();
+    };
+
     const updateSplitVisual = (ratio) => {
-      const clamped = Math.max(0, Math.min(1, Number(ratio) || 0.5));
+      const num = Number(ratio);
+      const clamped = Number.isFinite(num) ? Math.max(0, Math.min(1, num)) : 0.5;
       const pct = (clamped * 100).toFixed(1);
       upperDOMWipeOverlay.style.clipPath = `inset(0 0 0 ${pct}%)`;
       upperDOMWipeDivider.style.left = `${pct}%`;
@@ -436,12 +483,13 @@ export function setupViewerUI(nodeType) {
     };
 
     const getRatioFromEvent = (e) => {
-      const rect = upperDOMStageInner.getBoundingClientRect();
+      const rect = upperDOMStageBox.getBoundingClientRect();
       if (!rect || rect.width <= 0) return 0.5;
       return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     };
 
     upperDOMWipeDivider.addEventListener("pointerdown", (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       e.preventDefault();
       draggingWipe = true;
@@ -449,7 +497,7 @@ export function setupViewerUI(nodeType) {
     });
 
     upperDOMStageInner.addEventListener("pointermove", (e) => {
-      if (!draggingWipe) return;
+      if (node._iseqViewerUiDisposed || !draggingWipe) return;
       e.stopPropagation();
       const ratio = getRatioFromEvent(e);
       currentState.splitRatio = ratio;
@@ -469,6 +517,7 @@ export function setupViewerUI(nodeType) {
     upperDOMWipeDivider.addEventListener("pointercancel", endWipeDrag);
 
     upperDOMStageInner.addEventListener("click", (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       if (!draggingWipe && currentState.compareMode === "toggle") {
         node.onToggleCompareSide?.();
@@ -476,15 +525,18 @@ export function setupViewerUI(nodeType) {
     });
 
     upperDOMNewFrameBtn.addEventListener("click", (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       node.onJumpToLatest?.();
     });
 
     const triggerPrev = (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       node.onPrevImage?.();
     };
     const triggerNext = (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       node.onNextImage?.();
     };
@@ -495,20 +547,23 @@ export function setupViewerUI(nodeType) {
     upperDOMNextBtn.addEventListener("click", triggerNext);
 
     lowerDOMCompareBtn.addEventListener("click", (e) => {
+      if (node._iseqViewerUiDisposed || lowerDOMCompareBtn.disabled) return;
       e.stopPropagation();
-      if (lowerDOMCompareBtn.disabled) return;
       node.onCycleCompareMode?.();
     });
     lowerDOMFlagBtn.addEventListener("click", (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       node.onCycleFlag?.(currentState.currentIndex);
     });
     lowerDOMFollowBtn.addEventListener("click", (e) => {
+      if (node._iseqViewerUiDisposed) return;
       e.stopPropagation();
       node.onToggleFollowLock?.();
     });
 
     upperDOMBaseImg.addEventListener("load", () => {
+      if (node._iseqViewerUiDisposed) return;
       const idx = currentState.currentIndex;
       if (upperDOMBaseImg.naturalWidth > 0 && upperDOMBaseImg.naturalHeight > 0) {
         node.onImageDimensionsLoaded?.(
@@ -558,6 +613,7 @@ export function setupViewerUI(nodeType) {
           btn.appendChild(tImg);
           const idxCopy = i;
           btn.addEventListener("click", (e) => {
+            if (node._iseqViewerUiDisposed) return;
             e.stopPropagation();
             node.onThumbnailSelected?.(idxCopy);
           });
@@ -585,6 +641,7 @@ export function setupViewerUI(nodeType) {
     };
 
     const renderInfoBox = () => {
+      if (node._iseqViewerUiDisposed) return;
       const images = currentState.images || [];
       const idx = currentState.currentIndex || 0;
       const item = images[idx];
@@ -624,23 +681,40 @@ export function setupViewerUI(nodeType) {
       }
 
       const cleanDir = String(item.path || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      const nameLabel = item.filename || "image";
-      const fileSpec = cleanDir ? `${cleanDir}/${nameLabel}` : nameLabel;
-      const w = item.width || upperDOMBaseImg.naturalWidth || 0;
-      const h = item.height || upperDOMBaseImg.naturalHeight || 0;
-      const resSpec = w > 0 && h > 0 ? `${w} x ${h} px` : "";
-      const sizeSpec = formatFileSize(item.sizeBytes);
+      const rawName = String(item.filename || "").trim();
+      const nameSpec = rawName && !rawName.startsWith("Preview (") ? rawName : "n/a";
 
-      const parts = [fileSpec];
-      if (resSpec) parts.push(resSpec);
-      if (sizeSpec) parts.push(sizeSpec);
+      const w = Number(item.width || upperDOMBaseImg.naturalWidth || 0);
+      const h = Number(item.height || upperDOMBaseImg.naturalHeight || 0);
+      const resSpec =
+        Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0
+          ? `${Math.round(w)} x ${Math.round(h)} pixels`
+          : "n/a";
 
-      lowerDOMInfoText.textContent = parts.join(" | ");
-      lowerDOMInfoText.title = parts.join(" | ");
+      const sizeSpec = formatFileSize(item.sizeBytes) || "n/a";
+
+      const rawFullPath = String(item.fullPath || "").trim();
+      const isTempViewUrl = rawFullPath.startsWith("/view?");
+      const safeFullPath = !isTempViewUrl && rawFullPath ? rawFullPath.replace(/\\/g, "/") : "";
+      const fallbackFullPath = cleanDir
+        ? `${cleanDir}/${nameSpec !== "n/a" ? nameSpec : "image"}`
+        : nameSpec !== "n/a"
+          ? nameSpec
+          : `${resSpec} | ${sizeSpec}`;
+      const fullPathTitle = safeFullPath || fallbackFullPath || "n/a";
+
+      const metaParts = [fullPathTitle];
+      if (resSpec && resSpec !== "n/a") metaParts.push(resSpec);
+      if (sizeSpec && sizeSpec !== "n/a") metaParts.push(sizeSpec);
+
+      lowerDOMInfoText.textContent = `${nameSpec} | ${resSpec} | ${sizeSpec}`;
+      lowerDOMInfoText.title = metaParts.join("  |  ");
     };
 
     const renderAll = () => {
       rafId = null;
+      if (node._iseqViewerUiDisposed) return;
+
       const images = currentState.images || [];
       const hasImages = images.length > 0;
       const safeIdx = hasImages
@@ -650,6 +724,7 @@ export function setupViewerUI(nodeType) {
 
       upperDOMEmptyLabel.style.display = hasImages ? "none" : "block";
       upperDOMStageInner.style.display = hasImages ? "flex" : "none";
+      upperDOMStageBox.style.display = hasImages ? "block" : "none";
 
       if (hasImages) {
         const item = images[safeIdx];
@@ -665,7 +740,7 @@ export function setupViewerUI(nodeType) {
           if (item.url && upperDOMBaseImg.src !== item.url) upperDOMBaseImg.src = item.url;
           if (cMode === "wipe" && cmpUrl) {
             if (upperDOMWipeImg.src !== cmpUrl) upperDOMWipeImg.src = cmpUrl;
-            upperDOMWipeOverlay.style.display = "flex";
+            upperDOMWipeOverlay.style.display = "block";
             upperDOMWipeDivider.style.display = "block";
             updateSplitVisual(currentState.splitRatio ?? 0.5);
           } else {
@@ -690,7 +765,12 @@ export function setupViewerUI(nodeType) {
     };
 
     node.updateUI = (nextState = {}) => {
-      currentState = { ...currentState, ...nextState };
+      if (node._iseqViewerUiDisposed) return;
+      const nextRatio =
+        nextState.splitRatio !== undefined
+          ? Math.max(0, Math.min(1, Number(nextState.splitRatio) || 0.5))
+          : currentState.splitRatio;
+      currentState = { ...currentState, ...nextState, splitRatio: nextRatio };
       if (rafId == null) {
         const schedule =
           typeof requestAnimationFrame === "function"
@@ -702,5 +782,12 @@ export function setupViewerUI(nodeType) {
 
     renderAll();
     return ret;
+  };
+
+  nodeType.prototype.onRemoved = function () {
+    this._iseqViewerUiDisposed = true;
+    this._iseqCancelViewerRaf?.();
+    this._iseqUIDOMBox?.destroy?.();
+    if (origOnRemoved) origOnRemoved.apply(this, arguments);
   };
 }

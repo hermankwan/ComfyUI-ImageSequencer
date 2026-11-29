@@ -50,6 +50,36 @@ const DEFAULT_ENABLED_MAP = {
   extra_info: false,
 };
 
+// --- Logic & Algorithm ---
+
+function formatFileCountOrNA(count, naText = "n/a") {
+  const num = Number(count);
+  if (!Number.isFinite(num) || num <= 0) return naText;
+  const n = Math.floor(num);
+  return n === 1 ? "1 file" : `${n} files`;
+}
+
+function formatSavedDisplayText(rawStatus, count, naText = "n/a") {
+  const s = String(rawStatus || "").trim();
+  if (!s || /^n\/a$/i.test(s) || /^ready$/i.test(s)) {
+    return formatFileCountOrNA(count, naText);
+  }
+
+  const stripped = s.replace(/^saved\s*:\s*/i, "").replace(/^saved\s+/i, "").trim();
+  if (!stripped) {
+    return formatFileCountOrNA(count, naText);
+  }
+
+  const matchSingle = stripped.match(/^(\d+)\s*files?(\(s\))?$/i);
+  if (matchSingle) {
+    return formatFileCountOrNA(Number(matchSingle[1]), naText);
+  }
+
+  return stripped
+    .replace(/\b1\s*file\(s\)\b/gi, "1 file")
+    .replace(/\b(\d+)\s*file\(s\)\b/gi, (_, num) => formatFileCountOrNA(Number(num), naText));
+}
+
 function buildDefaultItems(defs, enabledMap, fallbackMap) {
   const active = defs.filter(
     (d) => (enabledMap?.[d.key] ?? DEFAULT_ENABLED_MAP[d.key]) === true,
@@ -64,63 +94,15 @@ function buildDefaultItems(defs, enabledMap, fallbackMap) {
 
 const DEFAULT_IMAGE_ITEMS = buildDefaultItems(ALL_IMAGE_DEFS, DEFAULT_ENABLED_MAP, {});
 const DEFAULT_STATUS_ITEMS = buildDefaultItems(ALL_STATUS_DEFS, DEFAULT_ENABLED_MAP, {
+  status_text: "n/a",
   index: "0",
-  total_text: "0 file(s)",
+  total_text: "n/a",
   skipped_count: "0",
   counter: "0",
   overwrite_mode: "unique",
   quality: "95",
   save_workflow: "Disabled",
 });
-
-function getResolvedNodeId(node) {
-  if (!node || node.id === undefined || node.id === null) return null;
-  const raw = String(node.id).trim();
-  if (!raw || raw === "-1") return null;
-  const num = Number(raw);
-  if (Number.isFinite(num) && num < 0) return null;
-  return raw;
-}
-
-function getSaverNodeKey(node) {
-  const resolvedId = getResolvedNodeId(node);
-  return resolvedId ? `saver:${resolvedId}` : "saver:default";
-}
-
-function readLocalSaverConfig(key) {
-  if (typeof window === "undefined" || !window.localStorage || !key) return null;
-  try {
-    const raw = window.localStorage.getItem(`${SAVER_CFG_STORAGE_PREFIX}${key}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writeLocalSaverConfig(key, cfg) {
-  if (typeof window === "undefined" || !window.localStorage || !key || !cfg) return;
-  try {
-    window.localStorage.setItem(
-      `${SAVER_CFG_STORAGE_PREFIX}${key}`,
-      JSON.stringify(cfg),
-    );
-  } catch (_) {}
-}
-
-async function fetchSaverFieldConfig(nodeKey) {
-  const resp = await fetch("/iseq/saver_infofields", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "ensure", node_key: nodeKey }),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const data = await resp.json();
-  return data && data.ok && data.config && typeof data.config === "object"
-    ? data.config
-    : null;
-}
 
 export class SaverStateEngine {
   unwrapPayload(message) {
@@ -184,6 +166,7 @@ export class SaverStateEngine {
   stateToFieldValues(state, naText) {
     const s = state || {};
     const totalSaved = Number(s.totalSaved) || 0;
+    const savedCount = Number(s.savedCount) || 0;
     const indexVal = Number(s.index) || 0;
     const counterVal = Number(s.counter) || 0;
     const skippedVal = Number(s.skippedCount) || 0;
@@ -199,10 +182,10 @@ export class SaverStateEngine {
       file_size: s.fileSize || naText,
       created: s.created || naText,
       color_mode: s.colorMode || naText,
-      status_text: s.statusText || "Ready",
+      status_text: formatSavedDisplayText(s.statusText, savedCount, naText),
       index: String(indexVal),
       counter: String(counterVal),
-      total_text: s.totalText || `${totalSaved} file(s)`,
+      total_text: s.totalText || formatFileCountOrNA(totalSaved, naText),
       skipped_count: String(skippedVal),
       overwrite_mode: s.overwriteMode || "unique",
       format: s.format || naText,
@@ -241,10 +224,10 @@ export class SaverStateEngine {
       file_size: naText,
       created: naText,
       color_mode: naText,
-      status_text: "Ready",
+      status_text: naText,
       index: "0",
       counter: "0",
-      total_text: "0 file(s)",
+      total_text: naText,
       skipped_count: "0",
       overwrite_mode: "unique",
       format: naText,
@@ -260,7 +243,8 @@ export class SaverStateEngine {
 
     return {
       naText,
-      statusText: "Ready",
+      statusText: naText,
+      savedCount: 0,
       totalSaved: 0,
       fileName: naText,
       fileType: naText,
@@ -274,7 +258,7 @@ export class SaverStateEngine {
       index: 0,
       counter: 0,
       skippedCount: 0,
-      totalText: "0 file(s)",
+      totalText: naText,
       overwriteMode: "unique",
       format: naText,
       quality: 95,
@@ -288,6 +272,8 @@ export class SaverStateEngine {
   reduceExecutedState(prevState, message, fieldCfg = null) {
     const base = prevState || this.initialState(fieldCfg);
     const src = this.unwrapPayload(message);
+    const naText =
+      fieldCfg?.na_text || this.readText(src, "na_text") || base.naText || "n/a";
 
     const savedPath = (
       this.readText(src, "image_path") || this.readText(src, "text")
@@ -299,11 +285,10 @@ export class SaverStateEngine {
     const nextQuality = this.readCount(src, "quality", base.quality ?? 95);
     const isRestart = nextIndex === 0 && (Number(base.index) || 0) > 0;
     const nextTotalSaved = (isRestart ? 0 : Number(base.totalSaved) || 0) + delta;
-    const nextTotalText = `${nextTotalSaved} file(s)`;
-    const naText =
-      fieldCfg?.na_text || this.readText(src, "na_text") || base.naText || "n/a";
+    const nextTotalText = formatFileCountOrNA(nextTotalSaved, naText);
 
-    const statusText = this.readText(src, "status_text") || base.statusText || "Ready";
+    const rawStatus = this.readText(src, "status_text");
+    const statusText = formatSavedDisplayText(rawStatus, delta, naText);
     const fileName = this.readText(src, "file_name") || base.fileName || naText;
     const fileType = this.readText(src, "file_type") || base.fileType || naText;
     const location = (
@@ -356,6 +341,7 @@ export class SaverStateEngine {
     return {
       naText,
       statusText,
+      savedCount: delta,
       totalSaved: nextTotalSaved,
       fileName,
       fileType,
@@ -381,7 +367,58 @@ export class SaverStateEngine {
   }
 }
 
+// --- Node Control ---
+
 const saverEngine = new SaverStateEngine();
+
+function getResolvedNodeId(node) {
+  if (!node || node.id === undefined || node.id === null) return null;
+  const raw = String(node.id).trim();
+  if (!raw || raw === "-1") return null;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num < 0) return null;
+  return raw;
+}
+
+function getSaverNodeKey(node) {
+  const resolvedId = getResolvedNodeId(node);
+  return resolvedId ? `saver:${resolvedId}` : "saver:default";
+}
+
+function readLocalSaverConfig(key) {
+  if (typeof window === "undefined" || !window.localStorage || !key) return null;
+  try {
+    const raw = window.localStorage.getItem(`${SAVER_CFG_STORAGE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeLocalSaverConfig(key, cfg) {
+  if (typeof window === "undefined" || !window.localStorage || !key || !cfg) return;
+  try {
+    window.localStorage.setItem(
+      `${SAVER_CFG_STORAGE_PREFIX}${key}`,
+      JSON.stringify(cfg),
+    );
+  } catch (_) {}
+}
+
+async function fetchSaverFieldConfig(nodeKey) {
+  const resp = await fetch("/iseq/saver_infofields", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "ensure", node_key: nodeKey }),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  return data && data.ok && data.config && typeof data.config === "object"
+    ? data.config
+    : null;
+}
 
 export function registerSaverLogic(nodeType) {
   if (!nodeType || !nodeType.prototype) return;
@@ -564,6 +601,7 @@ export function registerSaverLogic(nodeType) {
       syncSaverConfigForNode(node, { force: true, preserveState: true });
 
     node.onSaverAction = (actionName, _payload = null) => {
+      if (node._iseqSaverDisposed) return;
       if (actionName === "refresh_config") {
         node.refreshSaverConfig();
         return;
@@ -575,11 +613,13 @@ export function registerSaverLogic(nodeType) {
     bindWidgetAutoSync(node);
 
     queueMicrotask(() => {
+      if (node._iseqSaverDisposed) return;
       bindWidgetAutoSync(node);
       syncSaverConfigForNode(node, { preserveState: false });
     });
     node._iseqSaverIdSyncTimer = setTimeout(() => {
       node._iseqSaverIdSyncTimer = null;
+      if (node._iseqSaverDisposed) return;
       bindWidgetAutoSync(node);
       syncSaverConfigForNode(node, { preserveState: false });
     }, 80);
@@ -604,6 +644,7 @@ export function registerSaverLogic(nodeType) {
 
   nodeType.prototype.onConfigure = function () {
     const retCfg = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    if (this._iseqSaverDisposed) return retCfg;
     bindWidgetAutoSync(this);
     syncFromWidgets(this);
     syncSaverConfigForNode(this, { preserveState: true });
@@ -613,6 +654,7 @@ export function registerSaverLogic(nodeType) {
   nodeType.prototype.onExecuted = function (message) {
     const retExec = origOnExecuted ? origOnExecuted.apply(this, arguments) : undefined;
     const node = this;
+    if (node._iseqSaverDisposed) return retExec;
 
     node._saverState = saverEngine.reduceExecutedState(
       node._saverState,
@@ -621,7 +663,6 @@ export function registerSaverLogic(nodeType) {
     );
 
     renderNodeState(node);
-    syncFromWidgets(node);
 
     return retExec;
   };

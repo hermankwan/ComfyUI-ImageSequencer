@@ -1,5 +1,5 @@
 // web/js/nodes/timer_ui.js
-// View layer for ImageSeqTimer built on shared node_ui_dombox.
+// View and UI layer for ImageSeqTimer.
 
 import { createNodeUIDOMBox } from "../core/dombox.js";
 
@@ -21,8 +21,107 @@ const SEGMENT_MAP = {
 const COUNTER_FONT_FAMILY = "monospace";
 const INITIAL_NODE_W = 260;
 const INITIAL_NODE_H = 188;
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 let timerUiSeq = 0;
+
+// --- UI Builders & Helpers ---
+
+function createGlowFilter(glowFilterId) {
+  const defs = document.createElementNS(SVG_NS, "defs");
+  const glowFilter = document.createElementNS(SVG_NS, "filter");
+  glowFilter.setAttribute("id", glowFilterId);
+  glowFilter.setAttribute("x", "-25%");
+  glowFilter.setAttribute("y", "-25%");
+  glowFilter.setAttribute("width", "150%");
+  glowFilter.setAttribute("height", "150%");
+
+  const feBlur = document.createElementNS(SVG_NS, "feGaussianBlur");
+  feBlur.setAttribute("in", "SourceGraphic");
+  feBlur.setAttribute("stdDeviation", "1.8");
+  feBlur.setAttribute("result", "blur");
+
+  const feMerge = document.createElementNS(SVG_NS, "feMerge");
+  const feMergeBlur = document.createElementNS(SVG_NS, "feMergeNode");
+  feMergeBlur.setAttribute("in", "blur");
+  const feMergeSrc = document.createElementNS(SVG_NS, "feMergeNode");
+  feMergeSrc.setAttribute("in", "SourceGraphic");
+
+  feMerge.append(feMergeBlur, feMergeSrc);
+  glowFilter.append(feBlur, feMerge);
+  defs.appendChild(glowFilter);
+  return defs;
+}
+
+function drawDigitSvg(group, x, y, w, h, char, activeColor, isFlashing, glowFilterId) {
+  const segments = SEGMENT_MAP[char] || SEGMENT_MAP["0"];
+  const t = 3.4;
+  const g = 1.6;
+  const midY = y + h / 2;
+  const vertH = Math.max(4, h / 2 - t - t / 2 - 2 * g + 0.6);
+  const topY = y + t + g;
+  const bottomY = midY + t / 2 + g - 0.3;
+  const hWidth = Math.max(4, w - 2 * t - 2.2);
+  const hStartX = x + t + 1.1;
+
+  const defsRects = [
+    [hStartX, y, hWidth, t],
+    [x + w - t, topY, t, vertH],
+    [x + w - t, bottomY, t, vertH],
+    [hStartX, y + h - t, hWidth, t],
+    [x, bottomY, t, vertH],
+    [x, topY, t, vertH],
+    [hStartX, midY - t / 2, hWidth, t],
+  ];
+
+  const nextRects = defsRects.map((d, idx) => {
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", d[0]);
+    rect.setAttribute("y", d[1]);
+    rect.setAttribute("width", d[2]);
+    rect.setAttribute("height", d[3]);
+    rect.setAttribute("rx", "1.5");
+    rect.setAttribute("ry", "1.5");
+    rect.style.pointerEvents = "none";
+    const lit = segments[idx] === 1;
+    rect.setAttribute("fill", activeColor);
+    if (lit) {
+      rect.setAttribute("opacity", isFlashing ? "0.22" : "0.96");
+      if (!isFlashing) {
+        rect.setAttribute("filter", `url(#${glowFilterId})`);
+      }
+    } else {
+      rect.setAttribute("opacity", "0.14");
+    }
+    return rect;
+  });
+
+  group.replaceChildren(...nextRects);
+}
+
+function drawColonSvg(group, x, y, w, h, activeColor, isFlashing, glowFilterId) {
+  const dotSize = 3.6;
+  const cx = x + w / 2 - dotSize / 2;
+  const nextDots = [0.31, 0.69].map((ratio) => {
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", cx);
+    rect.setAttribute("y", y + h * ratio - dotSize / 2);
+    rect.setAttribute("width", dotSize);
+    rect.setAttribute("height", dotSize);
+    rect.setAttribute("rx", "1.2");
+    rect.setAttribute("fill", activeColor);
+    rect.setAttribute("opacity", isFlashing ? "0.22" : "0.96");
+    rect.style.pointerEvents = "none";
+    if (!isFlashing) {
+      rect.setAttribute("filter", `url(#${glowFilterId})`);
+    }
+    return rect;
+  });
+
+  group.replaceChildren(...nextDots);
+}
+
+// --- Node UI Setup ---
 
 export function setupTimerUI(nodeType) {
   const origNodeCreated = nodeType.prototype.onNodeCreated;
@@ -34,6 +133,7 @@ export function setupTimerUI(nodeType) {
 
     if (node._iseqTimerUiInitialized) return ret;
     node._iseqTimerUiInitialized = true;
+    node._iseqTimerUiDisposed = false;
 
     timerUiSeq += 1;
     const glowFilterId = `iseq-led-subtle-glow-${node.id ?? "n"}-${timerUiSeq}`;
@@ -72,8 +172,7 @@ export function setupTimerUI(nodeType) {
       cursor: crosshair;
     `;
 
-    const svgNS = "http://www.w3.org/2000/svg";
-    const upperDOMSvg = document.createElementNS(svgNS, "svg");
+    const upperDOMSvg = document.createElementNS(SVG_NS, "svg");
     upperDOMSvg.setAttribute("viewBox", "0 0 360 184");
     upperDOMSvg.setAttribute("preserveAspectRatio", "xMidYMid meet");
     upperDOMSvg.setAttribute("width", "100%");
@@ -83,35 +182,9 @@ export function setupTimerUI(nodeType) {
     upperDOMContainer.appendChild(upperDOMSvg);
     upperDOM.appendChild(upperDOMContainer);
 
-    // Subtle LED glow filter definition (per-instance unique ID)
-    const defs = document.createElementNS(svgNS, "defs");
-    const glowFilter = document.createElementNS(svgNS, "filter");
-    glowFilter.setAttribute("id", glowFilterId);
-    glowFilter.setAttribute("x", "-25%");
-    glowFilter.setAttribute("y", "-25%");
-    glowFilter.setAttribute("width", "150%");
-    glowFilter.setAttribute("height", "150%");
+    upperDOMSvg.appendChild(createGlowFilter(glowFilterId));
 
-    const feBlur = document.createElementNS(svgNS, "feGaussianBlur");
-    feBlur.setAttribute("in", "SourceGraphic");
-    feBlur.setAttribute("stdDeviation", "1.8");
-    feBlur.setAttribute("result", "blur");
-
-    const feMerge = document.createElementNS(svgNS, "feMerge");
-    const feMergeBlur = document.createElementNS(svgNS, "feMergeNode");
-    feMergeBlur.setAttribute("in", "blur");
-    const feMergeSrc = document.createElementNS(svgNS, "feMergeNode");
-    feMergeSrc.setAttribute("in", "SourceGraphic");
-
-    feMerge.appendChild(feMergeBlur);
-    feMerge.appendChild(feMergeSrc);
-    glowFilter.appendChild(feBlur);
-    glowFilter.appendChild(feMerge);
-    defs.appendChild(glowFilter);
-    upperDOMSvg.appendChild(defs);
-
-    // 1. Mode tabs: ETA | COMPUTE | TOTAL
-    const modesGroup = document.createElementNS(svgNS, "g");
+    const modesGroup = document.createElementNS(SVG_NS, "g");
     upperDOMSvg.appendChild(modesGroup);
 
     const modeData = [
@@ -134,11 +207,11 @@ export function setupTimerUI(nodeType) {
     }
 
     function renderModes() {
-      modesGroup.innerHTML = "";
       const activeMode = node.properties.displayMode;
+      const nextNodes = [];
 
       for (const m of modeData) {
-        const hit = document.createElementNS(svgNS, "rect");
+        const hit = document.createElementNS(SVG_NS, "rect");
         hit.setAttribute("x", m.x - m.w / 2);
         hit.setAttribute("y", 9);
         hit.setAttribute("width", m.w);
@@ -149,15 +222,16 @@ export function setupTimerUI(nodeType) {
         hit.addEventListener("click", (e) => {
           e.stopPropagation();
           e.preventDefault();
+          if (node._iseqTimerUiDisposed) return;
           node.properties.displayMode = m.name;
           updateModeStyles();
           if (typeof node.onModeChanged === "function") {
             node.onModeChanged(m.name);
           }
         });
-        modesGroup.appendChild(hit);
+        nextNodes.push(hit);
 
-        const txt = document.createElementNS(svgNS, "text");
+        const txt = document.createElementNS(SVG_NS, "text");
         txt.setAttribute("x", m.x);
         txt.setAttribute("y", 25);
         txt.setAttribute("text-anchor", "middle");
@@ -168,12 +242,12 @@ export function setupTimerUI(nodeType) {
         txt.setAttribute("fill", activeMode === m.name ? "#00BFFF" : "#5A5A5A");
         txt.style.pointerEvents = "none";
         txt.textContent = m.name;
-        modesGroup.appendChild(txt);
+        nextNodes.push(txt);
         modeTextElements[m.name] = txt;
       }
 
       for (const sepX of [123, 223]) {
-        const sep = document.createElementNS(svgNS, "text");
+        const sep = document.createElementNS(SVG_NS, "text");
         sep.setAttribute("x", sepX);
         sep.setAttribute("y", 25);
         sep.setAttribute("text-anchor", "middle");
@@ -183,13 +257,14 @@ export function setupTimerUI(nodeType) {
         sep.setAttribute("fill", "#383838");
         sep.style.pointerEvents = "none";
         sep.textContent = "|";
-        modesGroup.appendChild(sep);
+        nextNodes.push(sep);
       }
+
+      modesGroup.replaceChildren(...nextNodes);
     }
     renderModes();
 
-    // 2. 7-segment LED display
-    const ledGroup = document.createElementNS(svgNS, "g");
+    const ledGroup = document.createElementNS(SVG_NS, "g");
     upperDOMSvg.appendChild(ledGroup);
 
     const digitWidth = 24;
@@ -200,7 +275,7 @@ export function setupTimerUI(nodeType) {
     const ledStartX = (360 - totalLedW) / 2;
     const ledStartY = 52;
 
-    const ledHitBox = document.createElementNS(svgNS, "rect");
+    const ledHitBox = document.createElementNS(SVG_NS, "rect");
     ledHitBox.setAttribute("x", ledStartX - 10);
     ledHitBox.setAttribute("y", ledStartY - 6);
     ledHitBox.setAttribute("width", totalLedW + 20);
@@ -209,77 +284,11 @@ export function setupTimerUI(nodeType) {
     ledHitBox.style.cssText = "cursor: pointer; pointer-events: auto;";
     upperDOMSvg.appendChild(ledHitBox);
 
-    function drawDigitSvg(group, x, y, w, h, char, activeColor, isFlashing) {
-      group.innerHTML = "";
-      const segments = SEGMENT_MAP[char] || SEGMENT_MAP["0"];
-      const t = 3.4;
-      const g = 1.6;
-      const midY = y + h / 2;
-      const vertH = Math.max(4, h / 2 - t - t / 2 - 2 * g + 0.6);
-      const topY = y + t + g;
-      const bottomY = midY + t / 2 + g - 0.3;
-      const hWidth = Math.max(4, w - 2 * t - 2.2);
-      const hStartX = x + t + 1.1;
-
-      const defsRects = [
-        [hStartX, y, hWidth, t],
-        [x + w - t, topY, t, vertH],
-        [x + w - t, bottomY, t, vertH],
-        [hStartX, y + h - t, hWidth, t],
-        [x, bottomY, t, vertH],
-        [x, topY, t, vertH],
-        [hStartX, midY - t / 2, hWidth, t],
-      ];
-
-      defsRects.forEach((d, idx) => {
-        const rect = document.createElementNS(svgNS, "rect");
-        rect.setAttribute("x", d[0]);
-        rect.setAttribute("y", d[1]);
-        rect.setAttribute("width", d[2]);
-        rect.setAttribute("height", d[3]);
-        rect.setAttribute("rx", "1.5");
-        rect.setAttribute("ry", "1.5");
-        rect.style.pointerEvents = "none";
-        const lit = segments[idx] === 1;
-        rect.setAttribute("fill", activeColor);
-        if (lit) {
-          rect.setAttribute("opacity", isFlashing ? "0.22" : "0.96");
-          if (!isFlashing) {
-            rect.setAttribute("filter", `url(#${glowFilterId})`);
-          }
-        } else {
-          rect.setAttribute("opacity", "0.14");
-        }
-        group.appendChild(rect);
-      });
-    }
-
-    function drawColonSvg(group, x, y, w, h, activeColor, isFlashing) {
-      group.innerHTML = "";
-      const dotSize = 3.6;
-      const cx = x + w / 2 - dotSize / 2;
-      for (const ratio of [0.31, 0.69]) {
-        const rect = document.createElementNS(svgNS, "rect");
-        rect.setAttribute("x", cx);
-        rect.setAttribute("y", y + h * ratio - dotSize / 2);
-        rect.setAttribute("width", dotSize);
-        rect.setAttribute("height", dotSize);
-        rect.setAttribute("rx", "1.2");
-        rect.setAttribute("fill", activeColor);
-        rect.setAttribute("opacity", isFlashing ? "0.22" : "0.96");
-        rect.style.pointerEvents = "none";
-        if (!isFlashing) {
-          rect.setAttribute("filter", `url(#${glowFilterId})`);
-        }
-        group.appendChild(rect);
-      }
-    }
-
     const digitGroups = [];
     let currX = ledStartX;
     const timeTemplate = "00:00:00";
     for (let i = 0; i < timeTemplate.length; i += 1) {
-      const g = document.createElementNS(svgNS, "g");
+      const g = document.createElementNS(SVG_NS, "g");
       ledGroup.appendChild(g);
       digitGroups.push({
         type: timeTemplate[i] === ":" ? "colon" : "digit",
@@ -289,8 +298,7 @@ export function setupTimerUI(nodeType) {
       currX += (timeTemplate[i] === ":" ? colonWidth : digitWidth) + digitGap;
     }
 
-    // 3. Color swatches with subtle rounded corners
-    const swatchesGroup = document.createElementNS(svgNS, "g");
+    const swatchesGroup = document.createElementNS(SVG_NS, "g");
     upperDOMSvg.appendChild(swatchesGroup);
 
     const swatchSize = 9;
@@ -311,7 +319,7 @@ export function setupTimerUI(nodeType) {
     COLOR_PALETTE.forEach((color, index) => {
       const sx = swatchesStartX + index * (swatchSize + swatchGap);
 
-      const hit = document.createElementNS(svgNS, "rect");
+      const hit = document.createElementNS(SVG_NS, "rect");
       hit.setAttribute("x", sx - 6);
       hit.setAttribute("y", swatchesY - 6);
       hit.setAttribute("width", swatchSize + 12);
@@ -328,6 +336,7 @@ export function setupTimerUI(nodeType) {
       hit.addEventListener("click", (e) => {
         e.stopPropagation();
         e.preventDefault();
+        if (node._iseqTimerUiDisposed) return;
         node.properties.activeColor = color;
         updateSwatchesState();
         if (typeof node.onColorChanged === "function") {
@@ -336,7 +345,7 @@ export function setupTimerUI(nodeType) {
       });
       swatchesGroup.appendChild(hit);
 
-      const rect = document.createElementNS(svgNS, "rect");
+      const rect = document.createElementNS(SVG_NS, "rect");
       rect.setAttribute("x", sx);
       rect.setAttribute("y", swatchesY);
       rect.setAttribute("width", swatchSize);
@@ -347,7 +356,7 @@ export function setupTimerUI(nodeType) {
       rect.style.pointerEvents = "none";
       swatchesGroup.appendChild(rect);
 
-      const border = document.createElementNS(svgNS, "rect");
+      const border = document.createElementNS(SVG_NS, "rect");
       border.setAttribute("x", sx - 1.6);
       border.setAttribute("y", swatchesY - 1.6);
       border.setAttribute("width", swatchSize + 3.2);
@@ -364,12 +373,11 @@ export function setupTimerUI(nodeType) {
     });
     updateSwatchesState();
 
-    // 4. Status counter: [ READY ] in monospace
-    const counterGroup = document.createElementNS(svgNS, "g");
+    const counterGroup = document.createElementNS(SVG_NS, "g");
     upperDOMSvg.appendChild(counterGroup);
 
     const counterY = 156;
-    const leftBracket = document.createElementNS(svgNS, "text");
+    const leftBracket = document.createElementNS(SVG_NS, "text");
     leftBracket.setAttribute("y", counterY);
     leftBracket.setAttribute("text-anchor", "end");
     leftBracket.setAttribute("font-family", COUNTER_FONT_FAMILY);
@@ -380,7 +388,7 @@ export function setupTimerUI(nodeType) {
     leftBracket.textContent = "[";
     counterGroup.appendChild(leftBracket);
 
-    const counterText = document.createElementNS(svgNS, "text");
+    const counterText = document.createElementNS(SVG_NS, "text");
     counterText.setAttribute("y", counterY);
     counterText.setAttribute("text-anchor", "middle");
     counterText.setAttribute("font-family", COUNTER_FONT_FAMILY);
@@ -391,7 +399,7 @@ export function setupTimerUI(nodeType) {
     counterText.textContent = " READY ";
     counterGroup.appendChild(counterText);
 
-    const rightBracket = document.createElementNS(svgNS, "text");
+    const rightBracket = document.createElementNS(SVG_NS, "text");
     rightBracket.setAttribute("y", counterY);
     rightBracket.setAttribute("text-anchor", "start");
     rightBracket.setAttribute("font-family", COUNTER_FONT_FAMILY);
@@ -402,11 +410,10 @@ export function setupTimerUI(nodeType) {
     rightBracket.textContent = "]";
     counterGroup.appendChild(rightBracket);
 
-    // LED click delegate to controller/logic layer
     ledHitBox.addEventListener("click", (e) => {
       e.stopPropagation();
       e.preventDefault();
-      if (typeof node.onLedClick === "function") {
+      if (!node._iseqTimerUiDisposed && typeof node.onLedClick === "function") {
         node.onLedClick(Date.now());
       }
     });
@@ -418,6 +425,7 @@ export function setupTimerUI(nodeType) {
     });
 
     node.updateUI = function (state = {}) {
+      if (node._iseqTimerUiDisposed) return;
       const activeColor = node.properties.activeColor || "#FFFFFF";
       const timeStr = state.timeStr || "00:00:00";
       const isFlashing = !!state.isFlashing;
@@ -434,6 +442,7 @@ export function setupTimerUI(nodeType) {
             digitHeight,
             activeColor,
             isFlashing,
+            glowFilterId,
           );
         } else {
           drawDigitSvg(
@@ -445,6 +454,7 @@ export function setupTimerUI(nodeType) {
             timeStr[i],
             activeColor,
             isFlashing,
+            glowFilterId,
           );
         }
       }
@@ -475,6 +485,7 @@ export function setupTimerUI(nodeType) {
   };
 
   nodeType.prototype.onRemoved = function () {
+    this._iseqTimerUiDisposed = true;
     this._iseqUIDOMBox?.destroy?.();
     if (origOnRemoved) origOnRemoved.apply(this, arguments);
   };

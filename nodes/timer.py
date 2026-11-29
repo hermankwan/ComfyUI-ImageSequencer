@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..utils.helpers import clamp
+
 
 class ImageSeqTimer:
     """Monitor batch execution time with frontend events and total count fallback."""
@@ -24,10 +26,11 @@ class ImageSeqTimer:
 
     def timer(self, total_images: int = 1) -> dict[str, Any]:
         try:
-            safe_total = max(1, min(int(total_images), 999999))
+            raw_val = int(total_images)
         except (TypeError, ValueError):
-            safe_total = 1
+            raw_val = 1
 
+        safe_total = clamp(raw_val, 1, 999999)
         return {
             "ui": {"total_images": [safe_total]},
             "result": (),

@@ -27,6 +27,8 @@ from .nodes.viewer import (
 
 logger = logging.getLogger("ComfyUI-ImageSequencer")
 
+# --- Node Mappings ---
+
 NODE_CLASS_MAPPINGS: dict = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict = {}
 
@@ -40,6 +42,10 @@ for _class_map, _display_map in (
     NODE_CLASS_MAPPINGS.update(_class_map)
     NODE_DISPLAY_NAME_MAPPINGS.update(_display_map)
 
+del _class_map, _display_map
+
+# --- Web & Server Registration ---
+
 WEB_DIRECTORY = "web"
 
 try:
@@ -47,13 +53,16 @@ try:
 
     if getattr(PromptServer, "instance", None) is not None:
         from . import routes  # noqa: F401
-        logger.info("[ImageSequencer] HTTP routes registered.")
+
+        logger.debug("[ImageSequencer] HTTP routes registered.")
     else:
         logger.warning(
             "[ImageSequencer] PromptServer.instance is not ready; HTTP routes were not registered."
         )
 except ImportError:
     logger.debug("[ImageSequencer] ComfyUI server module not available during import.")
+except Exception as exc:
+    logger.warning("[ImageSequencer] Failed to register HTTP routes: %s", exc)
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -18,7 +19,7 @@ from ..utils.helpers import clamp
 
 _COUNTER_RE = re.compile(r"%counter(?:<(\d+)>)?")
 _INVALID_SEGMENT_RE = re.compile(r'[<>:"|?*\r\n]+')
-_CONFIG_LOCK = threading.Lock()
+_CONFIG_LOCK = threading.RLock()
 
 DEFAULT_NA_TEXT = "n/a"
 DEFAULT_RESOLUTION_UNIT = "pixels"
@@ -69,8 +70,8 @@ DEFAULT_ENABLED_KEYS: set[str] = {
 
 
 def _get_config_path() -> str:
-    pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(pkg_root, "config", "saver_infofields.json")
+    pkg_root = Path(__file__).resolve().parent.parent
+    return str(pkg_root / "config" / "saver_infofields.json")
 
 
 def _strip_line_comments(raw_text: str) -> str:
@@ -130,14 +131,14 @@ def _write_initial_config_file(cfg_path: str, node_key: str) -> dict[str, bool]:
         '  "version": 1,\n'
         f'  "updatedAt": {now_ms},\n'
         '  "savers": {\n'
-        f'    "{node_key}": {{\n'
-        + "\n".join(block_lines)
-        + "\n    }\n"
+        f'    "{node_key}": {{\n' + "\n".join(block_lines) + "\n    }\n"
         "  }\n"
         "}\n"
     )
-    with open(cfg_path, "w", encoding="utf-8") as f:
+    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(content)
+    os.replace(tmp_path, cfg_path)
     return _default_node_block()
 
 
@@ -186,22 +187,19 @@ def _append_node_block_to_file(cfg_path: str, node_key: str) -> dict[str, bool]:
     comma_prefix = ",\n" if has_existing_entries else "\n"
     block_lines = _build_node_block_lines("      ")
     new_entry = (
-        f'{comma_prefix}    "{node_key}": {{\n'
-        + "\n".join(block_lines)
-        + "\n    }"
+        f'{comma_prefix}    "{node_key}": {{\n' + "\n".join(block_lines) + "\n    }"
     )
 
     updated = raw[:savers_end] + new_entry + "\n  " + raw[savers_end:]
-    with open(cfg_path, "w", encoding="utf-8") as f:
+    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(updated)
+    os.replace(tmp_path, cfg_path)
     return _default_node_block()
 
 
 def ensure_and_read_saver_fields(node_key: str = "saver:default") -> dict[str, Any]:
-    """
-    Create config/saver_infofields.json or append missing node_key once;
-    after creation, only read (never overwrite user edits or // comments).
-    """
+    """Create config/saver_infofields.json or append missing node_key once without overwriting edits."""
     safe_key = str(node_key or "saver:default").strip() or "saver:default"
     cfg_path = _get_config_path()
 
@@ -219,7 +217,10 @@ def ensure_and_read_saver_fields(node_key: str = "saver:default") -> dict[str, A
                 stripped = _strip_line_comments(raw_text)
                 parsed = json.loads(stripped) if stripped.strip() else {}
                 if isinstance(parsed, dict):
-                    if isinstance(parsed.get("na_text"), str) and parsed["na_text"].strip():
+                    if (
+                        isinstance(parsed.get("na_text"), str)
+                        and parsed["na_text"].strip()
+                    ):
                         na_text = parsed["na_text"].strip()
                     if (
                         isinstance(parsed.get("resolution_unit"), str)
@@ -389,9 +390,7 @@ def _build_display_payload(
         else f"Saved {written_count} file(s)"
     )
     res_text = (
-        f"{last_w} x {last_h} {res_unit}"
-        if last_w > 0 and last_h > 0
-        else na_text
+        f"{last_w} x {last_h} {res_unit}" if last_w > 0 and last_h > 0 else na_text
     )
     size_text = (
         f"{_format_file_size(last_size_bytes)} ({last_size_bytes:,} bytes)"
@@ -400,7 +399,9 @@ def _build_display_payload(
     )
     effective_ext = (primary_ext or out_ext or "").lstrip(".").lower()
     format_text = effective_ext.upper() if effective_ext else na_text
-    type_text = _format_file_type(primary_ext or out_ext, na_text) if primary_saved else na_text
+    type_text = (
+        _format_file_type(primary_ext or out_ext, na_text) if primary_saved else na_text
+    )
     created_text = _format_created_timestamp(last_mtime) if primary_saved else na_text
     workflow_text = "Enabled" if save_workflow else "Disabled"
     quality_text = str(safe_quality)
@@ -500,7 +501,10 @@ class ImageSeqSaver:
                 "format": (["original", "png", "jpg", "webp"], {"default": "original"}),
                 "quality": ("INT", {"default": 95, "min": 1, "max": 100, "step": 1}),
                 "save_workflow": ("BOOLEAN", {"default": False}),
-                "overwrite_mode": (["unique", "overwrite", "skip"], {"default": "unique"}),
+                "overwrite_mode": (
+                    ["unique", "overwrite", "skip"],
+                    {"default": "unique"},
+                ),
             },
         }
 
@@ -522,7 +526,8 @@ class ImageSeqSaver:
         if images is None:
             raise ValueError("No images provided.")
 
-        cfg = ensure_and_read_saver_fields("saver:default")
+        with _CONFIG_LOCK:
+            cfg = ensure_and_read_saver_fields("saver:default")
 
         now = time.localtime()
         sys_date_str = time.strftime("%Y-%m-%d", now)

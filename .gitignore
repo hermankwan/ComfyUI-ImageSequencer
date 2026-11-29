@@ -31,6 +31,8 @@ desktop.ini
 *.log
 *.tmp
 *.bak
+.ruff_cache/
+tmp/
 
 # Local test data (not tracked)
 test_images/

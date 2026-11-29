@@ -1,4 +1,3 @@
-// web/js/core/node_ui_dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
@@ -137,8 +136,7 @@ function ensureDomboxStyles() {
 
 function normalizeSlotConfig(raw, fallback) {
   return {
-    visible:
-      typeof raw?.visible === "boolean" ? raw.visible : fallback.visible,
+    visible: typeof raw?.visible === "boolean" ? raw.visible : fallback.visible,
     flex: typeof raw?.flex === "boolean" ? raw.flex : fallback.flex,
   };
 }
@@ -165,23 +163,6 @@ export function isNodeBypassed(node) {
   return node.mode === neverMode || node.mode !== alwaysMode;
 }
 
-/**
- * Mounts a shared DOMBox onto a ComfyUI / LiteGraph node.
- *
- * @param {object} node
- * @param {object} options
- * @param {string} options.widgetName
- * @param {number} [options.initialWidth=360]
- * @param {number} [options.initialHeight=420]
- * @param {string} [options.boxBg="#242424"]
- * @param {{ visible?: boolean, flex?: boolean }} [options.upperDOM]
- * @param {{ visible?: boolean, flex?: boolean }} [options.lowerDOM]
- * @param {boolean} [options.flushUpper=false]
- * @param {boolean} [options.flushLower=false]
- * @param {number} [options.sideGap=10]
- * @param {number} [options.bottomGap=24]
- * @param {number} [options.minHeight=120]
- */
 export function createNodeUIDOMBox(node, options = {}) {
   const {
     widgetName,
@@ -348,7 +329,6 @@ export function createNodeUIDOMBox(node, options = {}) {
 
     const top = getTop(hostEl);
     const usableTop = top > 0 ? top : Math.min(nodeH * 0.25, 120);
-    // Always preserve exact bottom margin relative to node height regardless of shrink
     const availH = Math.max(0, Math.round(nodeH - usableTop - effectiveBottomGap));
 
     const key = `${innerW}:${availH}:${Math.round(usableTop)}:shown`;
@@ -560,6 +540,7 @@ export function createNodeUIDOMBox(node, options = {}) {
         clearTimeout(lateTimer);
         lateTimer = null;
       }
+      domboxEl.remove();
     },
   };
 

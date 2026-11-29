@@ -8,6 +8,8 @@ import { registerViewerLogic } from './js/nodes/viewer_logic.js';
 import { registerTimerLogic } from './js/nodes/timer_logic.js';
 import { registerSaverLogic } from './js/nodes/saver_logic.js';
 
+// --- Registration Helpers ---
+
 function safeRegister(registerFn, nodeType, nodeData, key) {
   if (typeof registerFn !== 'function' || !nodeType?.prototype) return;
   const guardKey = `_iseqRegistered_${key}`;
@@ -15,6 +17,8 @@ function safeRegister(registerFn, nodeType, nodeData, key) {
   nodeType.prototype[guardKey] = true;
   registerFn(nodeType, nodeData);
 }
+
+// --- Extension Registration ---
 
 app.registerExtension({
   name: 'Comfy.ImageSeq.Init',

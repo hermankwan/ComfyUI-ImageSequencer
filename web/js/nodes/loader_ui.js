@@ -1,11 +1,116 @@
 // web/js/nodes/loader_ui.js
-// View layer for ImageSeqLoader built on shared node_ui_dombox.
+// View and UI layer for ImageSeqLoader.
 
 import { createNodeUIDOMBox } from "../core/dombox.js";
 
-const INITIAL_NODE_W = 340;
-const INITIAL_NODE_H = 400;
+const INITIAL_NODE_W = 360;
+const INITIAL_NODE_H = 520;
 const DEFAULT_BROWSE_DIR = "";
+const MONO_FONT =
+  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+const RESOLUTION_MISMATCH_TEXT =
+  "Resolution mismatch detected. Use SEQUENCE instead or resize before loading.";
+
+// --- UI Builders & Helpers ---
+
+function createWarningTriangleSVG(size = 10) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.style.cssText = `
+    display: inline-block;
+    pointer-events: none;
+    flex: 0 0 auto;
+    vertical-align: -1px;
+    margin-right: 5px;
+  `;
+
+  const tri = document.createElementNS(svgNS, "polygon");
+  tri.setAttribute("points", "8,1.5 15,14 1,14");
+  tri.setAttribute("fill", "#f5be18");
+  tri.setAttribute("stroke", "#ffe885");
+  tri.setAttribute("stroke-width", "0.9");
+  tri.setAttribute("stroke-linejoin", "round");
+
+  const stem = document.createElementNS(svgNS, "rect");
+  stem.setAttribute("x", "7.2");
+  stem.setAttribute("y", "5.3");
+  stem.setAttribute("width", "1.6");
+  stem.setAttribute("height", "4.5");
+  stem.setAttribute("rx", "0.6");
+  stem.setAttribute("fill", "#1d1808");
+
+  const dot = document.createElementNS(svgNS, "circle");
+  dot.setAttribute("cx", "8");
+  dot.setAttribute("cy", "11.6");
+  dot.setAttribute("r", "0.95");
+  dot.setAttribute("fill", "#1d1808");
+
+  svg.append(tri, stem, dot);
+  return svg;
+}
+
+function createGreenReloadArrowSVG(size = 18) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.style.cssText = `
+    display: block;
+    pointer-events: none;
+    flex: 0 0 auto;
+  `;
+
+  const darkGreen = "#25894a";
+
+  const arc = document.createElementNS(svgNS, "path");
+  arc.setAttribute(
+    "d",
+    "M20.2 12.5A8.2 8.2 0 1 1 17.6 6.5",
+  );
+  arc.setAttribute("fill", "none");
+  arc.setAttribute("stroke", darkGreen);
+  arc.setAttribute("stroke-width", "2.7");
+  arc.setAttribute("stroke-linecap", "round");
+
+  const head = document.createElementNS(svgNS, "polygon");
+  head.setAttribute("points", "21.5,2.5 21.5,9.5 14.5,9.5");
+  head.setAttribute("fill", darkGreen);
+  head.setAttribute("stroke", darkGreen);
+  head.setAttribute("stroke-width", "1");
+  head.setAttribute("stroke-linejoin", "round");
+
+  svg.append(arc, head);
+  return svg;
+}
+
+function createDropdownCaretSVG(size = 14) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.style.cssText = `
+    display: block;
+    pointer-events: none;
+    flex: 0 0 auto;
+  `;
+
+  const tri = document.createElementNS(svgNS, "polygon");
+  tri.setAttribute("points", "3.2,5.5 12.8,5.5 8,11.5");
+  tri.setAttribute("fill", "currentColor");
+  tri.setAttribute("stroke", "currentColor");
+  tri.setAttribute("stroke-width", "0.8");
+  tri.setAttribute("stroke-linejoin", "round");
+
+  svg.appendChild(tri);
+  return svg;
+}
+
+// --- Node UI Setup ---
 
 export function setupLoaderUI(nodeType) {
   const origNodeCreated = nodeType.prototype.onNodeCreated;
@@ -32,12 +137,21 @@ export function setupLoaderUI(nodeType) {
     });
 
     const { upperDOM, lowerDOM } = dombox;
+    node._iseqUIDOMBox = dombox;
 
-    // 1. upperDOM: dropZone + action buttons + hidden inputs
+    const upperDOMDropRow = document.createElement("div");
+    upperDOMDropRow.style.cssText = `
+      display: flex;
+      flex: 0 0 auto;
+      align-items: stretch;
+      gap: 6px;
+      min-width: 0;
+    `;
+
     const upperDOMDropZone = document.createElement("div");
     upperDOMDropZone.className = "iseq-loader-dropzone";
     upperDOMDropZone.style.cssText = `
-      flex: 0 0 auto;
+      flex: 1 1 auto;
       padding: 8px 11px;
       text-align: left;
       border: 2px dashed #555;
@@ -46,6 +160,8 @@ export function setupLoaderUI(nodeType) {
       background: #1d1d1d;
       color: #888;
       min-width: 0;
+      display: flex;
+      align-items: center;
     `;
 
     const upperDOMStatusLabel = document.createElement("div");
@@ -56,9 +172,34 @@ export function setupLoaderUI(nodeType) {
       color: #4a90d9;
       font-size: 12px;
       line-height: 1.4;
+      width: 100%;
     `;
     upperDOMStatusLabel.textContent = "Drag & Drop Folder or Files Here";
     upperDOMDropZone.appendChild(upperDOMStatusLabel);
+
+    const upperDOMBtnReloadSeq = document.createElement("button");
+    upperDOMBtnReloadSeq.type = "button";
+    upperDOMBtnReloadSeq.className = "iseq-loader-reload-btn";
+    upperDOMBtnReloadSeq.title = "Reload previous cleared sequence";
+    upperDOMBtnReloadSeq.style.cssText = `
+      flex: 0 0 36px;
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: #1b2920;
+      border: 1px solid #25894a;
+      border-radius: 4px;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      box-sizing: border-box;
+    `;
+    upperDOMBtnReloadSeq.appendChild(createGreenReloadArrowSVG(18));
+
+    upperDOMDropRow.append(upperDOMDropZone, upperDOMBtnReloadSeq);
 
     const upperDOMBtnRow = document.createElement("div");
     upperDOMBtnRow.style.cssText =
@@ -97,23 +238,23 @@ export function setupLoaderUI(nodeType) {
 
     const upperDOMBrowseArrow = document.createElement("button");
     upperDOMBrowseArrow.type = "button";
-    upperDOMBrowseArrow.textContent = "▾";
     upperDOMBrowseArrow.setAttribute("aria-label", "Open browse options");
     upperDOMBrowseArrow.style.cssText = `
-      width: 24px;
+      width: 28px;
       flex-shrink: 0;
       padding: 0;
-      font-size: 12px;
+      font-size: 14px;
       font-family: inherit;
       cursor: pointer;
       background: #3d3d3d;
       border: none;
       border-left: 1px solid #555;
-      color: #dcdcdc;
+      color: #f0f0f0;
       display: flex;
       align-items: center;
       justify-content: center;
     `;
+    upperDOMBrowseArrow.appendChild(createDropdownCaretSVG(14));
 
     for (const part of [upperDOMBrowseMain, upperDOMBrowseArrow]) {
       part.addEventListener("pointerenter", () => {
@@ -172,13 +313,12 @@ export function setupLoaderUI(nodeType) {
     upperDOMDirInput.style.display = "none";
 
     upperDOM.append(
-      upperDOMDropZone,
+      upperDOMDropRow,
       upperDOMBtnRow,
       upperDOMFileInput,
       upperDOMDirInput,
     );
 
-    // 2. Dropdown menu anchored right below Browse... button
     const browseMenu = document.createElement("div");
     browseMenu.className = "iseq-loader-browse-menu";
     browseMenu.style.cssText = `
@@ -238,7 +378,6 @@ export function setupLoaderUI(nodeType) {
     document.body.appendChild(browseMenu);
     node._iseqLoaderBrowseMenu = browseMenu;
 
-    // 3. lowerDOM: info hints & embedded server folder browser drawer
     lowerDOM.style.flexDirection = "column";
     lowerDOM.style.alignItems = "stretch";
     lowerDOM.style.justifyContent = "flex-start";
@@ -252,10 +391,11 @@ export function setupLoaderUI(nodeType) {
     lowerDOMHintWrap.style.cssText = `
       display: flex;
       flex-direction: column;
+      align-items: flex-start;
       gap: 6px;
-      flex: 1 1 auto;
-      min-height: 0;
-      overflow: hidden;
+      flex: 0 0 auto;
+      width: 100%;
+      min-width: 0;
       color: #8e8e8e;
       pointer-events: none;
     `;
@@ -273,8 +413,8 @@ export function setupLoaderUI(nodeType) {
         display: flex;
         align-items: flex-start;
         gap: 6px;
+        width: 100%;
         min-width: 0;
-        overflow: hidden;
       `;
 
       const bullet = document.createElement("span");
@@ -303,9 +443,19 @@ export function setupLoaderUI(nodeType) {
       return row;
     };
 
+    const lowerDOMInfoLine0 = buildBulletRow([
+      "Uses ",
+      { bold: "SEQUENCE" },
+      " and no ",
+      { bold: "IMAGE" },
+      " output by default. ",
+      { bold: "IMAGE" },
+      " output must have consistent resolution.",
+    ]);
+
     const lowerDOMInfoLine1 = buildBulletRow([
-      { bold: "Select Files / Folder / Drag & Drop" },
-      " uploads image files to ComfyUI/input. Use ",
+      { bold: "Select Files / Select Folder / Drag & Drop" },
+      " uploads image files to ComfyUI/input/iseq folder. Use ",
       { bold: "Clear" },
       " to remove uploaded files.",
     ]);
@@ -315,7 +465,42 @@ export function setupLoaderUI(nodeType) {
       " picks a local folder or browses server directories without uploading.",
     ]);
 
-    lowerDOMHintWrap.append(lowerDOMInfoLine1, lowerDOMInfoLine2);
+    lowerDOMHintWrap.append(
+      lowerDOMInfoLine0,
+      lowerDOMInfoLine1,
+      lowerDOMInfoLine2,
+    );
+
+    const lowerDOMResolutionMismatchWarning = document.createElement("div");
+    lowerDOMResolutionMismatchWarning.className = "iseq-loader-resolution-mismatch-warning";
+    lowerDOMResolutionMismatchWarning.style.cssText = `
+      display: none;
+      flex: 0 0 auto;
+      align-items: flex-start;
+      gap: 6px;
+      width: fit-content;
+      max-width: 100%;
+      margin-top: 6px;
+      padding: 5px 8px;
+      background: rgba(245, 190, 24, 0.08);
+      border-left: 2px solid #e0b238;
+      border-radius: 2px;
+      color: #e55365;
+      font-family: ${MONO_FONT};
+      font-size: 11.5px;
+      line-height: 1.4;
+      overflow-wrap: break-word;
+      word-break: normal;
+      box-sizing: border-box;
+      pointer-events: none;
+    `;
+    const mismatchWarnIcon = createWarningTriangleSVG(10);
+    mismatchWarnIcon.style.marginRight = "0";
+    mismatchWarnIcon.style.marginTop = "2px";
+    const mismatchWarnText = document.createElement("span");
+    mismatchWarnText.textContent = RESOLUTION_MISMATCH_TEXT;
+    lowerDOMResolutionMismatchWarning.append(mismatchWarnIcon, mismatchWarnText);
+    lowerDOMResolutionMismatchWarning.title = RESOLUTION_MISMATCH_TEXT;
 
     const lowerDOMBrowserDrawer = document.createElement("div");
     lowerDOMBrowserDrawer.style.cssText = `
@@ -331,7 +516,11 @@ export function setupLoaderUI(nodeType) {
       line-height: 1.35;
     `;
 
-    lowerDOM.append(lowerDOMHintWrap, lowerDOMBrowserDrawer);
+    lowerDOM.append(
+      lowerDOMHintWrap,
+      lowerDOMResolutionMismatchWarning,
+      lowerDOMBrowserDrawer,
+    );
 
     let drawerActive = false;
     let lastBrowseData = null;
@@ -340,18 +529,58 @@ export function setupLoaderUI(nodeType) {
     const setDrawerActiveState = (active) => {
       drawerActive = !!active;
       lowerDOMHintWrap.style.display = drawerActive ? "none" : "flex";
+      if (drawerActive) {
+        lowerDOMResolutionMismatchWarning.style.display = "none";
+      } else if (typeof node._iseqSyncResolutionMismatchWarning === "function") {
+        node._iseqSyncResolutionMismatchWarning();
+      }
       lowerDOMBrowserDrawer.style.display = drawerActive ? "flex" : "none";
     };
 
     setDrawerActiveState(false);
 
+    node.setResolutionMismatchWarning = function (mismatch) {
+      lowerDOMResolutionMismatchWarning.style.display =
+        !drawerActive && mismatch ? "flex" : "none";
+      if (node.graph && typeof node.graph.setDirtyCanvas === "function") {
+        node.graph.setDirtyCanvas(true, true);
+      }
+    };
+
     node.setBrowserDrawerActive = function (active) {
       setDrawerActiveState(active);
     };
 
+    node.setReloadAvailable = function (available, titleText = "") {
+      const enabled = !!available;
+      upperDOMBtnReloadSeq.disabled = !enabled;
+      upperDOMBtnReloadSeq.style.pointerEvents = enabled ? "auto" : "none";
+      upperDOMBtnReloadSeq.style.opacity = enabled ? "1" : "0.38";
+      upperDOMBtnReloadSeq.style.cursor = enabled ? "pointer" : "not-allowed";
+      upperDOMBtnReloadSeq.style.background = enabled ? "#1b2920" : "#262626";
+      upperDOMBtnReloadSeq.style.borderColor = enabled ? "#25894a" : "#444";
+      upperDOMBtnReloadSeq.title =
+        titleText ||
+        (enabled
+          ? "Reload previous cleared sequence"
+          : "No previous cleared sequence to reload");
+    };
+
+    node.setReloadAvailable(false);
+
     const closeMenu = () => {
       browseMenu.style.display = "none";
     };
+
+    upperDOMBtnReloadSeq.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeMenu();
+      setDrawerActiveState(false);
+      if (upperDOMBtnReloadSeq.disabled) return;
+      if (typeof node.onReloadSequenceClicked === "function") {
+        node.onReloadSequenceClicked();
+      }
+    });
 
     const openMenuAt = (anchorEl) => {
       const targetRect = anchorEl
@@ -474,7 +703,7 @@ export function setupLoaderUI(nodeType) {
       lastOnPickDir = typeof onPickDir === "function" ? onPickDir : null;
 
       setDrawerActiveState(true);
-      lowerDOMBrowserDrawer.innerHTML = "";
+      lowerDOMBrowserDrawer.replaceChildren();
 
       const jumpRow = document.createElement("div");
       jumpRow.style.cssText =
@@ -645,11 +874,21 @@ export function setupLoaderUI(nodeType) {
     };
 
     node.updateStatus = function (text, tone = "info", title = "") {
-      upperDOMStatusLabel.textContent = text || "No folder or files selected";
+      const displayText = text || "No folder or files selected";
       upperDOMStatusLabel.title = title || "";
+
       if (tone === "error") {
         upperDOMStatusLabel.style.color = "#e57373";
-      } else if (tone === "muted") {
+        const cleanMsg = String(displayText).replace(/^⚠️\s*/, "");
+        upperDOMStatusLabel.replaceChildren(
+          createWarningTriangleSVG(10),
+          document.createTextNode(cleanMsg),
+        );
+        return;
+      }
+
+      upperDOMStatusLabel.textContent = displayText;
+      if (tone === "muted") {
         upperDOMStatusLabel.style.color = "#888888";
       } else {
         upperDOMStatusLabel.style.color = "#4a90d9";
@@ -668,6 +907,7 @@ export function setupLoaderUI(nodeType) {
       this._iseqLoaderBrowseMenu.parentNode.removeChild(this._iseqLoaderBrowseMenu);
       this._iseqLoaderBrowseMenu = null;
     }
+    this._iseqUIDOMBox?.destroy?.();
     if (origOnRemoved) origOnRemoved.apply(this, arguments);
   };
 }
