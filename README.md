@@ -1,10 +1,41 @@
 # 🎞️ ComfyUI ImageSequencer
 
+![Version](https://img.shields.io/badge/version-1.0.0%20rc-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
+![Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
+![Status](https://img.shields.io/badge/status-release%20candidate-yellow)
+
 A modular batch image sequence toolkit for ComfyUI. **ComfyUI ImageSequencer** brings together five dedicated nodes—**Loader**, **Queuer**, **Viewer**, **Timer**, and **Saver**—so you can scan, step through, inspect, time, and save image sequences smoothly within a single workflow.
 
 ## 📌 Where to Find It
 
 Right-click on the ComfyUI canvas → **`image/sequencer`**, or search for **`ImageSeq`**.
+
+---
+
+## 📦 Installation
+
+> **Note:** This toolkit relies strictly on native web standard components and ComfyUI API events. No external Python dependencies or `requirements.txt` are required.
+
+### Method 1: Via ComfyUI-Manager (Recommended)
+1. Open ComfyUI and click on **Manager** in the menu.
+2. Select **Custom Nodes Manager**.
+3. Search for `ComfyUI-ImageSequencer`.
+4. Click **Install** and restart your ComfyUI.
+
+### Method 2: Manual Installation (Git Clone)
+1. Navigate to your ComfyUI `custom_nodes` directory:
+   ```bash
+   cd ComfyUI/custom_nodes
+   ```
+2. Clone this repository:
+   ```bash
+   git clone https://github.com/hermankwan/ComfyUI-ImageSequencer
+   ```
+3. Restart your ComfyUI instance.
+
+---
 
 ## 🧠 Architecture & How It Works
 
