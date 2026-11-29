@@ -1,6 +1,6 @@
 # 🎞️ ComfyUI ImageSequencer
 
-![Version](https://img.shields.io/badge/version-1.0.0%20rc-blue)
+![Version](https://img.shields.io/badge/version-1.0.0-rc-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
 ![Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
@@ -125,7 +125,7 @@ Batch image saver writing to ComfyUI's `output` directory using `%filename`, `%s
 
 ## 📋 Changelog
 
-### 1.0.0 rc (Public Release Candidate)
+### 1.0.0-rc (Public Release Candidate)
 
 * **Checkpoint Start Alignment & Refined Tooltips**: Fixed `Queuer` checkpoint start position so saving at `[ 0 / N ]` before running places the checkpoint triangle at `0%` (far left), streamlined progress-bar and checkpoint tooltips, and cleaned up slot summary formatting.
 
@@ -143,7 +143,7 @@ Batch image saver writing to ComfyUI's `output` directory using `%filename`, `%s
 
 * **Saver Template Engine & Configurable Info Tabs**: Added `%filename`, `%suffix`, `%index`, `%date`, `%time`, and `%counter` / `%counter<N>` template rendering, `unique` / `overwrite` / `skip` collision policies, `IMAGE` pass-through, and customizable `Image` / `Status` tabs backed by `config/saver_infofields.json` with comment preservation and live widget sync.
 
-### 0.2.5 beta
+### 0.2.5-beta
 
 * **Saver Live Sync & Field Config**: Added real-time panel updates when adjusting saver parameters, expanded available image/status display fields (with `quality` and `save_workflow` enabled by default), and added right-click **Refresh Info Fields Config** for instant config reloading.
 
@@ -151,13 +151,13 @@ Batch image saver writing to ComfyUI's `output` directory using `%filename`, `%s
 
 * **Queuer & Loader Polish**: Streamlined multi-slot queuing controls, progress scrubbing, and folder/file selection interactions.
 
-### 0.2.2 beta
+### 0.2.2-beta
 
 * Integrated `Loader`, `Queuer`, `Saver`, and `Viewer` into an end-to-end sequence workflow.
 
 * Added LED `Timer` display modes (`ETA`, `COMPUTE`, `TOTAL`) and subfolder-aware saving with filename templates.
 
-### 0.1.0 beta
+### 0.1.0-beta
 
 * Initial sequence loading, natural sorting, previewing, and core backend/frontend scaffolding.
 
