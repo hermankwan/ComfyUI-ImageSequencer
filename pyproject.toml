@@ -1,0 +1,20 @@
+[project]
+
+dependencies = ["aiohttp"]
+name = "comfyui-imagesequencer"
+description = "A modular image sequence toolkit for ComfyUI with five nodes to scan, schedule, preview, time, and save batch images."
+version = "1.0.0"
+license = "MIT"
+
+[project.urls]
+Repository = "https://github.com/hermankwan/ComfyUI-ImageSequencer"
+#  Used by Comfy Registry https://registry.comfy.org
+Documentation = "https://github.com/hermankwan/ComfyUI-ImageSequencer/tree/main/docs"
+"Bug Tracker" = "https://github.com/hermankwan/ComfyUI-ImageSequencer/issues"
+
+[tool.comfy]
+PublisherId = "hermankwan"
+DisplayName = "ComfyUI-ImageSequencer"
+Icon = "https://avatars.githubusercontent.com/u/138355060?s=64&v=4"
+includes = ["modules", "nodes", "web", "utils", "assets", "workflows"]
+# "requires-comfyui" = ">=0.3.0"  # ComfyUI version compatibility
