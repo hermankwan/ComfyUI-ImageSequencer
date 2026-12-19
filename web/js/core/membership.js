@@ -1,0 +1,313 @@
+// web/js/core/membership.js
+// Pure topology membership: connected nodes are Queuer members, others are generic.
+// @layer core
+// @version v1.0.2.20261218.12 | @date 2026-12-18 | Topology slot lookup and mutual-exclusion grey state
+
+import { nodeRole, readNodeUid, readWorkflowUid } from "./identity.js";
+
+// --- Graph Access Helpers ---
+
+export function graphNodes(graph) {
+  if (!graph || typeof graph !== "object") return [];
+  if (Array.isArray(graph._nodes)) return graph._nodes;
+  if (Array.isArray(graph.nodes)) return graph.nodes;
+  return [];
+}
+
+export function nodeById(graph, id) {
+  if (id == null) return null;
+  if (typeof graph?.getNodeById === "function") {
+    try {
+      const found = graph.getNodeById(id);
+      if (found) return found;
+    } catch (_) {}
+  }
+  return graphNodes(graph).find((n) => n && String(n.id) === String(id)) || null;
+}
+
+export function linkById(graph, linkId) {
+  if (!graph || linkId == null) return null;
+  const links = graph.links;
+  if (!links) return null;
+  if (typeof links.get === "function") {
+    return links.get(linkId) || links.get(String(linkId)) || null;
+  }
+  if (Array.isArray(links)) {
+    return links.find((l) => l && String(l.id) === String(linkId)) || null;
+  }
+  return links[linkId] || links[String(linkId)] || null;
+}
+
+function linkOriginId(link) {
+  return link?.origin_id ?? link?.originId ?? link?.from_id ?? null;
+}
+
+function linkOriginSlot(link) {
+  const raw = link?.origin_slot ?? link?.originSlot ?? link?.from_slot;
+  return Number.isFinite(Number(raw)) ? Math.floor(Number(raw)) : -1;
+}
+
+function linkTargetId(link) {
+  return link?.target_id ?? link?.targetId ?? link?.to_id ?? null;
+}
+
+function slotLinks(slot) {
+  if (!slot) return [];
+  const raw = slot.links ?? slot.link;
+  if (raw == null) return [];
+  return (Array.isArray(raw) ? raw : [raw]).filter((v) => v != null);
+}
+
+function isDisposed(node) {
+  return Boolean(node?._iseqDisposed || node?._iseqTimerDisposed || node?._iseqViewerDisposed || node?._iseqSaverDisposed);
+}
+
+function isReroute(node) {
+  const cls = String(node?.comfyClass || node?.type || "");
+  return /reroute/i.test(cls);
+}
+
+// Resolve the node feeding one input slot, following reroutes only.
+function upstreamThroughReroutes(graph, node, inputName) {
+  const seen = new Set();
+  let current = node;
+  let slotName = inputName;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const slot = (current.inputs || []).find((s) => s && s.name === slotName);
+    const linkId = slotLinks(slot)[0];
+    if (linkId == null) return null;
+    const link = linkById(graph, linkId);
+    if (!link) return null;
+    const origin = nodeById(graph, linkOriginId(link));
+    if (!origin || origin.graph && origin.graph !== graph) return null;
+    if (!isReroute(origin)) return { node: origin, link };
+    current = origin;
+    slotName = (origin.inputs || [])[0]?.name;
+    if (!slotName) return null;
+  }
+  return null;
+}
+
+// --- Membership Computation ---
+
+function emptyMembers(graph, queuerNode) {
+  return {
+    graph: graph || null,
+    queuerNode: queuerNode || null,
+    workflowUid: readWorkflowUid(graph),
+    queuerNodeUid: queuerNode ? readNodeUid(queuerNode, "queuer") : "",
+    loaders: new Map(),
+    loaderNodes: [],
+    viewers: new Set(),
+    viewerNodes: [],
+    savers: new Set(),
+    saverNodes: [],
+    timers: new Set(),
+    timerNodes: [],
+    memberNodeUids: new Set(),
+    memberNodes: [],
+    byUid: new Map(),
+  };
+}
+
+export function computeMembers(graph, queuerNode) {
+  const result = emptyMembers(graph, queuerNode);
+  const nodes = graphNodes(graph);
+  // Fail closed when identity or topology cannot be proven.
+  if (!graph || !queuerNode || !nodes.includes(queuerNode)) return result;
+  if (nodeRole(queuerNode) !== "queuer" || isDisposed(queuerNode)) return result;
+  if (!result.workflowUid || !result.queuerNodeUid) return result;
+  if (queuerNode.graph && queuerNode.graph !== graph) return result;
+
+  const addMember = (node, role) => {
+    const uid = readNodeUid(node, role);
+    if (!uid || isDisposed(node)) return "";
+    if (node.graph && node.graph !== graph) return "";
+    if (!result.byUid.has(uid)) {
+      result.byUid.set(uid, { node, role, nodeUid: uid });
+      result.memberNodeUids.add(uid);
+      result.memberNodes.push(node);
+    }
+    return uid;
+  };
+
+  // Loaders feeding a Queuer slot input are members, keyed by slot number.
+  for (let slot = 1; slot <= 3; slot += 1) {
+    for (const inputName of [`sequence_${slot}`, `image_${slot}`]) {
+      const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
+      if (!upstream || nodeRole(upstream.node) !== "loader") continue;
+      const uid = addMember(upstream.node, "loader");
+      if (!uid) continue;
+      if (!result.loaders.has(slot)) {
+        result.loaders.set(slot, { node: upstream.node, nodeUid: uid, slot, inputName });
+      }
+      if (!result.loaderNodes.includes(upstream.node)) result.loaderNodes.push(upstream.node);
+    }
+  }
+
+  // Timers fed by the Queuer MAX_TOTAL output are members.
+  for (const node of nodes) {
+    if (nodeRole(node) !== "timer") continue;
+    const upstream = upstreamThroughReroutes(graph, node, "total_images");
+    if (!upstream || upstream.node !== queuerNode) continue;
+    const outSlot = (queuerNode.outputs || [])[linkOriginSlot(upstream.link)];
+    if (String(outSlot?.name || "").toUpperCase() !== "MAX_TOTAL") continue;
+    const uid = addMember(node, "timer");
+    if (!uid) continue;
+    result.timers.add(uid);
+    result.timerNodes.push(node);
+  }
+
+  // Viewers and savers reachable downstream from any Queuer output are members.
+  const reachable = new Set([queuerNode]);
+  const queue = [queuerNode];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const slot of current.outputs || []) {
+      for (const linkId of slotLinks(slot)) {
+        const link = linkById(graph, linkId);
+        const target = link ? nodeById(graph, linkTargetId(link)) : null;
+        if (!target || reachable.has(target)) continue;
+        if (target.graph && target.graph !== graph) continue;
+        reachable.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  for (const node of reachable) {
+    const role = nodeRole(node);
+    if (role !== "viewer" && role !== "saver") continue;
+    const uid = addMember(node, role);
+    if (!uid) continue;
+    if (role === "viewer") {
+      result.viewers.add(uid);
+      result.viewerNodes.push(node);
+    } else {
+      result.savers.add(uid);
+      result.saverNodes.push(node);
+    }
+  }
+
+  return result;
+}
+
+export function findQueuerNode(graph) {
+  return (
+    graphNodes(graph).find(
+      (n) => n && !isDisposed(n) && !n._iseqRejectedDuplicate && nodeRole(n) === "queuer",
+    ) || null
+  );
+}
+
+export function membersForNode(node) {
+  const graph = node?.graph || null;
+  if (!graph) return emptyMembers(null, null);
+  return computeMembers(graph, findQueuerNode(graph));
+}
+
+export function isMemberNode(node, members = null) {
+  const uid = node ? readNodeUid(node) : "";
+  if (!uid) return false;
+  const set = members || membersForNode(node);
+  return set.memberNodeUids.has(uid) && set.byUid.get(uid)?.node === node;
+}
+
+export function memberTargetUids(members, roles = null) {
+  if (!members) return [];
+  const wanted = roles ? new Set(roles) : null;
+  const uids = [];
+  for (const entry of members.byUid.values()) {
+    if (wanted && !wanted.has(entry.role)) continue;
+    uids.push(entry.nodeUid);
+  }
+  return uids;
+}
+
+// Serializable member list for snapshots and diagnostics.
+export function describeMembers(members) {
+  if (!members) return { loaders: [], viewers: [], savers: [], timers: [] };
+  return {
+    loaders: [...members.loaders.values()].map((e) => ({ node_uid: e.nodeUid, slot: e.slot })),
+    viewers: [...members.viewers],
+    savers: [...members.savers],
+    timers: [...members.timers],
+  };
+}
+
+// Topology-only slot lookup: identity is not required, so a Loader added
+// after creation (UID not yet reconciled) still counts as connected.
+export function connectedLoaderSlot(graph, queuerNode, loaderNode) {
+  if (!graph || !queuerNode || !loaderNode) return null;
+  if (nodeRole(loaderNode) !== "loader" || isDisposed(loaderNode)) return null;
+  for (let slot = 1; slot <= 3; slot += 1) {
+    for (const inputName of [`sequence_${slot}`, `image_${slot}`]) {
+      const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
+      if (upstream?.node === loaderNode) return { slot, inputName };
+    }
+  }
+  return null;
+}
+
+const QUEUER_PAIR_RE = /^(image|sequence)_([1-3])$/;
+
+// Grey state per Queuer slot input: the unconnected pair of a connected
+// slot is disabled; both-connected (restored) slots stay enabled so the
+// user can still disconnect either side.
+export function queuerSlotDisabledState(inputs) {
+  const list = Array.isArray(inputs) ? inputs : [];
+  const state = {};
+  for (let slot = 1; slot <= 3; slot += 1) {
+    const image = list.find((s) => s?.name === `image_${slot}`);
+    const sequence = list.find((s) => s?.name === `sequence_${slot}`);
+    state[`image_${slot}`] = Boolean(sequence?.link != null && image?.link == null);
+    state[`sequence_${slot}`] = Boolean(image?.link != null && sequence?.link == null);
+  }
+  return state;
+}
+
+// A greyed pair slot refuses new connections; configure-time restore and
+// replacing a link on the same slot are never refused.
+export function canConnectQueuerInput(inputs, targetName, { configuring = false } = {}) {
+  if (configuring) return true;
+  const match = QUEUER_PAIR_RE.exec(String(targetName || ""));
+  if (!match) return true;
+  const list = Array.isArray(inputs) ? inputs : [];
+  const target = list.find((s) => s?.name === targetName);
+  if (!target || target.link != null) return true;
+  const pairName = `${match[1] === "image" ? "sequence" : "image"}_${match[2]}`;
+  const pair = list.find((s) => s?.name === pairName);
+  return !(pair && pair.link != null);
+}
+
+// Queuer image_N and sequence_N are mutually exclusive, but the stale side
+// may only be disconnected for a proven user connection outside graph
+// configure. Configure-time and output-side events can alias slot indices
+// (IMAGE_1 output is slot 0, like the image_1 input); trusting the event
+// alone disconnects a restored SEQUENCE link on every workflow switch.
+export function staleQueuerSlotToDisconnect(inputs, event = {}) {
+  const list = Array.isArray(inputs) ? inputs : [];
+  const { type, slotIndex, connected, configuring, ioInfo } = event;
+  if (configuring || !connected) return -1;
+  const isInputChange = type === 1 || type === "input";
+  if (!isInputChange) return -1;
+  const changedName = String(ioInfo?.name || list[slotIndex]?.name || "");
+  const match = /^(image|sequence)_([1-3])$/.exec(changedName);
+  if (!match) return -1;
+  const changedSlot = list.find((slot) => slot?.name === changedName);
+  // The changed input itself must hold the new link; an aliased event for an
+  // unconnected input must never disconnect its pair.
+  if (!changedSlot || changedSlot.link == null) return -1;
+  const staleName = `${match[1] === "image" ? "sequence" : "image"}_${match[2]}`;
+  const staleIndex = list.findIndex((slot) => slot?.name === staleName);
+  if (staleIndex < 0 || list[staleIndex]?.link == null) return -1;
+  return staleIndex;
+}
+
+// Snapshot sections exist only for member state; universal nodes never write.
+export function canWriteSnapshotSection(members, section, queuerNode, targetNode) {
+  if (!members || members.memberNodeUids.size === 0) return false;
+  if (section === "queuer") return Boolean(queuerNode) && targetNode === queuerNode;
+  if (!targetNode) return false;
+  return isMemberNode(targetNode, members);
+}

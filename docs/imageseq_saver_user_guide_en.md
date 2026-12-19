@@ -1,67 +1,32 @@
-# ImageSeq Viewer User Guide (English)
+# ImageSeq Saver User Guide (English)
 
-## 1. Role and Core Functionality
+## 1. Role
 
-**ImageSeq Viewer** (node `ImageSeq Viewer`, category `image/sequencer`) is the sequence preview and A/B comparison inspection node in **ComfyUI-ImageSequencer**. It displays incoming frames, a horizontal thumbnail filmstrip, per-frame review flags, and A/B comparison views during batch runs or manual browsing, while showing filename, resolution, file size, and full path details in the bottom bar and hover tooltip.
+**ImageSeq Saver** (node `ImageSeq Saver`, category `image/sequencer`) saves incoming images under ComfyUI's `output` directory with templated folders and filenames, then passes `IMAGE` and the last saved path through. Connected (directly or through other nodes) to an `ImageSeq Queuer` it is a **member node**: its counters and history live in the workflow snapshot and follow checkpoint resume. Unconnected it is a **generic node**: a standard saver whose history lives only in memory.
 
-## 2. Interface, Slots, and Parameters
+## 2. Inputs and Parameters
 
-### 2.1 Input Slots
+* **images (`IMAGE`):** Images to save; every image in a batch is saved and recorded.
+* **image_path (`STRING`):** Source path of the current frame; feeds `%filename`, `%source_folder`, and `original` format detection.
+* **index (`INT`):** Current step, normally wired from Queuer `INDEX`; feeds `%index` and history step numbers.
+* **counter (`INT`, default 1):** Auto-increments after each saved image and persists for member nodes, so checkpoint resume never reuses a number. Set `0` to disable the counter. A wired counter input wins and is not written back.
+* **prefix (`STRING`, default `images/%date/%source_folder`):** Output subfolder template under `output`. Nothing is appended behind your back: `%source_folder` is an explicit last layer you may move or delete. Old workflows get `%source_folder` appended once on first open so their output path does not change; deleting it afterwards sticks. The expanded prefix can never escape `output`.
+* **suffix (`STRING`, default `_generated`)** and **filename_template (`STRING`, default `%filename%suffix`)**: Filename template; it never creates subfolders. Illegal characters are replaced with `_`, never silently deleted.
+* **date_override (`STRING`, default `%date`):** Value used for `%date` / `%time` expansion.
+* **format (`original` / `png` / `jpg` / `webp`):** `original` keeps the source extension (png/jpg/jpeg/webp), otherwise png. **quality** applies to JPG/WebP only.
+* **save_workflow (`BOOLEAN`, default off):** PNG embeds the full workflow and prompt; JPG writes EXIF UserComment and WebP writes EXIF+XMP. Oversized metadata fails loudly instead of being silently dropped.
+* **overwrite_mode (`unique` / `overwrite` / `skip`):** `unique` appends `_1`, `_2`, ... atomically; `overwrite` replaces atomically; `skip` writes nothing but still counts the frame as completed and records it as skipped. Hold re-runs overwrite by default so parameter tuning does not pile up copies.
 
-* **image_a (`IMAGE`):** Primary or baseline image input, typically connected from `ImageSeq Queuer`'s `IMAGE_1` output or another upstream image node.
+Template variables: `%filename`, `%suffix`, `%index`, `%date`, `%time`, `%counter`, `%counter<N>` (zero-padded to N digits), `%source_folder`. On checkpoint resume `%source_folder` uses the label frozen in the checkpoint, so moving the source folder does not split outputs. A quiet live `Example:` line directly under `filename_template` shows the exact next path; hover it for the full path and variable list.
 
-* **image_b (`IMAGE`):** Secondary comparison image input (such as before/after or reference output); enables A/B comparison modes when both `image_a` and `image_b` are connected.
+## 3. Panel Tabs
 
-* **image_path (`STRING`):** Source path string for the current frame, used to derive the display filename, directory path, and metadata tooltip.
+* **Image:** Name, type, location, resolution, size, and creation time of the selected record.
+* **Status:** `saved` / `skipped` / `completed` are separate cumulative counters; `completed` matches the Queuer step count. Right-click to choose which fields are shown; the choice is per node.
+* **History:** Every saved or skipped image, newest first, with step.sub, filename, status badge, and time. Records whose file no longer exists are greyed as `missing` but never deleted. Click a row to inspect it in the Image tab; **Open** opens the containing folder. History is capped at 300 records.
 
-### 2.2 Output Slots
+## 4. Behaviour Notes
 
-* **IMAGE (`IMAGE`):** Output image tensor for the active/selected preview frame.
-
-* **IMAGE_PATH (`STRING`):** Path string associated with the active frame.
-
-### 2.3 Custom Controls and Status Area
-
-* **Preview Stage:**
-
-  * **Single & A/B Modes:** Cycles across `Off`, horizontal split `Wipe`, and click-to-flip `Toggle`; in `Wipe` mode, drag the divider or percentage handle (e.g. `50%`) to adjust the split position.
-
-  * **Stage Navigation Buttons (`‹` / `›`):** Appear on the left and right edges when hovering over the stage to step backward or forward through loaded frames.
-
-  * **New Frame Pill (`New frame ↓`):** Appears in the top-right corner when `Locked` on an earlier frame and a newer frame arrives; clicking jumps to the latest frame and re-enables following.
-
-* **Thumbnail Filmstrip:**
-
-  * Displays collected frames horizontally with mouse-wheel horizontal scrolling and `‹` / `›` scroll buttons, highlighting the active frame and showing flag badges.
-
-* **Bottom Info Bar & Action Buttons:**
-
-  * **Info Text & Hover Tooltip:** Displays `filename | width x height pixels | size` on the bottom bar; when long filenames are truncated by ellipsis, hovering over the text shows the full path, resolution, and file size in the tooltip.
-
-  * **A/B Mode Button (`A/B: Off / Wipe / Toggle`):** Enabled when both `image_a` and `image_b` are connected.
-
-  * **Flag Button:** Cycles review flags (`none`, `keep`, `rework`, `reject`) for the active frame and updates the thumbnail badge.
-
-  * **Follow / Locked Button:** Defaults to `Follow` (tracks newly arrived frames); switches to `Locked` when browsing manually or toggled so your current inspection position stays fixed.
-
-## 3. Package Specificity, Third-Party Compatibility, and Limitations
-
-### 3.1 Package Specificity
-
-* Listens to `iseq:queue-start`, `iseq:queue-tick`, and `iseq:queue-end` events to reset batches, track sequence files, and manage `New frame ↓` indicators across **ComfyUI-ImageSequencer** runs.
-
-* Uses the plugin's preview/thumbnail endpoints and suppresses duplicate native preview widgets to keep the node UI compact.
-
-### 3.2 Third-Party Compatibility
-
-* Standard `IMAGE` and `STRING` inputs and outputs allow wiring `ImageSeq Viewer` into standard or third-party ComfyUI graphs as an inspector or pass-through node.
-
-* Works with standalone image streams even without `ImageSeq Queuer` connected.
-
-### 3.3 Current Limitations
-
-* **A/B Requires Both Inputs:** A/B comparison modes remain disabled unless both `image_a` and `image_b` have active links.
-
-* **Asynchronous File Size Probing:** If byte size is not initially present in metadata, the viewer probes file size asynchronously after image load/selection; `n/a` may appear briefly before updating.
-
-* **Follow Pause While Locked:** While `Locked` is active, new frames do not automatically replace your current view until you click `New frame ↓` or toggle back to `Follow`.
+* Queuer **Reset never deletes saved output images**; it only clears member state and history.
+* Display-field configuration is per node and travels with the workflow. The global `saver:default` entry in `config/saver_infofields.json` is only the template copied into new Saver nodes; change it explicitly with **Save as global default** in the node menu.
+* A generic (unconnected) Saver does not read or write snapshots and is not cleared by Queuer Reset.

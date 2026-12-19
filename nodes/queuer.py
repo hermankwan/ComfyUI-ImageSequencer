@@ -1,19 +1,24 @@
-"""ImageSeqQueuer — multi-slot sequence and image queue controller node."""
+# nodes/queuer.py
+# Multi-slot sequence and image queue controller node for ImageSequencer.
+# @layer backend
+# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 slot wrap, max_total cap, missing-file errors, no backend delay sleep
 
 from __future__ import annotations
 
 import json
 import os
-import time
 from typing import Any
 
 import torch
 
 from ..modules.image_processor import ImageLoader, ImageTransformer, SizePolicy
+from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
 SLOT_COUNT = 3
 DEFAULT_TARGET_MAX_SIDE = 1024
+
+# --- Tensor & Sequence Helpers ---
 
 
 def _empty_image() -> torch.Tensor:
@@ -55,7 +60,7 @@ def _parse_sequence_json(raw_seq: Any) -> list[dict[str, Any]]:
 
 
 def _resolve_item_path(item: dict[str, Any]) -> str:
-    raw_path = str(item.get("path") or item.get("fullPath") or "").strip()
+    raw_path = str(item.get("path") or item.get("full_path") or item.get("fullPath") or "").strip()
     if raw_path and not raw_path.startswith("/view"):
         expanded = os.path.abspath(os.path.expanduser(raw_path))
         if os.path.isfile(expanded):
@@ -69,6 +74,26 @@ def _resolve_item_path(item: dict[str, Any]) -> str:
     return raw_path.replace("\\", "/") if raw_path else ""
 
 
+def _wrap_zero_based(step_index: int, item_count: int) -> int:
+    """Wrap a 1-based step into a shorter slot so uneven slots cycle until the longest ends."""
+    if item_count <= 0:
+        return 0
+    raw = int(step_index or 0)
+    return (max(raw, 1) - 1) % item_count
+
+
+def _effective_total(longest_slot: int, max_total: int) -> tuple[int, str, bool]:
+    """Return total, its source, and truncation; a wired max_total only caps the longest slot."""
+    cap = max(0, int(max_total or 0))
+    if longest_slot > 0 and cap > 0:
+        return min(longest_slot, cap), "max_total_cap" if cap < longest_slot else "sequence", cap < longest_slot
+    if longest_slot > 0:
+        return longest_slot, "sequence", False
+    if cap > 0:
+        return cap, "max_total", False
+    return 0, "none", False
+
+
 def _resolve_slot_frame(
     slot_num: int,
     img_tensor: Any,
@@ -76,57 +101,57 @@ def _resolve_slot_frame(
     step_index: int,
 ) -> tuple[torch.Tensor, str, dict[str, Any]]:
     if seq_items:
-        idx = clamp(step_index, 0, len(seq_items) - 1)
+        idx = _wrap_zero_based(step_index, len(seq_items))
         item = seq_items[idx]
         resolved_path = _resolve_item_path(item)
-        if resolved_path and os.path.isfile(resolved_path):
-            loaded_img, _ = ImageLoader.load(resolved_path)
-            frame = _ensure_image_bhwc(loaded_img)
-            return (
-                frame,
-                resolved_path,
-                {
-                    "slot": slot_num,
-                    "count": len(seq_items),
-                    "kind": "list",
-                    "hasList": True,
-                },
+        if not resolved_path or not os.path.isfile(resolved_path):
+            raise FileNotFoundError(
+                f"ImageSeq Queuer slot {slot_num} step {max(int(step_index or 0), 1)} "
+                f"sequence file is missing: {resolved_path or item.get('filename') or '(no path)'}"
             )
+        register_sources(files=[resolved_path])
+        loaded_img, _ = ImageLoader.load(resolved_path)
+        frame = _ensure_image_bhwc(loaded_img)
         return (
-            _empty_image(),
+            frame,
             resolved_path,
             {
                 "slot": slot_num,
                 "count": len(seq_items),
+                "index": idx + 1,
                 "kind": "list",
-                "hasList": True,
+                "has_list": True,
             },
         )
 
     if isinstance(img_tensor, torch.Tensor) and img_tensor.numel() > 0:
         batch = _ensure_image_bhwc(img_tensor)
         batch_len = int(batch.shape[0])
-        frame = batch[step_index % batch_len : (step_index % batch_len) + 1]
+        zero_idx = _wrap_zero_based(step_index, batch_len)
+        frame = batch[zero_idx : zero_idx + 1]
         return (
             frame,
             "",
             {
                 "slot": slot_num,
                 "count": batch_len,
+                "index": zero_idx + 1,
                 "kind": "image",
-                "hasList": batch_len > 1,
+                "has_list": batch_len > 1,
             },
         )
 
     return (
         _empty_image(),
         "",
-        {"slot": slot_num, "count": 0, "kind": "empty", "hasList": False},
+        {"slot": slot_num, "count": 0, "index": 0, "kind": "empty", "has_list": False},
     )
+
+# --- Node Definition ---
 
 
 class ImageSeqQueuer:
-    """Queue and step through up to 3 image/sequence slots with shared index and policy."""
+    """Queue and step through up to 3 image/sequence slots with shared 1-based index and policy."""
 
     CATEGORY = "image/sequencer"
     FUNCTION = "step"
@@ -155,7 +180,7 @@ class ImageSeqQueuer:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
+                "index": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1}),
                 "delay_sec": (
                     "FLOAT",
                     {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1},
@@ -212,7 +237,7 @@ class ImageSeqQueuer:
 
     def step(
         self,
-        index: int = 0,
+        index: int = 1,
         delay_sec: float = 0.0,
         uniform_max_side: bool = False,
         target_max_side: int = DEFAULT_TARGET_MAX_SIDE,
@@ -225,10 +250,7 @@ class ImageSeqQueuer:
         sequence_3: str = "",
         max_total: int = 0,
     ) -> dict[str, Any]:
-        delay = float(delay_sec or 0.0)
-        if delay > 0:
-            time.sleep(delay)
-
+        # delay_sec is a frontend Queue All frame-gap cooldown; the backend never sleeps.
         seqs = [
             _parse_sequence_json(sequence_1),
             _parse_sequence_json(sequence_2),
@@ -237,40 +259,29 @@ class ImageSeqQueuer:
         imgs = [image_1, image_2, image_3]
 
         slot_counts: list[int] = []
-        max_seq_len = 0
-        max_any_len = 0
         for idx_slot in range(SLOT_COUNT):
             seq_items = seqs[idx_slot]
             img_t = imgs[idx_slot]
             if seq_items:
                 cnt = len(seq_items)
-                if cnt > max_seq_len:
-                    max_seq_len = cnt
             elif isinstance(img_t, torch.Tensor) and img_t.numel() > 0:
                 cnt = int(_ensure_image_bhwc(img_t).shape[0])
             else:
                 cnt = 0
             slot_counts.append(cnt)
-            if cnt > max_any_len:
-                max_any_len = cnt
 
-        override_total = max(0, int(max_total or 0))
-        if max_seq_len > 0:
-            effective_total = max_seq_len
-            total_source = "sequence"
-        elif override_total > 0:
-            effective_total = override_total
-            total_source = "max_total"
-        elif max_any_len > 0:
-            effective_total = max_any_len
-            total_source = "image_batch" if max_any_len > 1 else "image_single"
+        longest_slot = max(slot_counts, default=0)
+        effective_total, total_source, truncated = _effective_total(
+            longest_slot, int(max_total or 0)
+        )
+        if total_source == "sequence" and not any(seqs):
+            total_source = "image_batch" if longest_slot > 1 else "image_single"
+
+        raw_idx = int(index or 0)
+        if effective_total <= 0:
+            safe_idx = 0 if raw_idx <= 0 else raw_idx
         else:
-            effective_total = 0
-            total_source = "none"
-
-        safe_idx = max(0, int(index or 0))
-        if effective_total > 0:
-            safe_idx = clamp(safe_idx, 0, effective_total - 1)
+            safe_idx = 1 if raw_idx <= 0 else clamp(raw_idx, 1, effective_total)
 
         policy = SizePolicy(
             uniform_max_side=bool(uniform_max_side),
@@ -300,6 +311,12 @@ class ImageSeqQueuer:
                 "current_index": [safe_idx],
                 "total_images": [effective_total],
                 "total_source": [total_source],
+                "truncated": [truncated],
+                "max_total": [max(0, int(max_total or 0))],
+                "slot_counts": [slot_counts],
+                "slot_indices": [[info["index"] for info in slot_infos]],
+                "delay_sec": [float(delay_sec or 0.0)],
+                "delay_applied": [False],
                 "slots": [slot_infos],
                 "image_path": [primary_path],
                 "size_policy": [

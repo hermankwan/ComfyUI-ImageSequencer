@@ -1,4 +1,7 @@
-"""ImageSeqSaver — batch image saver node with pass-through output."""
+# nodes/saver.py
+# Batch image saver node with template naming, overwrite modes, and IMAGE / IMAGE_PATH pass-through outputs.
+# @layer backend
+# @version v1.0.2.20261218.12 | @date 2026-12-18 | Extra text separators use pipe
 
 from __future__ import annotations
 
@@ -8,17 +11,20 @@ from pathlib import Path
 import re
 import threading
 import time
+import uuid
 from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 
 import folder_paths
 import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
 _COUNTER_RE = re.compile(r"%counter(?:<(\d+)>)?")
-_INVALID_SEGMENT_RE = re.compile(r'[<>:"|?*\r\n]+')
+_INVALID_SEGMENT_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
 _CONFIG_LOCK = threading.RLock()
 
 DEFAULT_NA_TEXT = "n/a"
@@ -40,6 +46,7 @@ ALL_STATUS_FIELD_DEFS: list[tuple[str, str]] = [
     ("status_text", "Saved"),
     ("index", "Index"),
     ("counter", "Counter"),
+    ("completed_text", "Completed"),
     ("total_text", "Total"),
     ("skipped_count", "Skipped"),
     ("overwrite_mode", "Mode"),
@@ -62,11 +69,14 @@ DEFAULT_ENABLED_KEYS: set[str] = {
     "created",
     "status_text",
     "index",
+    "completed_text",
     "total_text",
     "overwrite_mode",
     "quality",
     "save_workflow",
 }
+
+# --- Info Fields Config Helpers ---
 
 
 def _get_config_path() -> str:
@@ -74,8 +84,14 @@ def _get_config_path() -> str:
     return str(pkg_root / "config" / "saver_infofields.json")
 
 
+def _atomic_write_text(path: str, content: str) -> None:
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, path)
+
+
 def _strip_line_comments(raw_text: str) -> str:
-    """Strip // comment lines or trailing // comments while preserving // inside strings."""
     out_lines: list[str] = []
     for line in raw_text.splitlines():
         in_str = False
@@ -112,166 +128,425 @@ def _default_node_block() -> dict[str, bool]:
     }
 
 
-def _build_node_block_lines(indent: str = "      ") -> list[str]:
-    lines: list[str] = []
-    all_defs = ALL_IMAGE_FIELD_DEFS + ALL_STATUS_FIELD_DEFS
-    for idx, (key, _) in enumerate(all_defs):
-        comma = "," if idx < len(all_defs) - 1 else ""
-        val = "true" if key in DEFAULT_ENABLED_KEYS else "false"
-        lines.append(f'{indent}"{key}": {val}{comma}')
-    return lines
+def _normalize_fields_map(
+    raw_fields: dict[str, Any] | None,
+    fallback: dict[str, Any] | None = None,
+) -> dict[str, bool]:
+    base = _default_node_block()
+    if isinstance(fallback, dict):
+        for k, v in fallback.items():
+            if k in SUPPORTED_FIELD_KEYS and isinstance(v, bool):
+                base[k] = v
+    out = dict(base)
+    if isinstance(raw_fields, dict):
+        for k, v in raw_fields.items():
+            if k in SUPPORTED_FIELD_KEYS and isinstance(v, bool):
+                out[k] = v
+    return out
 
 
-def _write_initial_config_file(cfg_path: str, node_key: str) -> dict[str, bool]:
-    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+def _sanitize_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
+    m = meta if isinstance(meta, dict) else {}
+    wf_raw = str(m.get("workflow_name") or "").strip().replace("\\", "/")
+    if "/" in wf_raw:
+        wf_raw = wf_raw.split("/")[-1].strip()
+    if wf_raw.lower() in {"default_blank_workflow", "untitled_workflow", "undefined", "null"}:
+        wf_raw = ""
+    return {
+        "workflow_name": wf_raw,
+        "workflow_uid": str(m.get("workflow_uid") or "").strip(),
+        "node_id": str(m.get("node_id") or "").strip(),
+        "node_title": str(m.get("node_title") or "").strip(),
+        "updated_at": int(time.time() * 1000),
+    }
+
+
+def _load_raw_config_doc(cfg_path: str) -> dict[str, Any]:
     now_ms = int(time.time() * 1000)
-    block_lines = _build_node_block_lines("      ")
-    content = (
-        "{\n"
-        '  "version": 1,\n'
-        f'  "updatedAt": {now_ms},\n'
-        '  "savers": {\n'
-        f'    "{node_key}": {{\n' + "\n".join(block_lines) + "\n    }\n"
-        "  }\n"
-        "}\n"
-    )
-    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, cfg_path)
-    return _default_node_block()
-
-
-def _append_node_block_to_file(cfg_path: str, node_key: str) -> dict[str, bool]:
-    """Append a missing node_key block without overwriting existing keys or // comments."""
+    if not os.path.isfile(cfg_path):
+        return {
+            "version": 1,
+            "updatedAt": now_ms,
+            "na_text": DEFAULT_NA_TEXT,
+            "resolution_unit": DEFAULT_RESOLUTION_UNIT,
+            "savers": {},
+        }
     with open(cfg_path, "r", encoding="utf-8") as f:
-        raw = f.read()
-
-    savers_pos = raw.find('"savers"')
-    if savers_pos == -1:
-        return _default_node_block()
-
-    brace_start = raw.find("{", savers_pos)
-    if brace_start == -1:
-        return _default_node_block()
-
-    depth = 0
-    in_str = False
-    escape = False
-    savers_end = -1
-    for i in range(brace_start, len(raw)):
-        ch = raw[i]
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if not in_str:
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    savers_end = i
-                    break
-
-    if savers_end == -1:
-        return _default_node_block()
-
-    inner = raw[brace_start + 1 : savers_end]
-    has_existing_entries = bool(_strip_line_comments(inner).strip())
-    comma_prefix = ",\n" if has_existing_entries else "\n"
-    block_lines = _build_node_block_lines("      ")
-    new_entry = (
-        f'{comma_prefix}    "{node_key}": {{\n' + "\n".join(block_lines) + "\n    }"
-    )
-
-    updated = raw[:savers_end] + new_entry + "\n  " + raw[savers_end:]
-    tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(updated)
-    os.replace(tmp_path, cfg_path)
-    return _default_node_block()
+        raw_text = f.read()
+    parsed = json.loads(_strip_line_comments(raw_text) or "{}")
+    if not isinstance(parsed, dict):
+        parsed = {}
+    if not isinstance(parsed.get("savers"), dict):
+        parsed["savers"] = {}
+    return parsed
 
 
-def ensure_and_read_saver_fields(node_key: str = "saver:default") -> dict[str, Any]:
-    """Create config/saver_infofields.json or append missing node_key once without overwriting edits."""
+def _write_config_doc(cfg_path: str, doc: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    doc["version"] = int(doc.get("version") or 1)
+    doc["updatedAt"] = int(time.time() * 1000)
+    _atomic_write_text(cfg_path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+
+
+def _build_config_response(
+    safe_key: str,
+    fields_map: dict[str, bool],
+    na_text: str,
+    res_unit: str,
+    meta: dict[str, Any] | None = None,
+    config_source: str = "template",
+) -> dict[str, Any]:
+    image_fields = [
+        {"key": k, "label": lbl}
+        for k, lbl in ALL_IMAGE_FIELD_DEFS
+        if fields_map.get(k, False)
+    ] or [{"key": "file_name", "label": "Name"}]
+    status_fields = [
+        {"key": k, "label": lbl}
+        for k, lbl in ALL_STATUS_FIELD_DEFS
+        if fields_map.get(k, False)
+    ] or [{"key": "status_text", "label": "Saved"}]
+
+    return {
+        "node_key": safe_key,
+        "na_text": na_text,
+        "resolution_unit": res_unit,
+        "fields": fields_map,
+        "image_fields": image_fields,
+        "status_fields": status_fields,
+        "_meta": meta if isinstance(meta, dict) else {},
+        "config_source": config_source,
+    }
+
+
+def ensure_and_read_saver_fields(
+    node_key: str = "saver:default",
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     safe_key = str(node_key or "saver:default").strip() or "saver:default"
     cfg_path = _get_config_path()
 
     enabled_map: dict[str, bool] = _default_node_block()
     na_text = DEFAULT_NA_TEXT
     res_unit = DEFAULT_RESOLUTION_UNIT
+    entry_meta: dict[str, Any] = {}
 
     with _CONFIG_LOCK:
         try:
-            if not os.path.isfile(cfg_path):
-                enabled_map = _write_initial_config_file(cfg_path, safe_key)
-            else:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    raw_text = f.read()
-                stripped = _strip_line_comments(raw_text)
-                parsed = json.loads(stripped) if stripped.strip() else {}
-                if isinstance(parsed, dict):
-                    if (
-                        isinstance(parsed.get("na_text"), str)
-                        and parsed["na_text"].strip()
-                    ):
-                        na_text = parsed["na_text"].strip()
-                    if (
-                        isinstance(parsed.get("resolution_unit"), str)
-                        and parsed["resolution_unit"].strip()
-                    ):
-                        res_unit = parsed["resolution_unit"].strip()
+            doc = _load_raw_config_doc(cfg_path)
+            if isinstance(doc.get("na_text"), str) and doc["na_text"].strip():
+                na_text = doc["na_text"].strip()
+            if isinstance(doc.get("resolution_unit"), str) and doc["resolution_unit"].strip():
+                res_unit = doc["resolution_unit"].strip()
 
-                    savers = parsed.get("savers")
-                    if (
-                        isinstance(savers, dict)
-                        and safe_key in savers
-                        and isinstance(savers[safe_key], dict)
-                    ):
-                        raw_block = savers[safe_key]
-                        merged = {k: False for k in SUPPORTED_FIELD_KEYS}
-                        for k, v in raw_block.items():
-                            if k in SUPPORTED_FIELD_KEYS and isinstance(v, bool):
-                                merged[k] = v
-                        enabled_map = merged
-                    else:
-                        enabled_map = _append_node_block_to_file(cfg_path, safe_key)
+            savers = doc["savers"]
+            default_raw = savers.get("saver:default") if isinstance(savers.get("saver:default"), dict) else None
+            default_map = _normalize_fields_map(default_raw, _default_node_block())
+
+            raw_entry = savers.get(safe_key) if isinstance(savers.get(safe_key), dict) else None
+            if raw_entry is not None:
+                enabled_map = _normalize_fields_map(raw_entry, default_map)
+                if isinstance(raw_entry.get("_meta"), dict):
+                    entry_meta = dict(raw_entry["_meta"])
+                if meta:
+                    clean_m = _sanitize_meta(meta)
+                    merged_m = {
+                        **entry_meta,
+                        **{k: v for k, v in clean_m.items() if v or k == "updated_at"},
+                    }
+                    if merged_m != entry_meta:
+                        savers[safe_key] = {**enabled_map, "_meta": merged_m}
+                        entry_meta = merged_m
+                        _write_config_doc(cfg_path, doc)
+            else:
+                enabled_map = dict(default_map)
+                clean_m = _sanitize_meta(meta)
+                if safe_key == "saver:default" and not clean_m.get("workflow_name"):
+                    clean_m["workflow_name"] = "__default__"
+                    clean_m["node_title"] = clean_m.get("node_title") or "Global Default"
+                entry_meta = {**clean_m, "node_key": safe_key}
+                savers[safe_key] = {**enabled_map, "_meta": entry_meta}
+                _write_config_doc(cfg_path, doc)
         except Exception as exc:
             print(
                 f"[ImageSeqSaver] Warning: failed to read display config ({exc}), using defaults."
             )
             enabled_map = _default_node_block()
 
-    image_fields = [
-        {"key": k, "label": lbl}
-        for k, lbl in ALL_IMAGE_FIELD_DEFS
-        if enabled_map.get(k, False)
-    ]
-    status_fields = [
-        {"key": k, "label": lbl}
-        for k, lbl in ALL_STATUS_FIELD_DEFS
-        if enabled_map.get(k, False)
-    ]
+    return _build_config_response(safe_key, enabled_map, na_text, res_unit, entry_meta)
 
-    if not image_fields:
-        image_fields = [{"key": "file_name", "label": "Name"}]
-    if not status_fields:
-        status_fields = [{"key": "status_text", "label": "Saved"}]
 
-    return {
-        "node_key": safe_key,
-        "na_text": na_text,
-        "resolution_unit": res_unit,
-        "fields": enabled_map,
-        "image_fields": image_fields,
-        "status_fields": status_fields,
-    }
+def save_saver_fields_config(
+    node_key: str,
+    fields: dict[str, Any] | None,
+    *,
+    meta: dict[str, Any] | None = None,
+    save_as_default: bool = False,
+    apply_to_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    safe_key = str(node_key or "saver:default").strip() or "saver:default"
+    cfg_path = _get_config_path()
+
+    with _CONFIG_LOCK:
+        doc = _load_raw_config_doc(cfg_path)
+        na_text = (
+            doc["na_text"].strip()
+            if isinstance(doc.get("na_text"), str) and doc["na_text"].strip()
+            else DEFAULT_NA_TEXT
+        )
+        res_unit = (
+            doc["resolution_unit"].strip()
+            if isinstance(doc.get("resolution_unit"), str) and doc["resolution_unit"].strip()
+            else DEFAULT_RESOLUTION_UNIT
+        )
+        savers: dict[str, Any] = doc["savers"]
+        default_raw = savers.get("saver:default") if isinstance(savers.get("saver:default"), dict) else None
+        default_map = _normalize_fields_map(default_raw, _default_node_block())
+
+        existing_raw = savers.get(safe_key) if isinstance(savers.get(safe_key), dict) else None
+        merged_fields = _normalize_fields_map(fields, existing_raw or default_map)
+        clean_meta = _sanitize_meta(meta)
+
+        target_keys = [safe_key]
+        if isinstance(apply_to_keys, list):
+            for k in apply_to_keys:
+                tk = str(k or "").strip()
+                if tk and tk not in target_keys:
+                    target_keys.append(tk)
+
+        for tk in target_keys:
+            prev_raw = savers.get(tk) if isinstance(savers.get(tk), dict) else {}
+            prev_meta = dict(prev_raw["_meta"]) if isinstance(prev_raw.get("_meta"), dict) else {}
+            next_meta = {
+                **prev_meta,
+                **{k: v for k, v in clean_meta.items() if v or k == "updated_at"},
+                "node_key": tk,
+            }
+            savers[tk] = {
+                **merged_fields,
+                "_meta": next_meta,
+            }
+
+        if save_as_default:
+            savers["saver:default"] = {
+                **merged_fields,
+                "_meta": {
+                    "workflow_name": "__default__",
+                    "workflow_uid": "",
+                    "node_id": "",
+                    "node_title": "Global Default",
+                    "node_key": "saver:default",
+                    "updated_at": int(time.time() * 1000),
+                },
+            }
+
+        _write_config_doc(cfg_path, doc)
+        active_meta = (
+            savers.get(safe_key, {}).get("_meta")
+            if isinstance(savers.get(safe_key), dict)
+            else clean_meta
+        )
+        return _build_config_response(safe_key, merged_fields, na_text, res_unit, active_meta)
+
+
+def _read_template_config() -> tuple[dict[str, bool], str, str]:
+    """Read the saver:default template without creating any per-node config entry."""
+    na_text, res_unit = DEFAULT_NA_TEXT, DEFAULT_RESOLUTION_UNIT
+    fields_map = _default_node_block()
+    try:
+        with _CONFIG_LOCK:
+            doc = _load_raw_config_doc(_get_config_path())
+        if isinstance(doc.get("na_text"), str) and doc["na_text"].strip():
+            na_text = doc["na_text"].strip()
+        if isinstance(doc.get("resolution_unit"), str) and doc["resolution_unit"].strip():
+            res_unit = doc["resolution_unit"].strip()
+        raw = doc.get("savers", {}).get("saver:default")
+        fields_map = _normalize_fields_map(raw if isinstance(raw, dict) else None)
+    except Exception:
+        pass
+    return fields_map, na_text, res_unit
+
+
+def render_saver_fields(
+    fields: dict[str, Any] | None = None,
+    *,
+    na_text: str = "",
+    resolution_unit: str = "",
+    node_key: str = "per-node",
+) -> dict[str, Any]:
+    """Render display fields from a per-node request config over the saver:default template."""
+    template_map, template_na, template_res = _read_template_config()
+    has_request_fields = isinstance(fields, dict) and bool(fields)
+    fields_map = (
+        _normalize_fields_map(fields, template_map) if has_request_fields else template_map
+    )
+    return _build_config_response(
+        str(node_key or "per-node"),
+        fields_map,
+        str(na_text or "").strip() or template_na,
+        str(resolution_unit or "").strip() or template_res,
+        {},
+        config_source="request" if has_request_fields else "template",
+    )
+
+
+def _parse_state_json(raw: Any) -> dict[str, Any]:
+    """Parse the optional per-node state JSON widget value; invalid JSON means no state."""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _workflow_node_properties(extra_pnginfo: Any, unique_id: Any) -> dict[str, Any]:
+    """Find this node's properties inside the EXTRA_PNGINFO workflow, if present."""
+    workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
+    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
+    if not isinstance(nodes, list) or unique_id is None:
+        return {}
+    for node in nodes:
+        if isinstance(node, dict) and str(node.get("id")) == str(unique_id):
+            props = node.get("properties")
+            return props if isinstance(props, dict) else {}
+    return {}
+
+
+def _resolve_saver_state(
+    state_json: Any, extra_pnginfo: Any, unique_id: Any
+) -> dict[str, Any]:
+    """Merge per-node state from workflow properties under the explicit state_json value."""
+    props = _workflow_node_properties(extra_pnginfo, unique_id)
+    state: dict[str, Any] = {}
+    if isinstance(props.get("iseq_saver_state"), dict):
+        state.update(props["iseq_saver_state"])
+    if isinstance(props.get("iseq_saver_fields"), dict):
+        state.setdefault("fields", props["iseq_saver_fields"])
+    label = props.get("iseq_source_label") or props.get("source_label")
+    if label:
+        state.setdefault("source_label", label)
+    state.update(_parse_state_json(state_json))
+    return state
+
+
+def _state_base_counts(state: dict[str, Any]) -> dict[str, int | None]:
+    """Extract prior cumulative counts; None means the frontend did not supply that base."""
+    base = state.get("base") if isinstance(state.get("base"), dict) else {}
+    out: dict[str, int | None] = {}
+    for key in ("saved", "skipped", "completed"):
+        raw = base.get(key, state.get(f"base_{key}"))
+        try:
+            value = int(raw) if raw is not None else -1
+        except (TypeError, ValueError):
+            value = -1
+        out[key] = value if value >= 0 else None
+    return out
+
+
+def _metadata_save_kwargs(
+    out_ext: str, save_workflow: bool, prompt: Any, extra_pnginfo: Any
+) -> tuple[dict[str, Any], str]:
+    """Build PIL save kwargs embedding prompt plus workflow, with an explicit status marker."""
+    if not save_workflow:
+        return {}, "disabled"
+    extra = extra_pnginfo if isinstance(extra_pnginfo, dict) else {}
+    workflow = extra.get("workflow")
+    if prompt is None:
+        try:
+            import nodes as comfy_nodes
+
+            prompt = getattr(comfy_nodes, "PROMPT", None)
+        except Exception:
+            prompt = None
+    payload: dict[str, Any] = {}
+    if prompt is not None:
+        payload["prompt"] = prompt
+    if workflow is not None:
+        payload["workflow"] = workflow
+    if not payload:
+        return {}, "unavailable:no_prompt_or_workflow"
+    if out_ext == ".png":
+        metadata = PngInfo()
+        if prompt is not None:
+            metadata.add_text("prompt", json.dumps(prompt))
+        for key, value in extra.items():
+            metadata.add_text(str(key), json.dumps(value))
+        if workflow is not None and "workflow" not in extra:
+            metadata.add_text("workflow", json.dumps(workflow))
+        return {"pnginfo": metadata}, "embedded:png:prompt+workflow"
+    text = json.dumps(payload, ensure_ascii=False)
+    exif = Image.Exif()
+    exif[0x9286] = b"ASCII\x00\x00\x00" + text.encode("utf-8", errors="replace")
+    exif_bytes = exif.tobytes()
+    if out_ext in (".jpg", ".jpeg"):
+        # A JPEG APP1 segment cannot exceed about 64KB, so oversized metadata is reported, not dropped silently.
+        if len(exif_bytes) > 65000:
+            return {}, "failed:jpeg_exif_too_large"
+        return {"exif": exif_bytes}, "embedded:jpeg:exif-user-comment"
+    if out_ext == ".webp":
+        xmp = (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+            'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f"<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{_xml_escape(text)}"
+            "</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        return (
+            {"exif": exif_bytes, "xmp": xmp.encode("utf-8")},
+            "embedded:webp:exif+xmp",
+        )
+    return {}, f"unavailable:format{out_ext}"
+
+
+def _write_image_atomic(
+    pil_img: Image.Image,
+    final_dir: str,
+    base_filename: str,
+    mode_choice: str,
+    save_kwargs: dict[str, Any],
+) -> tuple[str, str]:
+    """Write via a temp file; unique and skip claim the target atomically with a hard link."""
+    stem, ext = os.path.splitext(base_filename)
+    tmp_path = os.path.join(final_dir, f".iseq_tmp_{uuid.uuid4().hex}{ext}")
+    try:
+        pil_img.save(tmp_path, **save_kwargs)
+        if mode_choice == "overwrite":
+            target = os.path.join(final_dir, base_filename)
+            os.replace(tmp_path, target)
+            return target, "saved"
+        dup_idx = 0
+        while True:
+            name = base_filename if dup_idx == 0 else f"{stem}_{dup_idx}{ext}"
+            target = os.path.join(final_dir, name)
+            try:
+                os.link(tmp_path, target)
+                return target, "saved"
+            except FileExistsError:
+                if mode_choice == "skip":
+                    return target, "skipped"
+                dup_idx += 1
+            except OSError:
+                # Filesystems without hard links fall back to a checked rename.
+                if os.path.exists(target):
+                    if mode_choice == "skip":
+                        return target, "skipped"
+                    dup_idx += 1
+                    continue
+                os.replace(tmp_path, target)
+                return target, "saved"
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+# --- Path, Formatting & Payload Helpers ---
 
 
 def _is_within_directory(target_path: str, root_dir: str) -> bool:
@@ -286,42 +561,41 @@ def _is_within_directory(target_path: str, root_dir: str) -> bool:
 
 
 def _sanitize_segment(raw: str, fallback: str = "") -> str:
-    cleaned = _INVALID_SEGMENT_RE.sub("", str(raw or "")).strip().strip("/\\.")
+    """Replace each illegal filename character with one underscore; never delete or compress."""
+    cleaned = _INVALID_SEGMENT_RE.sub("_", str(raw or "")).strip()
+    cleaned = cleaned.replace("/", "_").replace("\\", "_")
+    if cleaned in (".", ".."):
+        cleaned = "_" * len(cleaned)
+    elif cleaned.endswith("."):
+        cleaned = cleaned[:-1] + "_"
     return cleaned if cleaned else fallback
 
 
-def _normalize_rel_prefix(raw_prefix: str, date_str: str, time_str: str) -> str:
+def _normalize_rel_prefix(
+    raw_prefix: str, date_str: str, time_str: str, source_folder: str = ""
+) -> str:
+    """Expand prefix variables including %source_folder; nothing is appended implicitly."""
     expanded = (
         str(raw_prefix or "")
+        .replace("%source_folder", source_folder)
         .replace("%date", date_str)
         .replace("%time", time_str)
         .replace("\\", "/")
     )
     parts: list[str] = []
     for seg in expanded.split("/"):
-        s = _INVALID_SEGMENT_RE.sub("", seg).strip()
+        s = _sanitize_segment(seg)
         if not s or s == ".":
-            continue
-        if s == "..":
-            if parts:
-                parts.pop()
             continue
         parts.append(s)
     return "/".join(parts)
-
-
-def _clean_underscore_joins(text: str) -> str:
-    s = re.sub(r"_+", "_", str(text or ""))
-    return s.strip("_")
 
 
 def _format_file_size(num_bytes: int) -> str:
     val = float(max(0, int(num_bytes)))
     for unit in ("B", "KB", "MB", "GB"):
         if val < 1024.0 or unit == "GB":
-            if unit == "B":
-                return f"{int(val)} B"
-            return f"{val:.2f} {unit}"
+            return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
         val /= 1024.0
     return f"{int(num_bytes)} B"
 
@@ -343,23 +617,25 @@ def _format_created_timestamp(ts: float) -> str:
         lt = time.localtime(ts)
     except (OSError, ValueError):
         lt = time.localtime()
-    month = lt.tm_mon
-    day = lt.tm_mday
-    year = lt.tm_year
-    hour24 = lt.tm_hour
-    minute = lt.tm_min
-    ampm = "AM" if hour24 < 12 else "PM"
-    hour12 = hour24 % 12
-    if hour12 == 0:
-        hour12 = 12
-    return f"{month}/{day}/{year}, {hour12}:{minute:02d} {ampm}"
+    ampm = "AM" if lt.tm_hour < 12 else "PM"
+    hour12 = lt.tm_hour % 12 or 12
+    return f"{lt.tm_mon}/{lt.tm_mday}/{lt.tm_year}, {hour12}:{lt.tm_min:02d} {ampm}"
 
 
 def _build_display_payload(
     *,
     cfg: dict[str, Any],
-    saved_paths: list[str],
-    skipped_count: int,
+    history_items: list[dict[str, Any]],
+    delta_saved: int,
+    delta_skipped: int,
+    cumulative_saved: int,
+    cumulative_skipped: int,
+    cumulative_completed: int,
+    counts_cumulative_known: bool,
+    total_count: int,
+    next_counter: int,
+    source_folder: str,
+    metadata_status: str,
     last_w: int,
     last_h: int,
     last_color_mode: str,
@@ -372,118 +648,131 @@ def _build_display_payload(
     safe_counter: int,
     mode_choice: str,
 ) -> dict[str, Any]:
+    """Build the UI payload; delta_* is this run, cumulative_* adds the supplied base counts."""
     na_text = cfg.get("na_text", DEFAULT_NA_TEXT)
     res_unit = cfg.get("resolution_unit", DEFAULT_RESOLUTION_UNIT)
 
-    primary_saved = saved_paths[-1] if saved_paths else ""
-    primary_norm = primary_saved.replace("\\", "/") if primary_saved else ""
-    primary_name = os.path.basename(primary_saved) if primary_saved else na_text
-    _, primary_ext = os.path.splitext(primary_saved)
-    loc_dir = os.path.dirname(primary_norm) if primary_saved else na_text
-    full_path_text = primary_norm if primary_saved else na_text
-    color_mode_text = last_color_mode if primary_saved else na_text
-    written_count = max(0, len(saved_paths) - skipped_count)
+    last_item = history_items[-1] if history_items else {}
+    primary_path = str(last_item.get("path") or "")
+    primary_norm = primary_path.replace("\\", "/")
+    primary_name = os.path.basename(primary_path) if primary_path else na_text
+    _, primary_ext = os.path.splitext(primary_path)
+    loc_dir = os.path.dirname(primary_norm) if primary_path else na_text
+    saved_paths = [i["path"] for i in history_items if i["status"] == "saved"]
+    skipped_paths = [i["path"] for i in history_items if i["status"] == "skipped"]
 
     status_msg = (
-        f"Saved {written_count} (skipped {skipped_count})"
-        if skipped_count > 0
-        else f"Saved {written_count} file(s)"
+        f"Saved {delta_saved} (skipped {delta_skipped})"
+        if delta_skipped > 0
+        else f"Saved {delta_saved} file(s)"
     )
-    res_text = (
-        f"{last_w} x {last_h} {res_unit}" if last_w > 0 and last_h > 0 else na_text
-    )
+    res_text = f"{last_w} x {last_h} {res_unit}" if last_w > 0 and last_h > 0 else na_text
     size_text = (
         f"{_format_file_size(last_size_bytes)} ({last_size_bytes:,} bytes)"
-        if primary_saved
+        if primary_path
         else na_text
     )
     effective_ext = (primary_ext or out_ext or "").lstrip(".").lower()
     format_text = effective_ext.upper() if effective_ext else na_text
-    type_text = (
-        _format_file_type(primary_ext or out_ext, na_text) if primary_saved else na_text
-    )
-    created_text = _format_created_timestamp(last_mtime) if primary_saved else na_text
+    type_text = _format_file_type(primary_ext or out_ext, na_text) if primary_path else na_text
+    created_text = _format_created_timestamp(last_mtime) if primary_path else na_text
     workflow_text = "Enabled" if save_workflow else "Disabled"
-    quality_text = str(safe_quality)
-    skipped_text = str(skipped_count)
-    counter_text = str(safe_counter)
-    extra_text = f"Mode: {mode_choice} · Index: {safe_index}" + (
-        f" · Counter: {safe_counter}" if safe_counter > 0 else ""
+    extra_text = f"Mode: {mode_choice} | Index: {safe_index}" + (
+        f" | Counter: {safe_counter}" if safe_counter > 0 else ""
+    )
+    completed_text = (
+        f"{cumulative_completed} / {total_count}" if total_count > 0 else str(cumulative_completed)
     )
 
     all_values: dict[str, str] = {
         "file_name": primary_name,
         "file_type": type_text,
         "location": loc_dir,
-        "full_path": full_path_text,
+        "full_path": primary_norm if primary_path else na_text,
         "resolution": res_text,
         "file_size": size_text,
         "created": created_text,
-        "color_mode": color_mode_text,
+        "color_mode": last_color_mode if primary_path else na_text,
         "status_text": status_msg,
         "index": str(safe_index),
-        "counter": counter_text,
-        "total_text": f"{written_count} file(s)",
-        "skipped_count": skipped_text,
+        "counter": str(safe_counter),
+        "completed_text": completed_text,
+        "total_text": str(total_count) if total_count > 0 else na_text,
+        "skipped_count": str(cumulative_skipped),
         "overwrite_mode": mode_choice,
         "format": format_text,
-        "quality": quality_text,
+        "quality": str(safe_quality),
         "save_workflow": workflow_text,
         "extra_info": extra_text,
     }
 
     image_items = [
-        {
-            "key": f["key"],
-            "label": f["label"],
-            "value": all_values.get(f["key"], na_text),
-        }
+        {"key": f["key"], "label": f["label"], "value": all_values.get(f["key"], na_text)}
         for f in cfg.get("image_fields", [])
     ]
     status_items = [
-        {
-            "key": f["key"],
-            "label": f["label"],
-            "value": all_values.get(f["key"], na_text),
-        }
+        {"key": f["key"], "label": f["label"], "value": all_values.get(f["key"], na_text)}
         for f in cfg.get("status_fields", [])
     ]
 
     return {
-        "text": [primary_saved],
-        "image_path": [primary_saved] if primary_saved else [],
+        "text": [primary_path],
+        "image_path": [primary_path] if primary_path else [],
         "file_name": [primary_name],
         "file_type": [type_text],
         "location": [loc_dir],
-        "full_path": [full_path_text],
+        "full_path": [primary_norm if primary_path else na_text],
         "resolution": [res_text],
         "file_size": [size_text],
         "size_bytes": [last_size_bytes],
         "created": [created_text],
-        "color_mode": [color_mode_text],
+        "color_mode": [all_values["color_mode"]],
         "index": [safe_index],
         "counter": [safe_counter],
-        "skipped_count": [skipped_count],
+        "next_counter": [next_counter],
+        # Legacy names keep their this-run delta meaning; use delta_*/cumulative_* explicitly.
+        "saved_count": [delta_saved],
+        "skipped_count": [delta_skipped],
+        "delta_saved": [delta_saved],
+        "delta_skipped": [delta_skipped],
+        "delta_completed": [delta_saved + delta_skipped],
+        "cumulative_saved": [cumulative_saved],
+        "cumulative_skipped": [cumulative_skipped],
+        "cumulative_completed": [cumulative_completed],
+        "completed_count": [cumulative_completed],
+        "counts_cumulative_known": [counts_cumulative_known],
+        "total_count": [total_count],
+        "batch_total": [total_count],
+        "source_folder": [source_folder],
+        "saved_paths": [saved_paths],
+        "skipped_paths": [skipped_paths],
+        "history_items": [history_items],
+        "metadata_embedded": [metadata_status],
+        "save_workflow_status": [metadata_status],
+        "config_source": [cfg.get("config_source", "template")],
         "overwrite_mode": [mode_choice],
         "format": [format_text],
         "quality": [safe_quality],
         "save_workflow": [workflow_text],
         "extra_info": [extra_text],
-        "saved_count": [written_count],
         "status_text": [status_msg],
+        "completed_text": [completed_text],
         "total_text": [all_values["total_text"]],
         "na_text": [na_text],
         "display_schema": [json.dumps({"image": image_items, "status": status_items})],
     }
 
 
+# --- Node Definition ---
+
+
 class ImageSeqSaver:
-    """Save batch images using filename templates and directory structure rules."""
+    """Save batch images using filename templates and pass through IMAGE and IMAGE_PATH."""
 
     CATEGORY = "image/sequencer"
     FUNCTION = "save"
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("IMAGE",)
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("IMAGE", "IMAGE_PATH")
     OUTPUT_NODE = True
 
     @classmethod
@@ -493,8 +782,8 @@ class ImageSeqSaver:
                 "images": ("IMAGE",),
                 "image_path": ("STRING", {"default": ""}),
                 "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
-                "counter": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
-                "prefix": ("STRING", {"default": "images/%date"}),
+                "counter": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1}),
+                "prefix": ("STRING", {"default": "images/%date/%source_folder"}),
                 "suffix": ("STRING", {"default": "_generated"}),
                 "filename_template": ("STRING", {"default": "%filename%suffix"}),
                 "date_override": ("STRING", {"default": "%date"}),
@@ -505,6 +794,15 @@ class ImageSeqSaver:
                     ["unique", "overwrite", "skip"],
                     {"default": "unique"},
                 ),
+            },
+            "optional": {
+                # Per-node state JSON: source_label, fields, base counts, and total.
+                "state_json": ("STRING", {"default": ""}),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+                "unique_id": "UNIQUE_ID",
             },
         }
 
@@ -522,17 +820,24 @@ class ImageSeqSaver:
         quality: int,
         save_workflow: bool,
         overwrite_mode: str = "unique",
+        state_json: str = "",
+        prompt: Any = None,
+        extra_pnginfo: Any = None,
+        unique_id: Any = None,
     ) -> dict[str, Any]:
         if images is None:
             raise ValueError("No images provided.")
 
-        with _CONFIG_LOCK:
-            cfg = ensure_and_read_saver_fields("saver:default")
+        state = _resolve_saver_state(state_json, extra_pnginfo, unique_id)
+        cfg = render_saver_fields(
+            state.get("fields") if isinstance(state.get("fields"), dict) else None,
+            na_text=str(state.get("na_text") or ""),
+            resolution_unit=str(state.get("resolution_unit") or ""),
+        )
 
         now = time.localtime()
         sys_date_str = time.strftime("%Y-%m-%d", now)
         time_str = time.strftime("%H%M%S", now)
-
         raw_override = str(date_override or "").strip()
         if not raw_override or raw_override.lower() == "%date":
             effective_date = sys_date_str
@@ -543,88 +848,66 @@ class ImageSeqSaver:
             )
 
         clean_path = (
-            str(image_path or "")
-            .strip()
-            .strip('"')
-            .strip("'")
-            .replace("\r", "")
-            .replace("\n", "")
+            str(image_path or "").strip().strip('"').strip("'")
+            .replace("\r", "").replace("\n", "")
         )
-
-        orig_stem = DEFAULT_STEM
-        orig_ext = ""
-        source_folder = ""
-
+        orig_stem, orig_ext, path_source_folder = DEFAULT_STEM, "", ""
         if clean_path:
             norm_source_path = os.path.abspath(os.path.expanduser(clean_path))
-            orig_full_name = os.path.basename(norm_source_path)
-            stem_raw, ext_raw = os.path.splitext(orig_full_name)
+            stem_raw, ext_raw = os.path.splitext(os.path.basename(norm_source_path))
             orig_stem = _sanitize_segment(stem_raw, fallback=DEFAULT_STEM)
             orig_ext = ext_raw.lower()
-
             parent_dir = os.path.dirname(norm_source_path)
             if parent_dir and parent_dir != norm_source_path:
-                source_folder = _sanitize_segment(
-                    os.path.basename(parent_dir), fallback=""
-                )
+                path_source_folder = _sanitize_segment(os.path.basename(parent_dir))
+        # A checkpoint source label wins over the current path so moved folders keep one output folder.
+        source_folder = _sanitize_segment(
+            str(state.get("source_label") or "").strip()
+        ) or path_source_folder
 
         fmt_choice = str(format or "original").lower()
-        if fmt_choice == "original":
-            out_ext = (
-                orig_ext if orig_ext in (".png", ".jpg", ".jpeg", ".webp") else ".png"
-            )
-        else:
-            out_ext = f".{fmt_choice}"
-
-        clean_suffix = _INVALID_SEGMENT_RE.sub("", str(suffix or "")).strip()
+        out_ext = (
+            (orig_ext if orig_ext in (".png", ".jpg", ".jpeg", ".webp") else ".png")
+            if fmt_choice == "original"
+            else f".{fmt_choice}"
+        )
+        clean_suffix = _INVALID_SEGMENT_RE.sub("_", str(suffix or "")).strip()
+        clean_suffix = clean_suffix.replace("/", "_").replace("\\", "_")
         if clean_suffix and not clean_suffix.startswith(("_", "-")):
             clean_suffix = f"_{clean_suffix}"
 
         safe_index = max(0, int(index))
         safe_counter = max(0, int(counter))
-        template_str = (
-            str(filename_template or "%filename%suffix").strip() or "%filename%suffix"
-        )
+        template_str = str(filename_template or "%filename%suffix").strip() or "%filename%suffix"
         has_counter_token = bool(_COUNTER_RE.search(template_str))
 
-        def _replace_counter(match: re.Match[str]) -> str:
-            if safe_counter <= 0:
-                return ""
-            pad_str = match.group(1)
-            value = str(safe_counter)
-            return value.zfill(int(pad_str)) if pad_str else value
+        def render_stem(counter_value: int) -> str:
+            def replace_counter(match: re.Match[str]) -> str:
+                if counter_value <= 0:
+                    return ""
+                pad = match.group(1)
+                value = str(counter_value)
+                return value.zfill(int(pad)) if pad else value
 
-        rendered_stem = (
-            template_str.replace("%filename", orig_stem)
-            .replace("%suffix", clean_suffix)
-            .replace("%index", str(safe_index))
-            .replace("%date", effective_date)
-            .replace("%time", time_str)
-        )
-        rendered_stem = _COUNTER_RE.sub(_replace_counter, rendered_stem)
-        if safe_counter > 0 and not has_counter_token:
-            rendered_stem = f"{rendered_stem}_{str(safe_counter).zfill(4)}"
-
-        rendered_stem = os.path.basename(rendered_stem.replace("\\", "/"))
-        rendered_stem = (
-            _clean_underscore_joins(_INVALID_SEGMENT_RE.sub("", rendered_stem))
-            or f"{orig_stem}{clean_suffix}"
-            or "output"
-        )
+            rendered = (
+                template_str.replace("%filename", orig_stem)
+                .replace("%source_folder", source_folder)
+                .replace("%suffix", clean_suffix)
+                .replace("%index", str(safe_index))
+                .replace("%date", effective_date)
+                .replace("%time", time_str)
+            )
+            rendered = _COUNTER_RE.sub(replace_counter, rendered)
+            if counter_value > 0 and not has_counter_token:
+                rendered = f"{rendered}_{str(counter_value).zfill(4)}"
+            base = os.path.basename(rendered.replace("\\", "/"))
+            return _sanitize_segment(base, fallback=f"{orig_stem}{clean_suffix}" or "output")
 
         out_root = os.path.normpath(folder_paths.get_output_directory())
-        rel_prefix = _normalize_rel_prefix(prefix, effective_date, time_str)
-
-        path_parts = [out_root]
-        if rel_prefix:
-            path_parts.append(rel_prefix)
-        if source_folder:
-            path_parts.append(source_folder)
-
-        final_dir = os.path.normpath(os.path.join(*path_parts))
+        rel_prefix = _normalize_rel_prefix(prefix, effective_date, time_str, source_folder)
+        final_dir = os.path.normpath(os.path.join(out_root, rel_prefix)) if rel_prefix else out_root
         if not _is_within_directory(final_dir, out_root):
-            final_dir = out_root
-
+            raise ValueError(f"Saver prefix resolves outside the output directory: {prefix!r}")
         os.makedirs(final_dir, exist_ok=True)
 
         safe_quality = clamp(int(quality), 1, 100)
@@ -639,91 +922,101 @@ class ImageSeqSaver:
         else:
             batch_len = 1
 
-        saved_paths: list[str] = []
-        skipped_count = 0
-        last_w = 0
-        last_h = 0
+        metadata_kwargs, metadata_status = _metadata_save_kwargs(
+            out_ext, bool(save_workflow), prompt, extra_pnginfo
+        )
+        history_items: list[dict[str, Any]] = []
+        last_w = last_h = last_size_bytes = 0
         last_color_mode = ""
-        last_size_bytes = 0
         last_mtime = time.time()
 
-        for batch_idx in range(batch_len):
+        for sub in range(batch_len):
             img_tensor = (
-                images[batch_idx]
+                images[sub]
                 if (hasattr(images, "__getitem__") and batch_len > 1)
                 or (hasattr(images, "ndim") and images.ndim == 4)
                 else images
             )
             if hasattr(img_tensor, "ndim") and img_tensor.ndim == 4 and batch_len == 1:
                 img_tensor = img_tensor[0]
-
-            img_np = (
-                (img_tensor.detach().cpu().numpy() * 255.0)
-                .clip(0, 255)
-                .astype(np.uint8)
-            )
+            img_np = (img_tensor.detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
             pil_img = Image.fromarray(img_np)
             last_w, last_h = pil_img.size
 
-            batch_suffix = f"_{batch_idx}" if batch_len > 1 else ""
-            base_filename = f"{rendered_stem}{batch_suffix}{out_ext}"
-            save_path = os.path.join(final_dir, base_filename)
+            # Counter 0 disables counter naming; otherwise each batch item advances it by one.
+            counter_value = safe_counter + sub if safe_counter > 0 else 0
+            stem = render_stem(counter_value)
+            batch_suffix = f"_{sub}" if batch_len > 1 and counter_value <= 0 else ""
+            base_filename = f"{stem}{batch_suffix}{out_ext}"
 
-            if os.path.exists(save_path):
-                if mode_choice == "skip":
-                    skipped_count += 1
-                    saved_paths.append(save_path)
-                    last_color_mode = pil_img.mode
-                    try:
-                        st = os.stat(save_path)
-                        last_size_bytes = int(st.st_size)
-                        last_mtime = float(st.st_mtime)
-                    except OSError:
-                        last_size_bytes = 0
-                    continue
-                if mode_choice == "unique":
-                    name_part, ext_part = os.path.splitext(base_filename)
-                    dup_idx = 1
-                    while os.path.exists(save_path):
-                        save_path = os.path.join(
-                            final_dir, f"{name_part}_{dup_idx}{ext_part}"
-                        )
-                        dup_idx += 1
-
-            save_kwargs: dict[str, Any] = {}
+            save_kwargs: dict[str, Any] = dict(metadata_kwargs)
             if out_ext in (".jpg", ".jpeg"):
                 if pil_img.mode not in ("RGB", "L"):
                     pil_img = pil_img.convert("RGB")
                 save_kwargs["quality"] = safe_quality
             elif out_ext == ".webp":
                 save_kwargs["quality"] = safe_quality
-            elif out_ext == ".png" and save_workflow:
-                metadata = PngInfo()
-                try:
-                    import nodes as comfy_nodes
-
-                    prompt = getattr(comfy_nodes, "PROMPT", None)
-                    if prompt:
-                        metadata.add_text("prompt", json.dumps(prompt))
-                except Exception:
-                    pass
-                save_kwargs["pnginfo"] = metadata
-
             last_color_mode = pil_img.mode
-            pil_img.save(save_path, **save_kwargs)
-            saved_paths.append(save_path)
+
+            save_path, status = _write_image_atomic(
+                pil_img, final_dir, base_filename, mode_choice, save_kwargs
+            )
             try:
                 st = os.stat(save_path)
-                last_size_bytes = int(st.st_size)
-                last_mtime = float(st.st_mtime)
+                last_size_bytes, last_mtime = int(st.st_size), float(st.st_mtime)
             except OSError:
                 last_size_bytes = 0
-            print(f"[ImageSeqSaver] Saved to: {save_path}")
+            history_items.append(
+                {
+                    "step": safe_index,
+                    "sub": sub,
+                    "batch_index": sub,
+                    "path": save_path.replace("\\", "/"),
+                    "filename": os.path.basename(save_path),
+                    "status": status,
+                    "counter": counter_value,
+                    "source_folder": source_folder,
+                    "size_bytes": last_size_bytes,
+                    "width": last_w,
+                    "height": last_h,
+                    "format": out_ext.lstrip("."),
+                    "metadata_embedded": metadata_status if status == "saved" else "skipped",
+                    "timestamp": int(last_mtime * 1000),
+                }
+            )
+            if status == "saved":
+                print(f"[ImageSeqSaver] Saved to: {save_path}")
+
+        delta_saved = sum(1 for i in history_items if i["status"] == "saved")
+        delta_skipped = sum(1 for i in history_items if i["status"] == "skipped")
+        base = _state_base_counts(state)
+        # Skip counts as completed; cumulative values need the frontend-supplied base counts.
+        cumulative = {
+            "saved": (base["saved"] or 0) + delta_saved,
+            "skipped": (base["skipped"] or 0) + delta_skipped,
+            "completed": (base["completed"] or 0) + delta_saved + delta_skipped,
+        }
+        counts_known = all(v is not None for v in base.values())
+        try:
+            total_count = max(0, int(state.get("total") or 0))
+        except (TypeError, ValueError):
+            total_count = 0
+        next_counter = safe_counter + batch_len if safe_counter > 0 else 0
+        register_sources(files=[i["path"] for i in history_items])
 
         ui_payload = _build_display_payload(
             cfg=cfg,
-            saved_paths=saved_paths,
-            skipped_count=skipped_count,
+            history_items=history_items,
+            delta_saved=delta_saved,
+            delta_skipped=delta_skipped,
+            cumulative_saved=cumulative["saved"],
+            cumulative_skipped=cumulative["skipped"],
+            cumulative_completed=cumulative["completed"],
+            counts_cumulative_known=counts_known,
+            total_count=total_count,
+            next_counter=next_counter,
+            source_folder=source_folder,
+            metadata_status=metadata_status,
             last_w=last_w,
             last_h=last_h,
             last_color_mode=last_color_mode,
@@ -736,11 +1029,8 @@ class ImageSeqSaver:
             safe_counter=safe_counter,
             mode_choice=mode_choice,
         )
-
-        return {
-            "ui": ui_payload,
-            "result": (images,),
-        }
+        primary_path = history_items[-1]["path"] if history_items else ""
+        return {"ui": ui_payload, "result": (images, primary_path)}
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqSaver": ImageSeqSaver}

@@ -1,7 +1,9 @@
 // web/js/nodes/timer_ui.js
-// View and UI layer for ImageSeqTimer.
+// View layer for ImageSeqTimer with member and generic clock hints.
+// @layer ui
+// @version v1.0.2.20261218.13 | @date 2026-12-18 | Compact initial width 280
 
-import { createNodeUIDOMBox } from "../core/dombox.js";
+import { createNodeUIDOMBox, TIMER_INITIAL_NODE_WIDTH } from "../core/dombox.js";
 
 const COLOR_PALETTE = ["#FFFFFF", "#00BFFF", "#00FF88", "#FFCC00", "#FF007F"];
 const SEGMENT_MAP = {
@@ -19,8 +21,8 @@ const SEGMENT_MAP = {
 };
 
 const COUNTER_FONT_FAMILY = "monospace";
-const INITIAL_NODE_W = 260;
-const INITIAL_NODE_H = 188;
+const INITIAL_NODE_W = TIMER_INITIAL_NODE_WIDTH;
+const INITIAL_NODE_H = 190;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 let timerUiSeq = 0;
@@ -135,6 +137,8 @@ export function setupTimerUI(nodeType) {
     node._iseqTimerUiInitialized = true;
     node._iseqTimerUiDisposed = false;
 
+    const cleanupFns = [];
+
     timerUiSeq += 1;
     const glowFilterId = `iseq-led-subtle-glow-${node.id ?? "n"}-${timerUiSeq}`;
 
@@ -150,7 +154,7 @@ export function setupTimerUI(nodeType) {
       upperDOM: { visible: true, flex: true },
       lowerDOM: { visible: false, flex: false },
       flushUpper: true,
-      minHeight: 130,
+      minHeight: 110,
     });
 
     const { upperDOM } = dombox;
@@ -219,7 +223,7 @@ export function setupTimerUI(nodeType) {
         hit.setAttribute("fill", "transparent");
         hit.style.cssText = "cursor: pointer; pointer-events: auto;";
 
-        hit.addEventListener("click", (e) => {
+        const onModeClick = (e) => {
           e.stopPropagation();
           e.preventDefault();
           if (node._iseqTimerUiDisposed) return;
@@ -228,7 +232,9 @@ export function setupTimerUI(nodeType) {
           if (typeof node.onModeChanged === "function") {
             node.onModeChanged(m.name);
           }
-        });
+        };
+        hit.addEventListener("click", onModeClick);
+        cleanupFns.push(() => hit.removeEventListener("click", onModeClick));
         nextNodes.push(hit);
 
         const txt = document.createElementNS(SVG_NS, "text");
@@ -327,13 +333,13 @@ export function setupTimerUI(nodeType) {
       hit.setAttribute("fill", "transparent");
       hit.style.cssText = "cursor: pointer; pointer-events: auto;";
 
-      hit.addEventListener("pointerenter", () => {
+      const onSwatchEnter = () => {
         upperDOMContainer.style.cursor = "pointer";
-      });
-      hit.addEventListener("pointerleave", () => {
+      };
+      const onSwatchLeave = () => {
         upperDOMContainer.style.cursor = "crosshair";
-      });
-      hit.addEventListener("click", (e) => {
+      };
+      const onSwatchClick = (e) => {
         e.stopPropagation();
         e.preventDefault();
         if (node._iseqTimerUiDisposed) return;
@@ -342,6 +348,15 @@ export function setupTimerUI(nodeType) {
         if (typeof node.onColorChanged === "function") {
           node.onColorChanged(color);
         }
+      };
+
+      hit.addEventListener("pointerenter", onSwatchEnter);
+      hit.addEventListener("pointerleave", onSwatchLeave);
+      hit.addEventListener("click", onSwatchClick);
+      cleanupFns.push(() => {
+        hit.removeEventListener("pointerenter", onSwatchEnter);
+        hit.removeEventListener("pointerleave", onSwatchLeave);
+        hit.removeEventListener("click", onSwatchClick);
       });
       swatchesGroup.appendChild(hit);
 
@@ -410,24 +425,52 @@ export function setupTimerUI(nodeType) {
     rightBracket.textContent = "]";
     counterGroup.appendChild(rightBracket);
 
-    ledHitBox.addEventListener("click", (e) => {
+    const onLedClick = (e) => {
       e.stopPropagation();
       e.preventDefault();
       if (!node._iseqTimerUiDisposed && typeof node.onLedClick === "function") {
         node.onLedClick(Date.now());
       }
-    });
-    ledHitBox.addEventListener("pointerenter", () => {
+    };
+    const onLedEnter = () => {
       upperDOMContainer.style.cursor = "pointer";
-    });
-    ledHitBox.addEventListener("pointerleave", () => {
+    };
+    const onLedLeave = () => {
       upperDOMContainer.style.cursor = "crosshair";
+    };
+    ledHitBox.addEventListener("click", onLedClick);
+    ledHitBox.addEventListener("pointerenter", onLedEnter);
+    ledHitBox.addEventListener("pointerleave", onLedLeave);
+    cleanupFns.push(() => {
+      ledHitBox.removeEventListener("click", onLedClick);
+      ledHitBox.removeEventListener("pointerenter", onLedEnter);
+      ledHitBox.removeEventListener("pointerleave", onLedLeave);
     });
+
+    node._iseqTimerUiCleanup = () => {
+      node._iseqTimerUiDisposed = true;
+      while (cleanupFns.length > 0) {
+        const fn = cleanupFns.pop();
+        try {
+          fn();
+        } catch (_) {}
+      }
+    };
 
     node.updateUI = function (state = {}) {
       if (node._iseqTimerUiDisposed) return;
+      node.properties = node.properties || {};
+      if (typeof state.displayMode === "string" && state.displayMode.trim()) {
+        node.properties.displayMode = state.displayMode.trim();
+      }
+      if (typeof state.activeColor === "string" && state.activeColor.trim()) {
+        node.properties.activeColor = state.activeColor.trim();
+      }
+
       const activeColor = node.properties.activeColor || "#FFFFFF";
-      const timeStr = state.timeStr || "00:00:00";
+      const timeStr = typeof state.timeStr === "string" && state.timeStr.trim()
+        ? state.timeStr.trim()
+        : "00:00:00";
       const isFlashing = !!state.isFlashing;
 
       for (let i = 0; i < timeStr.length; i += 1) {
@@ -459,9 +502,18 @@ export function setupTimerUI(nodeType) {
         }
       }
 
-      const textStr = ` ${state.statusText || "READY"} `;
+      const rawStatusText =
+        typeof state.statusText === "string" && state.statusText.trim()
+          ? state.statusText.trim()
+          : "READY";
+      const textStr = ` ${rawStatusText} `;
       counterText.textContent = textStr;
-      counterText.setAttribute("fill", state.statusColor || "#B0BEC5");
+      counterText.setAttribute(
+        "fill",
+        typeof state.statusColor === "string" && state.statusColor.trim()
+          ? state.statusColor.trim()
+          : "#B0BEC5",
+      );
 
       const approxTextWidth = textStr.length * 10.5;
       const centerX = 180;
@@ -470,6 +522,21 @@ export function setupTimerUI(nodeType) {
       counterText.setAttribute("x", centerX);
       leftBracket.setAttribute("x", centerX - halfWidth - 2);
       rightBracket.setAttribute("x", centerX + halfWidth + 2);
+
+      // The LED hint reflects whether this Timer is Queuer-managed or generic.
+      const memberHint = "Member: Queuer owns clocks | Reset via Queuer";
+      const genericHint = "COMPUTE click: pause/resume | double-click: reset";
+      const hint = state.isMember ? memberHint : genericHint;
+      if (ledHitBox.getAttribute("data-iseq-hint") !== hint) {
+        ledHitBox.setAttribute("data-iseq-hint", hint);
+        let titleEl = ledHitBox.querySelector("title");
+        if (!titleEl) {
+          titleEl = document.createElementNS(SVG_NS, "title");
+          ledHitBox.appendChild(titleEl);
+        }
+        titleEl.textContent = hint;
+        ledHitBox.style.cursor = state.isMember ? "default" : "pointer";
+      }
 
       updateSwatchesState();
       updateModeStyles();
@@ -485,6 +552,10 @@ export function setupTimerUI(nodeType) {
   };
 
   nodeType.prototype.onRemoved = function () {
+    if (typeof this._iseqTimerUiCleanup === "function") {
+      this._iseqTimerUiCleanup();
+      this._iseqTimerUiCleanup = null;
+    }
     this._iseqTimerUiDisposed = true;
     this._iseqUIDOMBox?.destroy?.();
     if (origOnRemoved) origOnRemoved.apply(this, arguments);

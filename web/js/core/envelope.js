@@ -1,0 +1,289 @@
+// web/js/core/envelope.js
+// Pure event envelope and prompt-claim logic shared by all ImageSequencer nodes.
+// @layer core
+// @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 2 identity envelope, prompt claim registry, prompt content checks
+
+import { generateUid, peekGraphSession, readNodeUid, readWorkflowUid } from "./identity.js";
+
+// --- Event Names ---
+
+export const HUB_EVENTS = Object.freeze({
+  CHECKPOINT_SAVE: "iseq:checkpoint-save",
+  CHECKPOINT_RESUME: "iseq:checkpoint-resume",
+  CHECKPOINT_CLEAR: "iseq:checkpoint-clear",
+  QUEUE_START: "iseq:queue-start",
+  QUEUE_TICK: "iseq:queue-tick",
+  QUEUE_END: "iseq:queue-end",
+  QUEUE_INTERRUPT: "iseq:queue-interrupt",
+  HOLD_CHANGE: "iseq:hold-change",
+  HOLD_RERUN: "iseq:hold-rerun",
+  SEQUENCE_CHANGED: "iseq:sequence-changed",
+  RESTORE_SNAPSHOT_STATE: "iseq:restore-snapshot-state",
+  PROMPT_CLAIMED: "iseq:prompt-claimed",
+  WORKFLOW_FORKED: "iseq:workflow-forked",
+});
+
+const KNOWN_EVENT_NAMES = new Set(Object.values(HUB_EVENTS));
+let envelopeSeq = 0;
+const warnedKeys = new Set();
+
+function warnOnce(key, message) {
+  if (warnedKeys.has(key)) return;
+  warnedKeys.add(key);
+  if (warnedKeys.size > 64) warnedKeys.clear();
+  console.warn(message);
+}
+
+// --- Envelope Creation and Validation ---
+
+function deepCopy(value) {
+  if (value == null || typeof value !== "object") return value;
+  try {
+    return structuredClone(value);
+  } catch (_) {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch (_) {
+      return Array.isArray(value) ? [...value] : { ...value };
+    }
+  }
+}
+
+export function createEnvelope(type, payload = {}, options = {}) {
+  const graph = options.graph || options.sourceNode?.graph || null;
+  const session = graph ? peekGraphSession(graph) : null;
+  envelopeSeq += 1;
+  const envelope = {
+    version: 2,
+    eventId: generateUid(),
+    type: String(type || ""),
+    workflowUid: String(options.workflowUid || readWorkflowUid(graph) || ""),
+    sessionId: String(options.sessionId || session?.sessionId || ""),
+    sourceNodeUid: String(
+      options.sourceNodeUid ||
+        (options.sourceNode ? readNodeUid(options.sourceNode) : "") ||
+        "",
+    ),
+    targetNodeUids: [...new Set((options.targetNodeUids || []).map(String).filter(Boolean))],
+    runId: options.runId ? String(options.runId) : "",
+    promptId: options.promptId ? String(options.promptId) : "",
+    seq: envelopeSeq,
+    payload: deepCopy(payload && typeof payload === "object" ? payload : {}),
+  };
+  Object.freeze(envelope.targetNodeUids);
+  return Object.freeze(envelope);
+}
+
+export function isKnownHubEvent(type) {
+  return KNOWN_EVENT_NAMES.has(String(type || ""));
+}
+
+// Returns the payload when the envelope is addressed to this node, else null.
+export function unwrapEnvelope(eventOrDetail, node, { warn = true } = {}) {
+  const detail = eventOrDetail?.detail ?? eventOrDetail;
+  const reject = (reason) => {
+    if (warn) {
+      warnOnce(
+        `${detail?.type || "?"}:${reason}`,
+        `[ImageSequencer] dropped hub event (${reason}): ${detail?.type || "unknown"}`,
+      );
+    }
+    return null;
+  };
+  if (!detail || typeof detail !== "object" || detail.version !== 2) {
+    return reject("missing-envelope");
+  }
+  if (!isKnownHubEvent(detail.type)) return reject("unknown-type");
+  if (!node?.graph) return reject("no-graph");
+  const workflowUid = readWorkflowUid(node.graph);
+  if (!workflowUid || detail.workflowUid !== workflowUid) return reject("workflow-mismatch");
+  const session = peekGraphSession(node.graph);
+  if (!session || !detail.sessionId || detail.sessionId !== session.sessionId) {
+    return reject("session-mismatch");
+  }
+  const nodeUid = readNodeUid(node);
+  if (!nodeUid || !Array.isArray(detail.targetNodeUids) || !detail.targetNodeUids.includes(nodeUid)) {
+    return reject("not-a-target");
+  }
+  if (!detail.payload || typeof detail.payload !== "object") return reject("missing-payload");
+  return detail.payload;
+}
+
+export function envelopeMeta(eventOrDetail) {
+  const detail = eventOrDetail?.detail ?? eventOrDetail;
+  if (!detail || detail.version !== 2) return null;
+  return {
+    eventId: detail.eventId || "",
+    type: detail.type || "",
+    workflowUid: detail.workflowUid || "",
+    sourceNodeUid: detail.sourceNodeUid || "",
+    runId: detail.runId || "",
+    promptId: detail.promptId || "",
+    seq: detail.seq || 0,
+  };
+}
+
+// --- Prompt Identity ---
+
+export function extractPromptId(result) {
+  if (typeof result === "string" && result.trim()) return result.trim();
+  if (!result || typeof result !== "object") return "";
+  for (const candidate of [
+    result.prompt_id,
+    result.promptId,
+    result.id,
+    result.data?.prompt_id,
+    result.data?.promptId,
+    result.response?.prompt_id,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (typeof candidate === "number" && candidate > 0) return String(candidate);
+  }
+  return "";
+}
+
+export function promptIdFromEvent(eventOrDetail) {
+  const detail = eventOrDetail?.detail ?? eventOrDetail;
+  if (!detail || typeof detail !== "object") return "";
+  return extractPromptId(detail) || String(detail.prompt_id || detail.promptId || "").trim();
+}
+
+// Prompt bodies map node id to {class_type, inputs}; queue entries wrap that map.
+export function promptBodyOf(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (Array.isArray(entry)) {
+    const body = entry[2];
+    return body && typeof body === "object" ? body : null;
+  }
+  if (entry.prompt?.output && typeof entry.prompt.output === "object") {
+    return entry.prompt.output;
+  }
+  if (entry.output && typeof entry.output === "object" && !Array.isArray(entry.output)) {
+    const values = Object.values(entry.output);
+    if (values.some((v) => v && typeof v === "object" && "class_type" in v)) {
+      return entry.output;
+    }
+  }
+  if (entry.prompt && typeof entry.prompt === "object" && !Array.isArray(entry.prompt)) {
+    return entry.prompt;
+  }
+  const values = Object.values(entry);
+  const looksLikeBody = values.some(
+    (v) => v && typeof v === "object" && ("class_type" in v || "inputs" in v),
+  );
+  return looksLikeBody ? entry : null;
+}
+
+export function promptExtraOf(entry) {
+  if (Array.isArray(entry)) return entry[3] && typeof entry[3] === "object" ? entry[3] : {};
+  if (entry?.extra_data && typeof entry.extra_data === "object") return entry.extra_data;
+  const workflow = entry?.prompt?.workflow || entry?.workflow;
+  return workflow ? { extra_pnginfo: { workflow } } : {};
+}
+
+export function promptWorkflowUid(entry) {
+  const extra = promptExtraOf(entry);
+  const workflow = extra?.extra_pnginfo?.workflow || extra?.workflow || null;
+  return String(workflow?.extra?.iseq_workflow_uid || "").trim();
+}
+
+export function promptContainsNode(entry, nodeId, classType = "") {
+  const body = promptBodyOf(entry);
+  if (!body || nodeId == null) return false;
+  const nodeEntry = body[String(nodeId)];
+  if (!nodeEntry || typeof nodeEntry !== "object") return false;
+  if (classType && String(nodeEntry.class_type || "") !== classType) return false;
+  return true;
+}
+
+export function promptNodeInput(entry, nodeId, inputName) {
+  const body = promptBodyOf(entry);
+  const value = body?.[String(nodeId)]?.inputs?.[inputName];
+  return value === undefined ? null : value;
+}
+
+// --- Prompt Claim Registry ---
+
+export class PromptClaimRegistry {
+  constructor() {
+    this._byPromptId = new Map();
+    this._runs = new Map();
+  }
+
+  beginRun(runId, meta = {}) {
+    const id = String(runId || generateUid());
+    this._runs.set(id, { runId: id, promptIds: new Set(), ...meta });
+    return id;
+  }
+
+  register(promptId, runId, meta = {}) {
+    const id = String(promptId || "").trim();
+    if (!id) return false;
+    const run = runId ? String(runId) : "";
+    if (run && !this._runs.has(run)) this.beginRun(run);
+    if (run) this._runs.get(run).promptIds.add(id);
+    this._byPromptId.set(id, {
+      promptId: id,
+      runId: run,
+      state: meta.state || "pending",
+      workflowUid: meta.workflowUid || "",
+      sourceNodeUid: meta.sourceNodeUid || "",
+      memberNodeUids: new Set(meta.memberNodeUids || []),
+      index: meta.index ?? null,
+      registeredAt: Date.now(),
+    });
+    return true;
+  }
+
+  claimOf(promptId) {
+    return this._byPromptId.get(String(promptId || "")) || null;
+  }
+
+  owns(promptId, runId = "") {
+    const claim = this.claimOf(promptId);
+    if (!claim) return false;
+    return !runId || claim.runId === String(runId);
+  }
+
+  markState(promptId, state) {
+    const claim = this.claimOf(promptId);
+    if (claim) claim.state = state;
+    return Boolean(claim);
+  }
+
+  finish(promptId) {
+    const claim = this.claimOf(promptId);
+    if (claim) claim.state = "finished";
+    return claim;
+  }
+
+  pendingPromptIds(runId = "") {
+    const ids = [];
+    for (const claim of this._byPromptId.values()) {
+      if (runId && claim.runId !== String(runId)) continue;
+      if (claim.state === "pending") ids.push(claim.promptId);
+    }
+    return ids;
+  }
+
+  runPromptIds(runId) {
+    return [...(this._runs.get(String(runId))?.promptIds || [])];
+  }
+
+  clearRun(runId) {
+    const run = this._runs.get(String(runId));
+    if (run) {
+      for (const id of run.promptIds) this._byPromptId.delete(id);
+      this._runs.delete(String(runId));
+    }
+  }
+
+  prune(maxAgeMs = 30 * 60 * 1000) {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const [id, claim] of this._byPromptId) {
+      if (claim.state === "finished" && claim.registeredAt < cutoff) {
+        this._byPromptId.delete(id);
+      }
+    }
+  }
+}

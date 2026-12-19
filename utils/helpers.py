@@ -1,5 +1,9 @@
-"""ComfyUI-ImageSequencer shared pure helper functions.
+# utils/helpers.py
+# Pure utility helpers for natural sorting, path normalization, extension checks, and clamping.
+# @layer backend
+# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 crash-proof natural sort for mixed numeric and alpha names
 
+"""
 Responsibility boundaries:
 - Pure functions with no side effects
 - No dependency on ComfyUI runtime APIs
@@ -15,14 +19,16 @@ from typing import Collection
 _NUM_RE = re.compile(r"(\d+)")
 
 
-def natural_sort_key(name: str) -> list[int | str]:
-    """Return a natural sort key where 'img2.png' sorts before 'img10.png'."""
+def natural_sort_key(name: str) -> tuple[tuple[int, int, str], ...]:
+    """Return a tagged natural sort key so mixed numeric/alpha names never compare int to str."""
     if not isinstance(name, str):
-        return [""]
-    parts = _NUM_RE.split(name)
-    return [
-        int(part) if part.isdigit() else part.lower() for part in parts if part != ""
-    ]
+        return ((1, 0, ""),)
+    # Each segment is (tag, number, text); numbers sort before text at the same position.
+    return tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part.lower())
+        for part in _NUM_RE.split(name)
+        if part != ""
+    ) or ((1, 0, ""),)
 
 
 def normalize_dir(path: str) -> str:

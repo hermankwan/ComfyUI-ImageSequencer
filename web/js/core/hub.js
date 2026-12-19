@@ -1,0 +1,1873 @@
+// web/js/core/hub.js
+// Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
+// @layer core
+// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused checkpointHub facade and computeChecksum; Exact scoped upload cleanup with explicit failure toast
+
+import { app } from "/scripts/app.js";
+import { api } from "/scripts/api.js";
+import {
+  BOUND_PATH_KEY,
+  NODE_UID_KEY,
+  WORKFLOW_UID_KEY,
+  bumpGraphEpoch,
+  decideSnapshotAdoption,
+  identityRegistry,
+  planAdoptedNodeUids,
+  captureIdentityContext,
+  clearNodeStateProperties,
+  readNodeOwnerWorkflowUid,
+  stampNodeOwnerWorkflow,
+  ensureNodeUid,
+  ensureWorkflowUid,
+  generateUid,
+  isImageSeqNode,
+  canonicalNodeUid,
+  nodeRole,
+  normalizeBoundPath,
+  peekGraphSession,
+  readNodeUid,
+  readWorkflowUid,
+  reconcileGraphIdentity as reconcileIdentity,
+  registerGraphIdentity,
+  sanitizeUidSegment as sanitizeIdentitySegment,
+  sessionFor,
+  validateIdentityContext,
+} from "./identity.js";
+import {
+  HUB_EVENTS,
+  PromptClaimRegistry,
+  createEnvelope,
+  envelopeMeta,
+  extractPromptId,
+  isKnownHubEvent,
+  promptContainsNode,
+  promptIdFromEvent,
+  promptWorkflowUid,
+  unwrapEnvelope,
+} from "./envelope.js";
+import {
+  DeletedSnapshotGuard,
+  WriteQueue,
+  computeNameCode,
+  emptySection,
+  migrateSnapshotDoc,
+  normalizeCheckpoint,
+  normalizeMembers,
+  normalizeSection,
+  normalizeWorkflowName as normalizeSnapshotWorkflowName,
+  parseLegacySectionKey,
+  readCheckpointEntry,
+  uploadCleanupFailureDetail,
+} from "./snapshot.js";
+import {
+  apiPostWithStatus,
+  cacheClear,
+  cacheRefs,
+  cacheStats,
+  comfyGetJson,
+  deleteUploadScope,
+  identityPathExists,
+  registerComfyFetchApi,
+} from "./api.js";
+import { pruneLegacyGraphExtra, purgeLegacyStorage } from "./legacy.js";
+import {
+  canWriteSnapshotSection,
+  computeMembers,
+  findQueuerNode,
+  isMemberNode,
+  describeMembers,
+  memberTargetUids,
+} from "./membership.js";
+
+export { HUB_EVENTS, envelopeMeta, extractPromptId, promptIdFromEvent, unwrapEnvelope };
+export { computeMembers, findQueuerNode, memberTargetUids };
+
+// Queuer execution modes, moved here when the legacy state layer was deleted.
+export const MODE = Object.freeze({
+  IDLE: "IDLE",
+  AUTO_RUNNING: "AUTO_RUNNING",
+  STOPPING: "STOPPING",
+  ABORTED: "ABORTED",
+});
+
+// --- Endpoints, Storage Keys & Constants ---
+
+const HUB_CKPT_ENDPOINT = "/queuer_checkpoint";
+const HUB_SNAPSHOT_STATE_ENDPOINT = "/snapshot_state";
+
+export const HUB_SNAPSHOT_DIR = "snapshots";
+export const HUB_SESSION_FLAG_KEY = "iseq_tab_session_v1";
+export const HUB_RELOAD_STATE_PREFIX = "iseq_reload_state_v1:";
+export const HUB_EXPLICIT_RESUME_KEY = "iseq_explicit_ckpt_resume_v1";
+export const HUB_SAVED_VIEW_EXTRA_KEY = "iseq_saved_view_state_v1";
+const HUB_LAST_SNAPSHOT_PATH_KEY = "iseq_last_snapshot_path";
+const HUB_FULL_SNAPSHOT_CACHE_PREFIX = "iseq_full_snapshot_v1:";
+
+export const HUB_SECTIONS = Object.freeze({
+  LOADER: "loader",
+  QUEUER: "queuer",
+  TIMER: "timer",
+  VIEWER: "viewer",
+  SAVER: "saver",
+});
+
+export const HUB_RESTORE_MODES = Object.freeze({
+  FRESH: "fresh",
+  RELOAD: "reload",
+  SAVED_REOPEN: "saved_reopen",
+  UNSAVED_REOPEN: "unsaved_reopen",
+});
+
+const DEFAULT_NODE_PREFIX = "node";
+
+let _reloadDetectedThisLoad = null;
+let _pageUnloadingFlag = false;
+const _inFlightSnapshotLoads = new Map();
+const _forkChecksInFlight = new WeakMap();
+const _reconcileScheduled = new WeakSet();
+const _snapshotWriteQueue = new WriteQueue();
+const _snapshotVersions = new Map();
+const _deletedSnapshotGuard = new DeletedSnapshotGuard();
+let _versionConflictNotifiedAt = 0;
+
+function snapshotVersionKey(id) {
+  return id?.workflow_uid && id?.queuer_id ? `${id.workflow_uid}:${id.queuer_id}` : "";
+}
+
+function rememberSnapshotVersion(id, version) {
+  const key = snapshotVersionKey(id);
+  if (key && Number.isFinite(Number(version))) _snapshotVersions.set(key, Number(version));
+}
+
+function expectedSnapshotVersion(id) {
+  const key = snapshotVersionKey(id);
+  return key && _snapshotVersions.has(key) ? _snapshotVersions.get(key) : null;
+}
+
+function notifyVersionConflict() {
+  const now = Date.now();
+  if (now - _versionConflictNotifiedAt < 5000) return;
+  _versionConflictNotifiedAt = now;
+  const message =
+    "ImageSequencer: this workflow snapshot changed in another tab or window. " +
+    "The conflicting write was refused; reload the workflow to continue from the latest state.";
+  console.warn(message);
+  try {
+    app?.extensionManager?.toast?.add?.({
+      severity: "warn",
+      summary: "ImageSequencer snapshot conflict",
+      detail: message,
+      life: 9000,
+    });
+  } catch (_) {}
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const markPageUnloading = () => {
+    _pageUnloadingFlag = true;
+  };
+  window.addEventListener("beforeunload", markPageUnloading);
+  window.addEventListener("pagehide", markPageUnloading);
+}
+
+// --- Hub Events: Single-Path Envelope Bus ---
+
+function getEventBus() {
+  if (app?.api && typeof app.api.dispatchEvent === "function") return app.api;
+  if (api && typeof api.dispatchEvent === "function") return api;
+  return null;
+}
+
+// Dispatch one frozen envelope on the api bus only; unaddressed events are dropped.
+export function dispatchHubEvent(name, payload = {}, options = {}) {
+  if (!isKnownHubEvent(name)) {
+    console.warn(`[ImageSequencer] unknown hub event dropped: ${name}`);
+    return null;
+  }
+  const graph = options.graph || options.sourceNode?.graph || null;
+  if (graph) sessionFor(graph);
+  const envelope = createEnvelope(name, payload, { ...options, graph });
+  if (!envelope.workflowUid || !envelope.sessionId || envelope.targetNodeUids.length === 0) {
+    if (!options.allowEmptyTargets) {
+      console.warn(`[ImageSequencer] unaddressed hub event dropped: ${name}`);
+    }
+    return null;
+  }
+  const bus = getEventBus();
+  if (!bus) return null;
+  try {
+    bus.dispatchEvent(new CustomEvent(name, { detail: envelope }));
+  } catch (_) {
+    return null;
+  }
+  return envelope;
+}
+
+// Compute member targets from topology at dispatch time and send one envelope.
+export function dispatchToMembers(name, payload, queuerNode, options = {}) {
+  const graph = queuerNode?.graph || null;
+  const members = options.members || computeMembers(graph, queuerNode);
+  const targets = memberTargetUids(members, options.roles || null);
+  if (options.includeQueuer) {
+    const queuerUid = readNodeUid(queuerNode, "queuer");
+    if (queuerUid) targets.push(queuerUid);
+  }
+  if (options.extraTargetUids) targets.push(...options.extraTargetUids);
+  return dispatchHubEvent(name, payload, {
+    graph,
+    sourceNode: queuerNode,
+    targetNodeUids: targets,
+    runId: options.runId || "",
+    promptId: options.promptId || "",
+    allowEmptyTargets: true,
+  });
+}
+
+export function subscribeHubEvents(handlers = {}) {
+  const bus = getEventBus();
+  const entries = Object.entries(handlers || {}).filter(
+    ([name, fn]) => isKnownHubEvent(name) && typeof fn === "function",
+  );
+  if (!bus?.addEventListener) return () => {};
+  for (const [evtName, fn] of entries) bus.addEventListener(evtName, fn);
+  return () => {
+    for (const [evtName, fn] of entries) bus.removeEventListener?.(evtName, fn);
+  };
+}
+
+// --- Prompt Claims and Queue Lookup ---
+
+export const promptClaims = new PromptClaimRegistry();
+
+export function registerPromptClaim(promptId, runId, meta = {}) {
+  return promptClaims.register(promptId, runId, meta);
+}
+
+registerComfyFetchApi(
+  typeof api?.fetchApi === "function" ? api.fetchApi.bind(api) : null,
+);
+
+// Find a prompt in the running or pending queue, then in history.
+export async function lookupPromptEntry(promptId) {
+  const id = String(promptId || "").trim();
+  if (!id) return null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const queue = await comfyGetJson("/queue");
+    for (const list of [queue?.queue_running, queue?.queue_pending]) {
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((entry) => Array.isArray(entry) && String(entry[1]) === id);
+      if (hit) return hit;
+    }
+    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  try {
+    const transformed =
+      typeof api?.getQueue === "function" ? await api.getQueue() : null;
+    for (const list of [transformed?.Running, transformed?.Pending]) {
+      if (!Array.isArray(list)) continue;
+      const hit = list.find(
+        (entry) => entry && String(entry.prompt_id ?? entry.promptId ?? entry.id ?? "") === id,
+      );
+      if (hit) return hit;
+    }
+  } catch (_) {}
+  const doc = await comfyGetJson(`/history/${encodeURIComponent(id)}`);
+  return doc?.[id] || null;
+}
+
+// True only when the prompt provably belongs to this node and workflow.
+export async function promptBelongsToNode(promptId, node, { classType = "" } = {}) {
+  const id = String(promptId || "").trim();
+  if (!id || !node?.graph) return false;
+  const claim = promptClaims.claimOf(id);
+  const nodeUid = readNodeUid(node);
+  if (claim) {
+    if (claim.workflowUid && claim.workflowUid !== readWorkflowUid(node.graph)) return false;
+    if (claim.memberNodeUids.size > 0) return Boolean(nodeUid && claim.memberNodeUids.has(nodeUid));
+    return claim.workflowUid === readWorkflowUid(node.graph);
+  }
+  const entry = await lookupPromptEntry(id);
+  if (!entry) return false;
+  const entryWorkflowUid = promptWorkflowUid(entry);
+  if (entryWorkflowUid && entryWorkflowUid !== readWorkflowUid(node.graph)) return false;
+  if (!promptContainsNode(entry, node.id, classType)) return false;
+  // Without a workflow stamp, a claimed prompt from another run never matches here.
+  return true;
+}
+
+// --- Storage & Session Helpers ---
+
+function readStorageJson(storage, storageKey) {
+  if (!storage || !storageKey) return null;
+  try {
+    const raw = storage.getItem(storageKey);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStorageJson(storage, storageKey, value) {
+  if (!storage || !storageKey) return;
+  try {
+    if (value === null || value === undefined) {
+      storage.removeItem(storageKey);
+    } else {
+      storage.setItem(storageKey, JSON.stringify(value));
+    }
+  } catch (_) {}
+}
+
+function readLocalJson(storageKey) {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  return readStorageJson(window.localStorage, storageKey);
+}
+
+function writeLocalJson(storageKey, value) {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  writeStorageJson(window.localStorage, storageKey, value);
+}
+
+function readSessionJson(storageKey) {
+  if (typeof window === "undefined" || !window.sessionStorage) return null;
+  return readStorageJson(window.sessionStorage, storageKey);
+}
+
+function writeSessionJson(storageKey, value) {
+  if (typeof window === "undefined" || !window.sessionStorage) return;
+  writeStorageJson(window.sessionStorage, storageKey, value);
+}
+
+function purgeStorageKeysByPrefix(prefix) {
+  if (typeof window === "undefined" || !prefix) return;
+  for (const store of [window.sessionStorage, window.localStorage]) {
+    if (!store) continue;
+    try {
+      const keys = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const k = store.key(i);
+        if (k && k.startsWith(prefix)) keys.push(k);
+      }
+      for (const k of keys) store.removeItem(k);
+    } catch (_) {}
+  }
+}
+
+function detectNavigationReload() {
+  if (typeof window === "undefined") return false;
+  try {
+    const navEntries =
+      typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+        ? performance.getEntriesByType("navigation")
+        : [];
+    if (Array.isArray(navEntries) && navEntries.length > 0 && navEntries[0]?.type === "reload") {
+      return true;
+    }
+    if (performance?.navigation && performance.navigation.type === 1) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+export function isPageReloadSession() {
+  if (_reloadDetectedThisLoad !== null) return _reloadDetectedThisLoad;
+  if (typeof window === "undefined" || !window.sessionStorage) {
+    _reloadDetectedThisLoad = false;
+    return false;
+  }
+  try {
+    const existing = window.sessionStorage.getItem(HUB_SESSION_FLAG_KEY);
+    const navReload = detectNavigationReload();
+    _reloadDetectedThisLoad = Boolean(existing || navReload);
+    if (!existing) {
+      window.sessionStorage.setItem(HUB_SESSION_FLAG_KEY, String(Date.now()));
+    }
+    return _reloadDetectedThisLoad;
+  } catch (_) {
+    _reloadDetectedThisLoad = false;
+    return false;
+  }
+}
+
+// --- Explicit Checkpoint Resume Guard ---
+
+export function markExplicitCheckpointResume(node = null, meta = {}) {
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const scope = id.workflow_uid;
+  if (!scope) return;
+  writeSessionJson(HUB_EXPLICIT_RESUME_KEY, {
+    scope,
+    checkpoint_id: String(meta.checkpoint_id || meta.checkpointId || ""),
+    ts: Date.now(),
+  });
+}
+
+export function hasExplicitCheckpointResume(node = null) {
+  const rec = readSessionJson(HUB_EXPLICIT_RESUME_KEY);
+  if (!rec || typeof rec !== "object") return false;
+  const age = Date.now() - Number(rec.ts || 0);
+  if (!Number.isFinite(age) || age < 0 || age > 30000) return false;
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  return Boolean(id.workflow_uid && rec.scope === id.workflow_uid);
+}
+
+export function consumeExplicitCheckpointResume(node = null) {
+  const allowed = hasExplicitCheckpointResume(node);
+  if (allowed) {
+    writeSessionJson(HUB_EXPLICIT_RESUME_KEY, null);
+  }
+  return allowed;
+}
+
+// --- Node & Queuer Coordination Helpers ---
+
+export function isQueuerNodeInstance(n) {
+  if (!n) return false;
+  const cls = String(n.type || n.comfyClass || "");
+  return (
+    cls === "ImageSeqQueuer" ||
+    cls.includes("ImageSeqQueuer") ||
+    typeof n.renderQueuerUI === "function" ||
+    typeof n.onQueueAllClicked === "function"
+  );
+}
+
+function isActiveQueuerGraphNode(n) {
+  return Boolean(
+    n &&
+      !n._iseqDisposed &&
+      !n._iseqRejectedDuplicate &&
+      !n._iseqBlockedDuplicate &&
+      isQueuerNodeInstance(n),
+  );
+}
+
+export function findActiveQueuerNode(node = null) {
+  const graph = node?.graph || null;
+  const nodes = Array.isArray(graph?._nodes) ? graph._nodes : [];
+  return nodes.find((n) => isActiveQueuerGraphNode(n)) || null;
+}
+
+export function hasActiveQueuerNode(node = null) {
+  return Boolean(findActiveQueuerNode(node));
+}
+
+export function enforceSingleQueuerConstraint(graph, incomingNode, onDuplicateBlocked = null) {
+  const targetGraph = graph || incomingNode?.graph || null;
+  if (!incomingNode || !isQueuerNodeInstance(incomingNode)) return true;
+  if (incomingNode._iseqBlockedDuplicate || incomingNode._iseqRejectedDuplicate) {
+    return false;
+  }
+
+  const nodes = Array.isArray(targetGraph?._nodes) ? targetGraph._nodes : [];
+  const existingOther = nodes.find(
+    (n) => n && n !== incomingNode && !n._iseqDisposed && isQueuerNodeInstance(n),
+  );
+
+  if (existingOther) {
+    incomingNode._iseqBlockedDuplicate = true;
+    incomingNode._iseqRejectedDuplicate = true;
+    setTimeout(() => {
+      try {
+        if (targetGraph && typeof targetGraph.remove === "function") {
+          targetGraph.remove(incomingNode);
+        }
+      } catch (_) {}
+      try {
+        onDuplicateBlocked?.(existingOther, incomingNode);
+      } catch (_) {}
+    }, 0);
+    return false;
+  }
+
+  return true;
+}
+
+function isImageSeqGraphNode(n) {
+  if (!n || n._iseqDisposed || n._iseqRejectedDuplicate || n._iseqBlockedDuplicate) return false;
+  return isImageSeqNode(n) || Boolean(readNodeUid(n) || n._saverState);
+}
+
+export function hasImageSeqWorkflowNodes(node = null) {
+  const graph = node?.graph || null;
+  const nodes = Array.isArray(graph?._nodes) ? graph._nodes : [];
+  return nodes.some((n) => isImageSeqGraphNode(n));
+}
+
+export function canQueuerWriteSnapshot(queuerNode = null) {
+  const candidate = queuerNode;
+  if (
+    !candidate ||
+    candidate._iseqDisposed ||
+    candidate._iseqRejectedDuplicate ||
+    candidate._iseqBlockedDuplicate
+  ) {
+    return false;
+  }
+  if (!isQueuerNodeInstance(candidate)) return false;
+
+  if (!candidate.graph) return false;
+  if (peekGraphSession(candidate.graph)?.identityPending) return false;
+  const activeQueuer = findActiveQueuerNode(candidate);
+  return Boolean(activeQueuer && activeQueuer === candidate);
+}
+
+export function canReadSnapshotForNode(node = null, _section = "", _payload = null) {
+  return hasActiveQueuerNode(node);
+}
+
+export function canCoordinateSnapshot(node = null) {
+  return hasActiveQueuerNode(node);
+}
+
+// --- Workflow Identity & Strict 4-Segment Naming Helpers ---
+
+export function generateCompactUid() {
+  return generateUid();
+}
+
+export function sanitizeUidSegment(raw, fallback = "") {
+  return sanitizeIdentitySegment(raw, fallback);
+}
+
+// Display title normalization returns empty for placeholders and raw UIDs.
+function normalizeWorkflowTitle(rawTitle, knownUid = "") {
+  const text = normalizeSnapshotWorkflowName(rawTitle);
+  if (!text || text === "Unsaved Workflow") return "";
+  if (/^wf_[a-z0-9]+_[a-z0-9]+$/i.test(text)) return "";
+  if (knownUid && text === String(knownUid).trim()) return "";
+  return text;
+}
+
+export function normalizeWorkflowName(rawName = "") {
+  return normalizeSnapshotWorkflowName(rawName);
+}
+
+export function computeWorkflowNameCode(workflowName = "") {
+  return computeNameCode(workflowName);
+}
+
+
+export function ensureQueuerId(queuerNode) {
+  if (!queuerNode) return "";
+  return ensureNodeUid(queuerNode, "queuer");
+}
+
+export function formatSnapshotFileName(workflow_key, queuer_id = "", name_code = "") {
+  const wfKey = sanitizeUidSegment(workflow_key, "");
+  const qId = sanitizeUidSegment(queuer_id, "");
+  if (!wfKey || !qId) return "";
+  const code = sanitizeUidSegment(name_code, "") || computeWorkflowNameCode(wfKey);
+  return `ss_${wfKey}_${qId}_${code}.json`;
+}
+
+export function formatSnapshotRelativePath(workflow_key, queuer_id = "", name_code = "") {
+  const fileName = formatSnapshotFileName(workflow_key, queuer_id, name_code);
+  return fileName ? `${HUB_SNAPSHOT_DIR}/${fileName}` : "";
+}
+
+export function buildBoundSnapshotFileName({ graph = null, queuerNode = null, workflowName = "" } = {}) {
+  const targetGraph = graph || queuerNode?.graph || null;
+  const activeQueuer = queuerNode || findActiveQueuerNode({ graph: targetGraph });
+  if (!targetGraph || !activeQueuer) return "";
+  const wfKey = ensureWorkflowUid(targetGraph);
+  const qId = ensureQueuerId(activeQueuer);
+  const code = computeWorkflowNameCode(workflowName || targetGraph.extra?.workflow_name || "");
+  return formatSnapshotFileName(wfKey, qId, code);
+}
+
+function graphExtra(node = null, create = false) {
+  const graph = node?.graph || null;
+  if (!graph) return null;
+  if (create) {
+    graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
+  }
+  return graph.extra && typeof graph.extra === "object" ? graph.extra : null;
+}
+
+function ensureGraphExtra(node = null) {
+  return graphExtra(node, true);
+}
+
+function workflowObjectForGraph(graph) {
+  const comfyApp = typeof window !== "undefined" && window.app ? window.app : app;
+  const wm = comfyApp?.extensionManager?.workflow || comfyApp?.workflowManager || null;
+  if (!graph || !Array.isArray(wm?.workflows)) return null;
+  return wm.workflows.find((w) => w?.graph === graph) || null;
+}
+
+export function inspectSavedWorkflowInfo(node = null) {
+  const graph = node?.graph || null;
+  if (!graph) {
+    return { is_saved: false, workflow_name: "", workflow_path: "", invalid_location: false };
+  }
+  const wf = workflowObjectForGraph(graph);
+  const existingUid = readWorkflowUid(graph);
+  const pathCandidates = [
+    wf?.path,
+    wf?.fullFilename,
+    wf?.filename,
+    graph.extra?.[BOUND_PATH_KEY],
+    graph.extra?.workflow_path,
+    graph.extra?.ds?.filename,
+  ];
+  const rawPath = String(
+    pathCandidates.find((c) => {
+      const text = String(c || "").trim();
+      return text && /[\\/]/.test(text) && !/^unsaved\s+workflow$/i.test(text);
+    }) || "",
+  ).trim();
+  const titleCandidates = [
+    wf?.name,
+    wf?.title,
+    wf?.filename,
+    wf?.path,
+    graph.extra?.workflow_name,
+    rawPath,
+  ];
+  const workflowName =
+    titleCandidates.map((c) => normalizeWorkflowTitle(c, existingUid)).find(Boolean) || "";
+  return {
+    is_saved: Boolean(rawPath),
+    workflow_name: workflowName,
+    workflow_path: normalizeBoundPath(rawPath),
+    invalid_location: false,
+  };
+}
+
+function notifyWorkflowFork(decision, graph = null) {
+  const message =
+    "ImageSequencer: this workflow shares an identity with another copy, " +
+    "so it was given a new identity and will not inherit the other checkpoint.";
+  console.warn(message, decision.oldUid, "->", decision.workflowUid);
+  try {
+    app?.extensionManager?.toast?.add?.({
+      severity: "warn",
+      summary: "ImageSequencer workflow forked",
+      detail: message,
+      life: 8000,
+    });
+  } catch (_) {}
+  const targets = (graph?._nodes || [])
+    .filter((n) => n && isImageSeqNode(n))
+    .map((n) => readNodeUid(n))
+    .filter(Boolean);
+  dispatchHubEvent(
+    HUB_EVENTS.WORKFLOW_FORKED,
+    {
+      oldWorkflowUid: decision.oldUid,
+      workflowUid: decision.workflowUid,
+      reason: decision.reason,
+    },
+    { graph, targetNodeUids: targets },
+  );
+}
+
+async function checkBoundPathExists(boundPath) {
+  return identityPathExists(boundPath);
+}
+
+function registerGraphWithForkCheck(graph, boundPath) {
+  const decision = registerGraphIdentity(graph, {
+    boundPath,
+    onFork: (decision) => notifyWorkflowFork(decision, graph),
+  });
+  if (decision.action !== "pending" || _forkChecksInFlight.has(graph)) return decision;
+  const task = checkBoundPathExists(decision.boundPath)
+    .then((exists) => {
+      if (exists === null) {
+        console.warn("ImageSequencer: bound workflow path could not be verified; snapshot access stays blocked.");
+        return null;
+      }
+      const resolved = registerGraphIdentity(graph, {
+        boundPath,
+        pathExists: exists,
+        onFork: (decision) => notifyWorkflowFork(decision, graph),
+      });
+      // Identity settled after the fork check, so adoption may proceed now.
+      ensureSnapshotAdoption(graph);
+      return resolved;
+    })
+    .finally(() => _forkChecksInFlight.delete(graph));
+  _forkChecksInFlight.set(graph, task);
+  return decision;
+}
+
+
+// --- Bound-Path Snapshot Adoption ---
+
+const _adoptionByGraph = new WeakMap();
+
+function notifyAdoption(title, detail) {
+  console.warn(`[ImageSequencer] ${detail}`);
+  try {
+    app?.extensionManager?.toast?.add?.({ severity: "warn", summary: title, detail, life: 9000 });
+  } catch (_) {}
+}
+
+// Apply an adopted identity to the graph and its current member nodes in place.
+function applyAdoptedIdentity(graph, queuerNode, candidate, boundPath) {
+  const oldWorkflowUid = readWorkflowUid(graph);
+  graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
+  graph.extra[WORKFLOW_UID_KEY] = candidate.workflow_uid;
+  graph.extra[BOUND_PATH_KEY] = boundPath;
+  if (candidate.file_name) {
+    graph.extra[HUB_LAST_SNAPSHOT_PATH_KEY] = `${HUB_SNAPSHOT_DIR}/${candidate.file_name}`;
+  }
+  const session = sessionFor(graph);
+  session.workflowUid = candidate.workflow_uid;
+  session.boundPath = boundPath;
+  session.identityPending = false;
+  queuerNode.properties =
+    queuerNode.properties && typeof queuerNode.properties === "object" ? queuerNode.properties : {};
+  queuerNode.properties[NODE_UID_KEY] = candidate.queuer_uid;
+  stampNodeOwnerWorkflow(queuerNode, candidate.workflow_uid);
+  const members = computeMembers(graph, queuerNode);
+  const plan = planAdoptedNodeUids(
+    {
+      loader: [...members.loaders.values()].map((e) => ({ node: e.node, slot: e.slot })),
+      viewer: members.viewerNodes,
+      saver: members.saverNodes,
+      timer: members.timerNodes,
+    },
+    candidate,
+  );
+  for (const [node, uid] of plan.entries()) {
+    node.properties =
+      node.properties && typeof node.properties === "object" ? node.properties : {};
+    node.properties[NODE_UID_KEY] = uid;
+    stampNodeOwnerWorkflow(node, candidate.workflow_uid);
+  }
+  // Generic nodes keep their UID; only their owner stamp follows the workflow.
+  for (const node of graph._nodes || []) {
+    if (!node || !isImageSeqNode(node)) continue;
+    if (readNodeOwnerWorkflowUid(node) === oldWorkflowUid) {
+      stampNodeOwnerWorkflow(node, candidate.workflow_uid);
+    }
+  }
+  rememberSnapshotVersion(
+    { workflow_uid: candidate.workflow_uid, queuer_id: candidate.queuer_uid },
+    candidate.version,
+  );
+  bumpGraphEpoch(graph);
+}
+
+// Reopening a workflow file whose saved identity is missing or partial adopts
+// the snapshot already bound to that exact path instead of orphaning it.
+export function ensureSnapshotAdoption(node = null) {
+  const graph = node?.graph || (node && Array.isArray(node._nodes) ? node : null);
+  if (!graph) return Promise.resolve({ action: "none", reason: "no_graph" });
+  const queuerNode =
+    node && isQueuerNodeInstance(node) && !node._iseqBlockedDuplicate && !node._iseqRejectedDuplicate
+      ? node
+      : findActiveQueuerNode({ graph });
+  if (!queuerNode) return Promise.resolve({ action: "none", reason: "no_queuer" });
+  const session = peekGraphSession(graph);
+  if (session?.forked) return Promise.resolve({ action: "none", reason: "forked" });
+  if (session?.identityPending) return Promise.resolve({ action: "pending", reason: "fork_check" });
+  const boundPath = inspectSavedWorkflowInfo({ graph }).workflow_path;
+  if (!boundPath) return Promise.resolve({ action: "none", reason: "no_bound_path" });
+  const prior = _adoptionByGraph.get(graph);
+  if (prior && prior.boundPath === boundPath) return prior.promise;
+  const promise = (async () => {
+    const currentWorkflowUid = readWorkflowUid(graph);
+    const currentQueuerUid = readNodeUid(queuerNode, "queuer");
+    const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+      action: "adopt_lookup",
+      bound_path: boundPath,
+      workflow_uid: currentWorkflowUid,
+      queuer_id: currentQueuerUid,
+    }).catch(() => null);
+    if (!result?.ok) {
+      // A failed lookup is retryable; never memoize it as a decision.
+      if (_adoptionByGraph.get(graph)?.promise === promise) _adoptionByGraph.delete(graph);
+      return { action: "unavailable", reason: "lookup_failed" };
+    }
+    // Links may finish configuring while the lookup is in flight.
+    const members = computeMembers(graph, queuerNode);
+    const decision = decideSnapshotAdoption({
+      boundPath,
+      currentWorkflowUid,
+      currentQueuerUid,
+      currentMemberUids: [...members.memberNodeUids],
+      candidates: result.data?.candidates || [],
+      exactExists: result.data?.exact_exists === true,
+    });
+    if (decision.action === "adopt" && decision.candidate) {
+      if (identityRegistry.hasOtherLiveWorkflow(graph, decision.candidate.workflow_uid)) {
+        notifyAdoption(
+          "ImageSequencer snapshot not adopted",
+          "Another open workflow already uses the snapshot bound to this file, " +
+            "so this copy keeps its own identity and will not inherit that state.",
+        );
+        return { action: "ambiguous", reason: "live_identity_conflict" };
+      }
+      applyAdoptedIdentity(graph, queuerNode, decision.candidate, boundPath);
+      notifyAdoption(
+        "ImageSequencer snapshot restored",
+        "This workflow file had no complete saved identity, so the snapshot " +
+          "already bound to its path was adopted. Save the workflow to keep it.",
+      );
+      return decision;
+    }
+    if (decision.action === "ambiguous") {
+      notifyAdoption(
+        "ImageSequencer snapshot not adopted",
+        "Several snapshots are bound to this workflow path and none can be " +
+          "proven to be its state, so nothing was inherited. Save the workflow " +
+          "to fix its identity for future opens.",
+      );
+    }
+    return decision;
+  })();
+  _adoptionByGraph.set(graph, { boundPath, promise });
+  return promise;
+}
+
+// Restore reads wait out the fork check and adoption so empty never means unsettled identity.
+export async function waitForSnapshotIdentity(node = null) {
+  const graph = node?.graph || (node && Array.isArray(node._nodes) ? node : null);
+  if (!graph) return { action: "none", reason: "no_graph" };
+  let result = { action: "none", reason: "settled" };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const forkCheck = _forkChecksInFlight.get(graph);
+    if (forkCheck) await forkCheck.catch(() => null);
+    result = await ensureSnapshotAdoption(node);
+    if (!peekGraphSession(graph)?.identityPending) break;
+    if (!_forkChecksInFlight.has(graph)) break;
+  }
+  return result;
+}
+
+let _legacyStoragePurged = false;
+
+export function reconcileGraphIdentity(graph) {
+  if (!graph || typeof graph !== "object") return null;
+  if (!_legacyStoragePurged && typeof window !== "undefined") {
+    _legacyStoragePurged = true;
+    purgeLegacyStorage([window.sessionStorage, window.localStorage]);
+  }
+  pruneLegacyGraphExtra(graph.extra);
+  const result = reconcileIdentity(graph);
+  if (!result.workflowUid) return result;
+  sessionFor(graph);
+  if (result.renewed.length > 0) bumpGraphEpoch(graph);
+  const info = inspectSavedWorkflowInfo({ graph });
+  registerGraphWithForkCheck(graph, info.workflow_path);
+  // Adoption settles identity before member restores read their sections.
+  ensureSnapshotAdoption(graph);
+  return result;
+}
+
+export function scheduleGraphIdentityReconcile(node = null) {
+  const graph = node?.graph || null;
+  if (!graph || _reconcileScheduled.has(graph)) return;
+  _reconcileScheduled.add(graph);
+  setTimeout(() => {
+    _reconcileScheduled.delete(graph);
+    reconcileGraphIdentity(graph);
+  }, 0);
+}
+
+export function resolveWorkflowIdentity(node = null, { createIfMissing = true } = {}) {
+  const graph = node?.graph || null;
+  const empty = {
+    workflow_uid: "",
+    queuer_id: "",
+    name_code: "",
+    checksum: "",
+    file_name: "",
+    file_path: "",
+    workflow_name: "",
+    workflow_path: "",
+    is_saved: false,
+    invalid_location: false,
+  };
+  if (!graph) return empty;
+  const info = inspectSavedWorkflowInfo(node);
+  let uid = readWorkflowUid(graph);
+  if (createIfMissing) {
+    uid = ensureWorkflowUid(graph);
+    sessionFor(graph);
+    registerGraphWithForkCheck(graph, info.workflow_path);
+    uid = readWorkflowUid(graph);
+  }
+  const activeQueuer =
+    node && isQueuerNodeInstance(node) && !node._iseqBlockedDuplicate && !node._iseqRejectedDuplicate
+      ? node
+      : findActiveQueuerNode(node);
+  const queuerId = activeQueuer
+    ? createIfMissing
+      ? ensureQueuerId(activeQueuer)
+      : readNodeUid(activeQueuer, "queuer")
+    : "";
+  const extra = graphExtra(node, createIfMissing);
+  const workflowName =
+    normalizeWorkflowTitle(info.workflow_name, uid) ||
+    normalizeWorkflowTitle(extra?.workflow_name || "", uid) ||
+    "";
+  const nameCode = uid ? computeWorkflowNameCode(workflowName) : "";
+  const fileName = uid && queuerId ? formatSnapshotFileName(uid, queuerId, nameCode) : "";
+  const filePath = uid && queuerId ? formatSnapshotRelativePath(uid, queuerId, nameCode) : "";
+  if (createIfMissing && extra) {
+    if (workflowName) extra.workflow_name = workflowName;
+    if (filePath && !extra[HUB_LAST_SNAPSHOT_PATH_KEY]) {
+      extra[HUB_LAST_SNAPSHOT_PATH_KEY] = filePath;
+    }
+  }
+  return {
+    workflow_uid: uid,
+    queuer_id: queuerId,
+    name_code: nameCode,
+    checksum: nameCode,
+    file_name: fileName,
+    file_path: filePath,
+    workflow_name: workflowName,
+    workflow_path: info.workflow_path || "",
+    is_saved: Boolean(info.is_saved),
+    invalid_location: false,
+  };
+}
+
+export function resolveWorkflowMetaForSaver(node = null) {
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const info = inspectSavedWorkflowInfo(node);
+  const rawName = id.workflow_name || info.workflow_name || "";
+  const cleaned = normalizeWorkflowTitle(rawName, id.workflow_uid || "");
+  return {
+    workflow_name: cleaned || "Unsaved Workflow",
+    workflow_uid: id.workflow_uid || "",
+    workflow_path: id.workflow_path || info.workflow_path || "",
+    is_saved: Boolean(id.is_saved || info.is_saved),
+  };
+}
+
+export function clearUnsavedWorkflowIdentity() {
+  // Deprecated: workflow identity is never deleted by removal or tab switches.
+  return false;
+}
+
+export function getWorkflowScopeName(node = null) {
+  return resolveWorkflowIdentity(node, { createIfMissing: true }).workflow_uid;
+}
+
+// --- Workflow Restore Mode & View State Persistence ---
+
+export function getWorkflowRestoreMode(node = null) {
+  const isReload = isPageReloadSession();
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const extra = graphExtra(node);
+  const hasSavedView = Boolean(
+    extra?.[HUB_SAVED_VIEW_EXTRA_KEY] && typeof extra[HUB_SAVED_VIEW_EXTRA_KEY] === "object",
+  );
+  const graphNodes = Array.isArray(node?.graph?._nodes) ? node.graph._nodes : [];
+  const hasExistingNodes = graphNodes.some((n) => n && n !== node && isImageSeqGraphNode(n));
+
+  if (isReload) {
+    return HUB_RESTORE_MODES.RELOAD;
+  }
+
+  if (id.is_saved || hasSavedView) {
+    return HUB_RESTORE_MODES.SAVED_REOPEN;
+  }
+
+  if (id.workflow_uid || hasExistingNodes) {
+    return HUB_RESTORE_MODES.UNSAVED_REOPEN;
+  }
+
+  return HUB_RESTORE_MODES.FRESH;
+}
+
+const HEAVY_STATE_KEYS = new Set([
+  "checkpoint", "sequence", "pendingClear", "pending_clear", "files", "items",
+  "images", "frames", "history", "historyByIndex", "history_by_index",
+]);
+
+function stripHeavyState(payload) {
+  if (!payload || typeof payload !== "object") return {};
+  const out = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (!HEAVY_STATE_KEYS.has(key)) out[key] = value;
+  }
+  return out;
+}
+
+function getReloadStateStorageKey(node = null, section = "", nodeKey = "") {
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  if (!id.workflow_uid) return "";
+  const sec = String(section || "all").trim().toLowerCase();
+  const nk = normalizeSectionStateKey(sec, nodeKey, node);
+  return nk ? `${HUB_RELOAD_STATE_PREFIX}${id.workflow_uid}:${nk}:${sec}` : "";
+}
+
+export function writeReloadTransientState(node, section, payload = {}, nodeKey = "") {
+  if (!node || !section || !payload || typeof payload !== "object") return false;
+  const key = getReloadStateStorageKey(node, section, nodeKey);
+  if (!key) return false;
+  const queuer = findActiveQueuerNode(node);
+  const record = {
+    section: String(section).toLowerCase(),
+    payload: stripHeavyState(payload),
+    updated_at: Date.now(),
+    // Transient state is only valid for the exact snapshot identity that wrote it.
+    workflow_uid: resolveWorkflowIdentity(node, { createIfMissing: false }).workflow_uid,
+    queuer_uid: queuer ? readNodeUid(queuer, "queuer") : "",
+  };
+  writeSessionJson(key, record);
+  writeLocalJson(key, record);
+  return true;
+}
+
+export function readReloadTransientState(node, section, nodeKey = "") {
+  if (!node || !section) return null;
+  const mode = getWorkflowRestoreMode(node);
+  if (
+    !isPageReloadSession() &&
+    mode !== HUB_RESTORE_MODES.RELOAD &&
+    mode !== HUB_RESTORE_MODES.UNSAVED_REOPEN
+  ) {
+    return null;
+  }
+  const key = getReloadStateStorageKey(node, section, nodeKey);
+  if (!key) return null;
+  const sess = readSessionJson(key);
+  const loc = readLocalJson(key);
+  const chosen =
+    sess && loc
+      ? (Number(sess.updated_at || 0) >= Number(loc.updated_at || 0) ? sess : loc)
+      : sess || loc;
+  if (!chosen || typeof chosen !== "object" || !chosen.payload) return null;
+  // Unstamped or foreign-identity transient state must never resurrect old progress.
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const queuer = findActiveQueuerNode(node);
+  const queuerUid = queuer ? readNodeUid(queuer, "queuer") : "";
+  if (!chosen.queuer_uid || chosen.queuer_uid !== queuerUid) return null;
+  if (chosen.workflow_uid && chosen.workflow_uid !== id.workflow_uid) return null;
+  return chosen.payload;
+}
+
+export function clearReloadTransientState(node, section = "", nodeKey = "") {
+  if (!node) return;
+  if (section) {
+    const key = getReloadStateStorageKey(node, section, nodeKey);
+    if (!key) return;
+    writeSessionJson(key, null);
+    writeLocalJson(key, null);
+    return;
+  }
+  for (const sec of Object.values(HUB_SECTIONS)) {
+    const key = getReloadStateStorageKey(node, sec, nodeKey);
+    writeSessionJson(key, null);
+    writeLocalJson(key, null);
+  }
+}
+
+export function clearReloadStateByWorkflow(workflowUid = "", section = "") {
+  if (typeof window === "undefined") return;
+  const uid = sanitizeUidSegment(workflowUid, "");
+  const sec = String(section || "").trim().toLowerCase();
+  const prefix = uid ? `${HUB_RELOAD_STATE_PREFIX}${uid}:` : HUB_RELOAD_STATE_PREFIX;
+
+  for (const store of [window.sessionStorage, window.localStorage]) {
+    if (!store) continue;
+    try {
+      const toRemove = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const k = store.key(i);
+        if (!k || !k.startsWith(prefix)) continue;
+        if (!sec || k.includes(`:${sec}:`)) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) store.removeItem(k);
+    } catch (_) {}
+  }
+}
+
+export function captureSavedWorkflowViewState(node, section, viewStatePayload = {}) {
+  const extra = ensureGraphExtra(node);
+  const sec = String(section || "").trim().toLowerCase();
+  if (!extra || !sec || !viewStatePayload || typeof viewStatePayload !== "object") return false;
+
+  const current =
+    extra[HUB_SAVED_VIEW_EXTRA_KEY] && typeof extra[HUB_SAVED_VIEW_EXTRA_KEY] === "object"
+      ? extra[HUB_SAVED_VIEW_EXTRA_KEY]
+      : {};
+  const nodeTag = readNodeUid(node);
+  if (!nodeTag) return false;
+  current[sec] = current[sec] && typeof current[sec] === "object" ? current[sec] : {};
+  const queuer = findActiveQueuerNode(node);
+  current[sec][nodeTag] = {
+    ...stripHeavyState(viewStatePayload),
+    updated_at: Date.now(),
+    _iseq_queuer_uid: queuer ? readNodeUid(queuer, "queuer") : "",
+  };
+  extra[HUB_SAVED_VIEW_EXTRA_KEY] = current;
+  return true;
+}
+
+export function restoreSavedWorkflowViewState(node, section) {
+  const mode = getWorkflowRestoreMode(node);
+  if (mode !== HUB_RESTORE_MODES.SAVED_REOPEN) return null;
+
+  const extra = graphExtra(node);
+  const sec = String(section || "").trim().toLowerCase();
+  const bucket = extra?.[HUB_SAVED_VIEW_EXTRA_KEY]?.[sec];
+  if (!bucket || typeof bucket !== "object") return null;
+
+  const nodeTag = readNodeUid(node);
+  const entry = nodeTag && bucket[nodeTag] ? bucket[nodeTag] : null;
+  if (!entry) return null;
+  // A saved view from another snapshot identity is stale, not a restore source.
+  const queuer = findActiveQueuerNode(node);
+  const queuerUid = queuer ? readNodeUid(queuer, "queuer") : "";
+  if (!entry._iseq_queuer_uid || entry._iseq_queuer_uid !== queuerUid) return null;
+  return entry;
+}
+
+export function clearSavedWorkflowViewState(node, section = "") {
+  const extra = graphExtra(node);
+  if (!extra?.[HUB_SAVED_VIEW_EXTRA_KEY]) return;
+  if (!section) {
+    delete extra[HUB_SAVED_VIEW_EXTRA_KEY];
+    return;
+  }
+  const sec = String(section || "").trim().toLowerCase();
+  if (extra[HUB_SAVED_VIEW_EXTRA_KEY][sec]) {
+    delete extra[HUB_SAVED_VIEW_EXTRA_KEY][sec];
+  }
+}
+
+export function ensureNodeInstanceUid(node, rolePrefix = DEFAULT_NODE_PREFIX, { forceNew = false } = {}) {
+  if (!node) return "";
+  const sec = String(rolePrefix || DEFAULT_NODE_PREFIX).trim().toLowerCase() || DEFAULT_NODE_PREFIX;
+  const role = nodeRole(node) || sec;
+  let renew = forceNew;
+  const existing = readNodeUid(node, role);
+  const graphWorkflowUid = readWorkflowUid(node.graph);
+  const owner = readNodeOwnerWorkflowUid(node);
+  if (existing && owner && graphWorkflowUid && owner !== graphWorkflowUid) renew = true;
+  if (existing && !renew && Array.isArray(node.graph?._nodes)) {
+    const nodes = node.graph._nodes;
+    const selfIndex = nodes.indexOf(node);
+    renew = nodes.some((other, index) => {
+      if (!other || other === node || other._iseqDisposed) return false;
+      if (readNodeUid(other) !== existing) return false;
+      return selfIndex === -1 || index < selfIndex;
+    });
+  }
+  if (renew && existing) clearNodeStateProperties(node);
+  ensureNodeUid(node, role, { forceNew: renew });
+  if (graphWorkflowUid) stampNodeOwnerWorkflow(node, graphWorkflowUid);
+  return readNodeUid(node, role);
+}
+
+// Deprecated: identity fields survive removal; only state properties are cleared.
+export function clearNodeIdentityMetadata(node) {
+  clearNodeStateProperties(node);
+  return false;
+}
+
+export function normalizeSectionStateKey(section = "saver", rawKey = "", node = null) {
+  const sec = String(section || DEFAULT_NODE_PREFIX).trim().toLowerCase() || DEFAULT_NODE_PREFIX;
+  if (node && nodeRole(node)) ensureNodeInstanceUid(node, sec);
+  const fromNode = node ? readNodeUid(node, sec) : "";
+  const raw = String(rawKey || "").trim();
+  const fromRaw = raw ? parseLegacySectionKey(sec, raw) || canonicalNodeUid(raw, sec) : "";
+  const uid = fromNode || (/^[0-9]+$/.test(fromRaw) || fromRaw === "default" || fromRaw === "latest" ? "" : fromRaw);
+  return uid || "";
+}
+
+export function buildNodeStateKey(node, prefix = "saver", explicitKey = "") {
+  const sec = String(prefix || "saver").trim().toLowerCase() || "saver";
+  return normalizeSectionStateKey(sec, explicitKey, node);
+}
+
+// --- Section Normalization (schema v2, see snapshot.js) ---
+
+export function normalizeSectionPayload(sectionName, payload = {}, node = null, nodeKey = "") {
+  const sec = String(sectionName || "").trim().toLowerCase();
+  const normalized = normalizeSection(sec, payload && typeof payload === "object" ? payload : {});
+  const uid = normalizeSectionStateKey(sec, nodeKey, node);
+  return uid ? { ...normalized, node_uid: uid } : normalized;
+}
+
+function isWorkflowGraphSwitching(node = null) {
+  if (_pageUnloadingFlag) return true;
+  const graph = node?.graph || null;
+  if (!graph) return true;
+  if (graph._iseqSwitchingWorkflow || graph._iseqLoadingWorkflow) return true;
+  const nodes = Array.isArray(graph._nodes) ? graph._nodes : [];
+  return nodes.length === 0 && Boolean(node) && !node._iseqExplicitUserRemove;
+}
+
+function identityPending(node = null) {
+  return Boolean(node?.graph && peekGraphSession(node.graph)?.identityPending);
+}
+
+// --- Snapshot Document Access (schema v2) ---
+
+const _fullSnapshotMemoryCache = new Map();
+
+function identityMeta(id) {
+  return {
+    workflow_uid: id.workflow_uid,
+    queuer_id: id.queuer_id,
+    workflow_name: id.workflow_name || "",
+    checksum: id.name_code || id.checksum || "",
+    name_code: id.name_code || id.checksum || "",
+    file_path: id.file_path || "",
+    bound_path: id.workflow_path || "",
+  };
+}
+
+async function postSnapshot(endpoint, body) {
+  return apiPostWithStatus(endpoint, body);
+}
+
+function handleWriteResult(id, result) {
+  if (result.status === 409 || result.data?.error === "version_conflict") {
+    notifyVersionConflict();
+    return false;
+  }
+  if (!result.ok) return false;
+  rememberSnapshotVersion(id, result.data?.version);
+  return true;
+}
+
+// Learn the current version once so a first write cannot silently overwrite another tab.
+async function ensureVersionKnown(id) {
+  if (expectedSnapshotVersion(id) !== null) return;
+  const result = await postSnapshot(HUB_CKPT_ENDPOINT, { action: "get", ...identityMeta(id) });
+  if (result.ok) rememberSnapshotVersion(id, result.data?.version ?? 0);
+}
+
+function membersPayload(queuerNode) {
+  if (!queuerNode?.graph) return normalizeMembers();
+  return describeMembers(computeMembers(queuerNode.graph, queuerNode));
+}
+
+function entryWithUid(uid, entry) {
+  return entry && typeof entry === "object" ? { ...entry, node_uid: uid } : entry;
+}
+
+// In-memory compat view of a frozen v2 checkpoint; stored data stays nodeUid-keyed maps.
+export function checkpointCompatView(ckpt) {
+  if (!ckpt || typeof ckpt !== "object") return null;
+  const normalized = normalizeCheckpoint(ckpt);
+  if (!normalized) return null;
+  const members = normalized.members;
+  const primaryLoaderUid = members.loaders[0]?.node_uid || "";
+  const loaderEntries = Object.entries(normalized.loader).map(([uid, e]) => entryWithUid(uid, e));
+  const viewerEntries = Object.entries(normalized.viewers).map(([uid, e]) => entryWithUid(uid, e));
+  const saverEntries = Object.entries(normalized.savers).map(([uid, e]) => entryWithUid(uid, e));
+  const timerEntries = Object.entries(normalized.timers).map(([uid, e]) => entryWithUid(uid, e));
+  const primaryTimerUid = members.timers[0] || "";
+  return {
+    ...normalized,
+    loaders: normalized.loader,
+    loader: primaryLoaderUid && normalized.loader[primaryLoaderUid]
+      ? { ...normalized.loader[primaryLoaderUid], node_uid: primaryLoaderUid, loaders: loaderEntries }
+      : { loaders: loaderEntries },
+    viewer: { viewers: viewerEntries },
+    saver: { savers: saverEntries },
+    timer: primaryTimerUid ? entryWithUid(primaryTimerUid, normalized.timers[primaryTimerUid]) : null,
+  };
+}
+
+function buildV2Checkpoint(snapshot, queuerNode) {
+  const members = snapshot.members
+    ? normalizeMembers(snapshot.members)
+    : membersPayload(queuerNode);
+  const toMap = (section, mapRaw, listRaw) => {
+    const out = {};
+    if (mapRaw && typeof mapRaw === "object" && !Array.isArray(mapRaw)) {
+      for (const [key, value] of Object.entries(mapRaw)) {
+        if (!value || typeof value !== "object") continue;
+        const uid = parseLegacySectionKey(section, key) ||
+          canonicalNodeUid(value.node_uid || value.nodeUid, section);
+        if (uid) out[uid] = value;
+      }
+    }
+    for (const entry of Array.isArray(listRaw) ? listRaw : []) {
+      if (!entry || typeof entry !== "object") continue;
+      const uid = canonicalNodeUid(entry.node_uid || entry.nodeUid, section) ||
+        parseLegacySectionKey(section, entry.state_key || entry.stateKey);
+      if (uid) out[uid] = entry;
+    }
+    return out;
+  };
+  const loaderMap = toMap(
+    "loader",
+    snapshot.loaders || (snapshot.loader && !snapshot.loader.directory && !snapshot.loader.files
+      ? snapshot.loader
+      : null),
+    snapshot.loader?.loaders || (snapshot.loader?.node_uid ? [snapshot.loader] : []),
+  );
+  const raw = {
+    checkpoint_id: String(snapshot.checkpoint_id || ""),
+    updated_at: Number(snapshot.updated_at) || Date.now(),
+    index: Number(snapshot.index) || 0,
+    completed: Number(snapshot.completed ?? snapshot.completed_count) || 0,
+    snapshot_step: Number(snapshot.snapshot_step) || 0,
+    total: Number(snapshot.total) || 0,
+    slot_counts: Array.isArray(snapshot.slot_counts) ? [...snapshot.slot_counts] : [0, 0, 0],
+    members,
+    source_labels: snapshot.source_labels || {},
+    loader: loaderMap,
+    queuer: snapshot.queuer || {},
+    viewers: toMap("viewer", snapshot.viewers, snapshot.viewer?.viewers),
+    savers: toMap("saver", snapshot.savers, snapshot.saver?.savers),
+    timers: toMap("timer", snapshot.timers, snapshot.timer?.node_uid ? [snapshot.timer] : []),
+  };
+  return normalizeCheckpoint(raw, readNodeUid(queuerNode, "queuer"));
+}
+
+export async function fetchFullSnapshotDocument(node = null, explicitUid = "") {
+  if (!node?.graph || identityPending(node)) return null;
+  await ensureSnapshotAdoption(node);
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const explicit = sanitizeUidSegment(explicitUid || "", "");
+  if (explicit && explicit !== id.workflow_uid) return null;
+  if (!id.workflow_uid || !id.queuer_id) return null;
+  const inflightKey = `${id.workflow_uid}:${id.queuer_id}`;
+  if (_inFlightSnapshotLoads.has(inflightKey)) return _inFlightSnapshotLoads.get(inflightKey);
+  const context = captureIdentityContext(node.graph, node);
+  const task = (async () => {
+    const result = await postSnapshot(HUB_CKPT_ENDPOINT, { action: "get", ...identityMeta(id) });
+    if (!validateIdentityContext(node.graph, context, node)) return null;
+    if (!result.ok || !result.data?.doc) return null;
+    const { doc, rejected } = migrateSnapshotDoc(result.data.doc, {
+      workflowUid: id.workflow_uid,
+      queuerUid: id.queuer_id,
+      workflowName: id.workflow_name,
+      boundPath: id.workflow_path,
+      fileName: id.file_name,
+      filePath: id.file_path,
+    });
+    if (rejected) return null;
+    rememberSnapshotVersion(id, doc.version);
+    const view = {
+      ...doc,
+      queuer_id: id.queuer_id,
+      checkpoint: checkpointCompatView(doc.checkpoint),
+    };
+    _fullSnapshotMemoryCache.set(inflightKey, view);
+    return view;
+  })().finally(() => _inFlightSnapshotLoads.delete(inflightKey));
+  _inFlightSnapshotLoads.set(inflightKey, task);
+  return task;
+}
+
+// --- Checkpoint & Snapshot Section Persistence ---
+
+async function deletePreviousBoundSnapshotFile(prevFilePath, nextId) {
+  const oldPath = String(prevFilePath || "").trim().replace(/\\/g, "/");
+  const newPath = String(nextId?.file_path || "").trim().replace(/\\/g, "/");
+  const wfUid = sanitizeUidSegment(nextId?.workflow_uid || "", "");
+  if (!wfUid || !oldPath || !newPath || oldPath === newPath) return false;
+  if (!oldPath.startsWith(`${HUB_SNAPSHOT_DIR}/ss_${wfUid}_`) || !oldPath.endsWith(".json")) {
+    return false;
+  }
+  const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+    action: "delete_file",
+    workflow_uid: wfUid,
+    queuer_id: nextId.queuer_id || "",
+    file_path: oldPath,
+  });
+  return result.ok;
+}
+
+function peekPreviousSnapshotPath(targetNode, nextId) {
+  const extra = ensureGraphExtra(targetNode);
+  const newPath = String(nextId?.file_path || "").trim();
+  if (!extra || !newPath) return "";
+  const prevPath = String(extra[HUB_LAST_SNAPSHOT_PATH_KEY] || "").trim();
+  return prevPath && prevPath !== newPath ? prevPath : "";
+}
+
+function commitSnapshotPath(targetNode, nextId) {
+  const extra = ensureGraphExtra(targetNode);
+  const newPath = String(nextId?.file_path || "").trim();
+  if (extra && newPath) extra[HUB_LAST_SNAPSHOT_PATH_KEY] = newPath;
+}
+
+export async function requestCheckpointStore(action, snapshot = null, wfMeta = null) {
+  const meta = wfMeta && typeof wfMeta === "object" ? wfMeta : {};
+  const id = {
+    workflow_uid: String(meta.workflow_uid || "").trim(),
+    queuer_id: String(meta.queuer_id || "").trim(),
+    workflow_name: String(meta.workflow_name || "").trim(),
+    name_code: String(meta.name_code || meta.checksum || "").trim(),
+    file_path: String(meta.file_path || "").trim(),
+    workflow_path: normalizeBoundPath(meta.bound_path || meta.workflow_path || ""),
+  };
+  if (!id.workflow_uid || !id.queuer_id) return null;
+  const run = async () => {
+    if (action !== "get") await ensureVersionKnown(id);
+    const result = await postSnapshot(HUB_CKPT_ENDPOINT, {
+      action,
+      ...identityMeta(id),
+      ...(action !== "get" ? { expected_version: expectedSnapshotVersion(id) } : {}),
+      ...(meta.members ? { members: normalizeMembers(meta.members) } : {}),
+      ...(action === "save" && snapshot ? { checkpoint: snapshot } : {}),
+    });
+    if (action === "get") {
+      if (!result.ok) return null;
+      rememberSnapshotVersion(id, result.data?.version ?? result.data?.doc?.version ?? 0);
+      const ckpt = checkpointCompatView(result.data?.checkpoint || result.data?.doc?.checkpoint);
+      if (!ckpt) return null;
+      return {
+        ...ckpt,
+        sections: result.data?.doc?.sections || {},
+        members: result.data?.doc?.members || ckpt.members,
+        version: result.data?.version ?? result.data?.doc?.version ?? 0,
+      };
+    }
+    if (!handleWriteResult(id, result)) return null;
+    const ckpt = checkpointCompatView(result.data?.checkpoint);
+    return ckpt
+      ? { ...ckpt, sections: result.data?.doc?.sections || {}, version: result.data?.version }
+      : { checkpoint: null, version: result.data?.version };
+  };
+  return action === "get" ? run() : _snapshotWriteQueue.enqueue(run);
+}
+
+export async function loadCheckpointSnapshot({ node = null, explicitUid = "" } = {}) {
+  if (!node?.graph || !canReadSnapshotForNode(node)) return null;
+  await waitForSnapshotIdentity(node);
+  if (identityPending(node)) return null;
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  const explicit = sanitizeUidSegment(explicitUid || "", "");
+  if (explicit && explicit !== id.workflow_uid) return null;
+  if (!id.workflow_uid || !id.queuer_id) return null;
+  const context = captureIdentityContext(node.graph, node);
+  const ckpt = await requestCheckpointStore("get", null, identityMeta(id));
+  if (!validateIdentityContext(node.graph, context, node)) return null;
+  if (!ckpt || !String(ckpt.checkpoint_id || "").trim()) return null;
+  return {
+    ...ckpt,
+    workflow_uid: id.workflow_uid,
+    queuer_id: id.queuer_id,
+    queuer_uid: id.queuer_id,
+    name_code: id.name_code,
+    checksum: id.name_code,
+    file_name: id.file_name,
+    file_path: id.file_path,
+    workflow_path: id.workflow_path || "",
+    workflow_name: id.workflow_name || "",
+    is_saved: id.is_saved,
+  };
+}
+
+export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  if (!canQueuerWriteSnapshot(queuerNode) || isWorkflowGraphSwitching(queuerNode)) return null;
+  await ensureSnapshotAdoption(queuerNode);
+  if (computeMembers(queuerNode.graph, queuerNode).memberNodeUids.size === 0) return null;
+  const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: true });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return null;
+  const prevSnapPath = peekPreviousSnapshotPath(queuerNode, id);
+  const checkpoint = buildV2Checkpoint(snapshot, queuerNode);
+  if (!checkpoint) return null;
+  const context = captureIdentityContext(queuerNode.graph, queuerNode);
+  const persisted = await requestCheckpointStore("save", checkpoint, {
+    ...identityMeta(id),
+    members: checkpoint.members,
+  });
+  if (!validateIdentityContext(queuerNode.graph, context, queuerNode)) return null;
+  if (!persisted || !persisted.checkpoint_id) return null;
+  // A saved checkpoint is meaningful content, so the deleted-file guard lifts.
+  _deletedSnapshotGuard.clear(snapshotVersionKey(id));
+  commitSnapshotPath(queuerNode, id);
+  if (prevSnapPath) {
+    await _snapshotWriteQueue.enqueue(() => deletePreviousBoundSnapshotFile(prevSnapPath, id));
+  }
+  return {
+    ...persisted,
+    workflow_uid: id.workflow_uid,
+    queuer_id: id.queuer_id,
+    queuer_uid: id.queuer_id,
+    name_code: id.name_code,
+    checksum: id.name_code,
+    file_name: id.file_name,
+    file_path: id.file_path,
+    workflow_path: id.workflow_path,
+    workflow_name: id.workflow_name,
+    is_saved: id.is_saved,
+  };
+}
+
+// Clears only the frozen checkpoint; live sections stay.
+export async function clearCheckpointSnapshot(queuerNode = null, { explicit = true } = {}) {
+  if (!explicit || !canQueuerWriteSnapshot(queuerNode)) return false;
+  if (isWorkflowGraphSwitching(queuerNode)) return false;
+  await ensureSnapshotAdoption(queuerNode);
+  const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return false;
+  // Clearing an already deleted file would recreate it, so it is a no-op success.
+  if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return true;
+  const result = await requestCheckpointStore("clear", null, {
+    ...identityMeta(id),
+    members: membersPayload(queuerNode),
+  });
+  _fullSnapshotMemoryCache.delete(`${id.workflow_uid}:${id.queuer_id}`);
+  return result !== null;
+}
+
+// Deletes the snapshot file bound to this workflow, keeping node identity intact.
+export async function deleteWorkflowSnapshotFile(queuerNode = null, { force = false } = {}) {
+  if (
+    !queuerNode ||
+    !isQueuerNodeInstance(queuerNode) ||
+    queuerNode._iseqRejectedDuplicate ||
+    queuerNode._iseqBlockedDuplicate
+  ) {
+    return false;
+  }
+  if (!force && (_pageUnloadingFlag || queuerNode._iseqPageUnloading || isWorkflowGraphSwitching(queuerNode))) {
+    return false;
+  }
+  await ensureSnapshotAdoption(queuerNode);
+  const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return false;
+  return _snapshotWriteQueue.enqueue(async () => {
+    const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+      action: "delete_file",
+      // Whole-identity deletion also removes name-code orphans from workflow renames.
+      delete_all_identity_files: true,
+      ...identityMeta(id),
+    });
+    if (!result.ok) return false;
+    // Only a confirmed deletion arms the guard against empty-write recreation.
+    _deletedSnapshotGuard.markDeleted(snapshotVersionKey(id));
+    _snapshotVersions.delete(snapshotVersionKey(id));
+    _fullSnapshotMemoryCache.delete(`${id.workflow_uid}:${id.queuer_id}`);
+    purgeStorageKeysByPrefix(HUB_FULL_SNAPSHOT_CACHE_PREFIX);
+    return true;
+  });
+}
+
+// Exact scoped cache deletion; identity is workflowUid plus viewerUids, never paths.
+export async function clearViewerCacheEndpoint({ workflowUid = "", viewerUids = [] } = {}) {
+  const cleanUid = String(workflowUid || "").trim();
+  const cleanViewers = [...new Set((viewerUids || []).map((v) => String(v || "").trim()).filter(Boolean))];
+  if (!cleanUid || cleanViewers.length === 0) {
+    return { ok: false, removed: 0, error: "Missing cache scope identity; nothing was deleted." };
+  }
+  const data = await cacheClear({ workflow_uid: cleanUid, viewer_uids: cleanViewers });
+  return { ...data, ok: Boolean(data?.ok), removed: Number(data?.removed || 0) };
+}
+
+// Upload deletion is identity-scoped only; failure is toasted, never silent.
+export function notifyUploadCleanupFailure(result = {}, summary = "ImageSeq Loader uploads") {
+  const detail = uploadCleanupFailureDetail(result);
+  if (app?.extensionManager?.toast?.add) {
+    app.extensionManager.toast.add({ severity: "warn", summary, detail, life: 6000 });
+  } else {
+    console.warn(`[${summary}] ${detail}`);
+  }
+  return detail;
+}
+
+export async function clearLoaderUploadScopeEndpoint({
+  workflowUid = "",
+  loaderUid = "",
+  summary = "ImageSeq Loader uploads",
+} = {}) {
+  const workflow = String(workflowUid || "").trim();
+  const loader = String(loaderUid || "").trim();
+  if (!workflow || !loader) {
+    const result = {
+      ok: false,
+      deleted: 0,
+      failed: [],
+      error: "Upload cleanup needs workflow and Loader identity; nothing was deleted.",
+    };
+    notifyUploadCleanupFailure(result, summary);
+    return result;
+  }
+  const data = await deleteUploadScope({ workflow_uid: workflow, node_uid: loader });
+  const result = {
+    ...data,
+    ok: Boolean(data?.ok) && !(Array.isArray(data?.failed) && data.failed.length > 0),
+    deleted: Number(data?.deleted || 0),
+  };
+  if (!result.ok) notifyUploadCleanupFailure(result, summary);
+  return result;
+}
+
+export async function getViewerCacheStats() {
+  return cacheStats();
+}
+
+export async function clearAllViewerCacheEndpoint() {
+  const data = await cacheClear({ scope: "all", confirm: true });
+  return { ...data, ok: Boolean(data?.ok), removed: Number(data?.removed || 0) };
+}
+
+export async function syncViewerCacheRefs({ workflowUid = "", viewerUid = "", referenced = [], flagged = [], member = null } = {}) {
+  if (!workflowUid || !viewerUid) return false;
+  return cacheRefs({
+    workflow_uid: workflowUid,
+    viewer_uid: viewerUid,
+    referenced,
+    flagged,
+    ...(typeof member === "boolean" ? { member } : {}),
+  });
+}
+
+export async function readSnapshotSectionState(node, section, nodeKey = "", _opts = {}) {
+  if (!section || !node?.graph) return null;
+  await waitForSnapshotIdentity(node);
+  if (identityPending(node)) return null;
+  const sec = String(section || "").trim().toLowerCase();
+  if (!canReadSnapshotForNode(node, sec)) return null;
+  if (sec !== HUB_SECTIONS.QUEUER && nodeRole(node) === sec && !isMemberNode(node)) return null;
+  const id = resolveWorkflowIdentity(node, { createIfMissing: false });
+  if (!id.workflow_uid || !id.queuer_id) return null;
+  // The node's current UID wins; a key captured before adoption is stale.
+  const uid = readNodeUid(node, sec) || normalizeSectionStateKey(sec, nodeKey);
+  if (!uid) return null;
+  const context = captureIdentityContext(node.graph, node);
+  const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+    action: "get",
+    section: sec,
+    node_key: uid,
+    ...identityMeta(id),
+  });
+  if (!validateIdentityContext(node.graph, context, node)) return null;
+  if (!result.ok) return null;
+  rememberSnapshotVersion(id, result.data?.version ?? 0);
+  const state = result.data?.state;
+  return state && typeof state === "object" ? { ...state, node_uid: uid } : null;
+}
+
+function snapshotWriteAllowed(activeQueuer, section, targetNode) {
+  if (!activeQueuer?.graph) return false;
+  if (targetNode && targetNode.graph !== activeQueuer.graph) return false;
+  const members = computeMembers(activeQueuer.graph, activeQueuer);
+  return canWriteSnapshotSection(members, section, activeQueuer, targetNode);
+}
+
+export async function writeSnapshotSectionState(
+  queuerNode,
+  section,
+  nodeKey = "",
+  statePayload = {},
+  targetNode = null,
+) {
+  if (!section || !statePayload || typeof statePayload !== "object") return false;
+  const activeQueuer =
+    queuerNode && isQueuerNodeInstance(queuerNode)
+      ? queuerNode
+      : findActiveQueuerNode(targetNode || queuerNode);
+  if (!canQueuerWriteSnapshot(activeQueuer)) return false;
+  if (isWorkflowGraphSwitching(activeQueuer || targetNode)) return false;
+  await ensureSnapshotAdoption(activeQueuer);
+  const sec = String(section || "").trim().toLowerCase();
+  const effectiveTarget = targetNode || activeQueuer;
+  if (!snapshotWriteAllowed(activeQueuer, sec, effectiveTarget)) return false;
+  const id = resolveWorkflowIdentity(activeQueuer, { createIfMissing: true });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer)) return false;
+  // The target node's current UID wins over a pre-adoption key.
+  const uid = readNodeUid(effectiveTarget, sec) || normalizeSectionStateKey(sec, nodeKey);
+  if (!uid) return false;
+  // Empty state is a legal write; clearing must reach disk.
+  const state = Object.keys(statePayload).length === 0
+    ? { ...emptySection(sec), node_uid: uid }
+    : normalizeSectionPayload(sec, statePayload, effectiveTarget, uid);
+  const prevSnapPath = peekPreviousSnapshotPath(activeQueuer, id);
+  const context = captureIdentityContext(activeQueuer.graph, activeQueuer);
+  return _snapshotWriteQueue.enqueue(async () => {
+    // The guard is read at execution time so writes queued behind a deletion stay deleted.
+    if (_deletedSnapshotGuard.suppressesEmptyWrite(snapshotVersionKey(id), sec, state)) {
+      return true;
+    }
+    await ensureVersionKnown(id);
+    const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+      action: "save",
+      section: sec,
+      node_key: uid,
+      ...identityMeta(id),
+      expected_version: expectedSnapshotVersion(id),
+      members: membersPayload(activeQueuer),
+      state,
+    });
+    if (!validateIdentityContext(activeQueuer.graph, context, activeQueuer)) return false;
+    if (!handleWriteResult(id, result)) return false;
+    // Meaningful content recreates the file on purpose, so the guard lifts.
+    _deletedSnapshotGuard.clear(snapshotVersionKey(id));
+    commitSnapshotPath(activeQueuer, id);
+    if (prevSnapPath) await deletePreviousBoundSnapshotFile(prevSnapPath, id);
+    return true;
+  });
+}
+
+// --- Per-Section Read/Write Convenience Helpers ---
+
+export function readLoaderSectionState(node, nodeKey = "", opts = {}) {
+  return readSnapshotSectionState(node, HUB_SECTIONS.LOADER, nodeKey, opts);
+}
+
+export function writeLoaderSectionState(queuerNode, nodeKey = "", payload = {}, targetNode = null) {
+  return writeSnapshotSectionState(queuerNode, HUB_SECTIONS.LOADER, nodeKey, payload, targetNode);
+}
+
+export function readQueuerSectionState(node, nodeKey = "", opts = {}) {
+  return readSnapshotSectionState(node, HUB_SECTIONS.QUEUER, nodeKey, opts);
+}
+
+export function writeQueuerSectionState(queuerNode, nodeKey = "", payload = {}, targetNode = null) {
+  return writeSnapshotSectionState(
+    queuerNode,
+    HUB_SECTIONS.QUEUER,
+    nodeKey,
+    payload,
+    targetNode || queuerNode,
+  );
+}
+
+export function readTimerSectionState(node, nodeKey = "", opts = {}) {
+  return readSnapshotSectionState(node, HUB_SECTIONS.TIMER, nodeKey, opts);
+}
+
+export function writeTimerSectionState(queuerNode, nodeKey = "", payload = {}, targetNode = null) {
+  return writeSnapshotSectionState(queuerNode, HUB_SECTIONS.TIMER, nodeKey, payload, targetNode);
+}
+
+export function readViewerSectionState(node, nodeKey = "", opts = {}) {
+  return readSnapshotSectionState(node, HUB_SECTIONS.VIEWER, nodeKey, opts);
+}
+
+export function writeViewerSectionState(queuerNode, nodeKey = "", payload = {}, targetNode = null) {
+  return writeSnapshotSectionState(queuerNode, HUB_SECTIONS.VIEWER, nodeKey, payload, targetNode);
+}
+
+export function readSaverSectionState(node, nodeKey = "", opts = {}) {
+  return readSnapshotSectionState(node, HUB_SECTIONS.SAVER, nodeKey, opts);
+}
+
+export function writeSaverSectionState(queuerNode, nodeKey = "", payload = {}, targetNode = null) {
+  return writeSnapshotSectionState(queuerNode, HUB_SECTIONS.SAVER, nodeKey, payload, targetNode);
+}
+
+// --- Section Cleanup & Checkpoint Extraction ---
+
+export async function clearSnapshotSectionState(
+  queuerNode,
+  section,
+  nodeKey = "",
+  { clearAll = false } = {},
+) {
+  if (!section) return false;
+  const activeQueuer =
+    queuerNode && isQueuerNodeInstance(queuerNode)
+      ? queuerNode
+      : findActiveQueuerNode(queuerNode);
+  if (!canQueuerWriteSnapshot(activeQueuer)) return false;
+  if (isWorkflowGraphSwitching(activeQueuer)) return false;
+  await ensureSnapshotAdoption(activeQueuer);
+  const sec = String(section || "").trim().toLowerCase();
+  const id = resolveWorkflowIdentity(activeQueuer, { createIfMissing: false });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer)) return false;
+  if (!clearAll && nodeKey) {
+    // Clearing one member writes its empty section so the clear lands on disk.
+    let uid = normalizeSectionStateKey(sec, nodeKey);
+    if (!uid) return false;
+    let target = (activeQueuer.graph?._nodes || []).find((n) => readNodeUid(n) === uid) || null;
+    if (!target) {
+      // A pre-adoption key resolves to the sole current member of that role.
+      const members = computeMembers(activeQueuer.graph, activeQueuer);
+      const roleNodes = {
+        loader: members.loaderNodes, viewer: members.viewerNodes,
+        saver: members.saverNodes, timer: members.timerNodes,
+      }[sec] || [];
+      if (roleNodes.length === 1) {
+        target = roleNodes[0];
+        uid = readNodeUid(target, sec) || uid;
+      }
+    }
+    if (target) return writeSnapshotSectionState(activeQueuer, sec, uid, {}, target);
+    return _snapshotWriteQueue.enqueue(async () => {
+      if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return true;
+      await ensureVersionKnown(id);
+      const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+        action: "save",
+        section: sec,
+        node_key: uid,
+        ...identityMeta(id),
+        expected_version: expectedSnapshotVersion(id),
+        members: membersPayload(activeQueuer),
+        state: { ...emptySection(sec), node_uid: uid },
+      });
+      return handleWriteResult(id, result);
+    });
+  }
+  return _snapshotWriteQueue.enqueue(async () => {
+    if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return true;
+    await ensureVersionKnown(id);
+    const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+      action: "clear",
+      section: sec,
+      node_key: "",
+      clear_section: true,
+      ...identityMeta(id),
+      expected_version: expectedSnapshotVersion(id),
+      members: membersPayload(activeQueuer),
+    });
+    return handleWriteResult(id, result);
+  });
+}
+
+export async function clearNodeSnapshotKeys(queuerNode, section = "saver", keys = []) {
+  const sec = String(section || "").trim().toLowerCase();
+  const uids = [...new Set((Array.isArray(keys) ? keys : [])
+    .map((k) => normalizeSectionStateKey(sec, k))
+    .filter(Boolean))];
+  if (!sec || uids.length === 0) return false;
+  let ok = false;
+  for (const uid of uids) {
+    ok = (await clearSnapshotSectionState(queuerNode, sec, uid)) || ok;
+  }
+  return ok;
+}
+
+export async function cleanupRemovedNodeSnapshot(queuerNode, targetNode, section = "", _extraKeys = []) {
+  if (!targetNode || !section) return false;
+  if (isWorkflowGraphSwitching(targetNode) && !targetNode._iseqExplicitUserRemove) return false;
+  const activeQueuer = queuerNode || findActiveQueuerNode(targetNode);
+  if (!canQueuerWriteSnapshot(activeQueuer)) return false;
+  const uid = readNodeUid(targetNode);
+  if (!uid) return false;
+  return clearSnapshotSectionState(activeQueuer, section, uid);
+}
+
+export function extractNodeSectionFromCheckpoint(ckpt, sectionName, _nodeId = null, nodeKey = "") {
+  if (!ckpt || typeof ckpt !== "object" || !sectionName) return null;
+  const sec = String(sectionName).trim().toLowerCase();
+  const uid = normalizeSectionStateKey(sec, nodeKey);
+  if (sec === HUB_SECTIONS.QUEUER) return ckpt.queuer || null;
+  if (!uid) return null;
+  const frozen = readCheckpointEntry(normalizeCheckpoint(ckpt), sec, uid);
+  if (frozen) return entryWithUid(uid, frozen);
+  const listName = { loader: "loaders", viewer: "viewers", saver: "savers", timer: "timers" }[sec];
+  const list = ckpt[sec]?.[listName];
+  if (Array.isArray(list)) {
+    const hit = list.find((item) => item && canonicalNodeUid(item.node_uid || item.nodeUid, sec) === uid);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export async function loadNodeCheckpointState(node, sectionName, explicitUid = "", nodeKey = "") {
+  const ckpt = await loadCheckpointSnapshot({ node, explicitUid });
+  if (!ckpt || typeof ckpt !== "object") return null;
+  const uid = nodeKey || readNodeUid(node);
+  return {
+    checkpoint: ckpt,
+    entry: extractNodeSectionFromCheckpoint(ckpt, sectionName, node?.id ?? null, uid),
+  };
+}
+

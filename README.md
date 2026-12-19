@@ -1,12 +1,15 @@
 # 🎞️ ComfyUI ImageSequencer
 
-![Version](https://img.shields.io/badge/version-1.0.0--rc-blue)
+![Version](https://img.shields.io/badge/version-1.0.2-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
 ![Platform](https://img.shields.io/badge/platform-web%20%2F%20canvas-lightgrey)
-![Status](https://img.shields.io/badge/status-release%20candidate-yellow)
 
-A modular batch image sequence toolkit for ComfyUI. **ComfyUI ImageSequencer** brings together five dedicated nodes—**Loader**, **Queuer**, **Viewer**, **Timer**, and **Saver**—so you can scan, step through, inspect, time, and save image sequences smoothly within a single workflow.
+A modular batch image sequence toolkit for ComfyUI. **ComfyUI ImageSequencer** brings together five dedicated nodes—**Loader**, **Queuer**, **Viewer**, **Timer**, and **Saver**—so you can scan, step through, inspect, time, and save image sequences smoothly within a single workflow, with checkpoint resume for long batches (50–100+ images).
+
+## ⭐ Headline Feature: Checkpoint Resume for Long Batches
+
+Running 50–100+ images and something interrupts the batch — a crash, a refresh, closing the tab, or pressing Interrupt to retune parameters? **You never start over.** ImageSequencer continuously persists member state to a workflow snapshot, so **F5 refresh, reopening the workflow, and switching between workflow tabs all recover the last completed frame**. Press 💾 after an Interrupt (or natural completion) to freeze a checkpoint, then 🚩 loads it back — **repeatably, until Reset** — and **Queue all resumes at `index + 1`**, never re-running the checkpoint frame. Reopening a workflow with a saved checkpoint resumes directly, no extra click. If the member Loader was cleared once, 🚩 automatically reloads its matching *pending* sequence before resuming; if the source folder moved or the list changed, tiered sequence matching verifies the list first (identical resumes, moved folder asks and keeps the original output label, changed list warns, different count is refused) so a checkpoint can never silently resume against the wrong images.
 
 ## 📌 Where to Find It
 
@@ -16,7 +19,9 @@ Right-click on the ComfyUI canvas → **`image/sequencer`**, or search for **`Im
 
 ## 📦 Installation
 
-> **Note:** This toolkit relies strictly on native web standard components and ComfyUI API events. No external Python dependencies or `requirements.txt` are required.
+> **Dependencies:** `aiohttp` and `Pillow` (declared in `pyproject.toml`; both normally ship with ComfyUI). `torch` and `numpy` come with ComfyUI itself. No `requirements.txt` step is needed.
+>
+> **Compatibility:** Developed and tested on ComfyUI 0.46–0.49, in both the legacy canvas and Nodes 2.0 (Vue) renderers; node panels stretch with the node height in both.
 
 ### Method 1: Via ComfyUI-Manager (Recommended)
 1. Open ComfyUI and click on **Manager** in the menu.
@@ -39,127 +44,80 @@ Right-click on the ComfyUI canvas → **`image/sequencer`**, or search for **`Im
 
 ## 🧠 Architecture & How It Works
 
-ComfyUI ImageSequencer separates sequence metadata/scheduling from heavy tensor processing and uses a lightweight event bus (`iseq:queue-start`, `iseq:queue-tick`, `iseq:queue-stopping`, `iseq:queue-end`, `iseq:queue-interrupt`) alongside ComfyUI's native execution lifecycle:
+### Member vs generic nodes
 
-* **Sequence-First, On-Demand Loading:** `ImageSeq Loader` scans directories or isolates dragged/uploaded files into a structured sequence (`SEQUENCE` JSON by default, with optional `IMAGE` output via `output_method` when image dimensions are consistent) rather than loading every image into memory up front.
+One workflow holds at most one **Queuer**, the control centre. The other four nodes work in two modes, decided purely by wiring:
 
-* **Three-Slot Alignment & Sequential Driver:** `ImageSeq Queuer` aligns up to three sequence/image slots to the longest slot (`MAX_TOTAL`), wraps shorter slots automatically, applies optional sizing (`SizePolicy`), and advances `index` step-by-step across `Queue all` runs with checkpoint persistence (`💾` / `🚩`, anchored at `0%` when saved before running), `Hold last` / `Hold next`, and mismatch protection.
+* **Member node** — actually wired to the Queuer (Loader into a slot; Viewer/Saver reachable from Queuer outputs, possibly through third-party nodes; Timer wired from `MAX_TOTAL`). Members are managed by the Queuer: their state lives in the workflow snapshot, follows checkpoint save/load, and is cleared by Queuer Reset.
+* **Generic node** — not wired to the Queuer (or no Queuer in the workflow). It behaves as a standard ComfyUI node: no snapshot state, no checkpoint participation, untouched by Reset. A Viewer on a third-party output, a standalone Timer, and a plain Saver all work this way.
 
-* **Decoupled Observability & Dual-Tab Feedback:** `ImageSeq Viewer` provides filmstrip navigation, A/B comparison (`Wipe` / `Toggle`), review flags (`Keep` / `Rework` / `Reject`), `Follow` / `Locked` states, and a hover tooltip combining full path, resolution, and file size; `ImageSeq Timer` tracks `ETA`, `COMPUTE`, and `TOTAL` across both queue-driven and standalone runs; `ImageSeq Saver` writes files under `output` with template tokens and updates live `Image` / `Status` tabs while passing `IMAGE` through.
+Multiple Loaders, Viewers, Timers, and Savers can coexist; each member keeps independent state. Workflows are fully isolated from each other—saved or unsaved, copied or renamed—so switching tabs mid-batch never cross-contaminates state, caches, or uploads.
 
-* **Shared Panel Shell & Persistence:** Custom DOM panels (`createNodeUIDOMBox`) and local/backend state stores keep UI controls responsive while isolating per-node state.
+### Checkpoint resume
+
+State is written continuously to `snapshots/ss_<workflowUid>_<queuerUid>_<nameCode>.json`, so refresh, reopen, and even a crash recover the last completed frame. Interrupt a run (or let it finish), press 💾 to freeze a checkpoint, then 🚩 loads it back—repeatably—until Reset. Reopening with a saved checkpoint shows its frame and **Queue all** resumes directly at `index + 1` (no 🚩 click needed); reopening after an interrupt with no saved checkpoint keeps the interrupted frame on display, but **Queue all** starts from the head. `index = N` means frame N is done; resume continues at `N + 1`. Saving is refused while running, in Hold, or after manual stepping. If the source folder moved, a tiered match asks and resumes keeping the original output folder label; a changed list warns; a different count is refused. Loader **Clear** is two-stage: first click marks the sequence *pending* (full list in the snapshot, Reload available, uploaded files kept), second click removes it and deletes that Loader's scoped upload folder; referenced source folders are never deleted. Queuer Reset never clears a loaded or pending Loader sequence and never deletes Saver output images; when Reset deletes a proven-empty snapshot it also cleans member Loaders' residual scoped uploads.
+
+### Scheduling
+
+Queuer aligns up to three sequence/image slots: total is the longest slot automatically, shorter slots **wrap** around, and a wired `max_total` acts only as an optional maximum (shown as `(max)`; unconnected shows `(auto)`). **Hold** is a single switch locking the current frame so you can press ComfyUI Queue repeatedly to tune parameters on one image without advancing progress. `delay_sec` is a cooling pause between `Queue all` frames only. Execution is tracked by claimed prompt ids, so manual prompts and other workflows never advance or interrupt a run, and Stop only removes this run's own pending prompts.
+
+### Files, material roots, and cache
+
+Loader reads real local paths **in place** whenever the browser exposes them; uploads are the fallback and land in `input/iseq/<workflowUid>/<nodeUid>/<source folder>/`, never shared between workflows. Server browsing is limited to configurable **material roots** (ComfyUI directory by default; add your asset folders explicitly when prompted—loading a workflow never grants a root). Viewer caches only images with no readable source file, as bounded display copies under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion and quota eviction that protects flagged and checkpoint frames; evicted frames show placeholders, not broken images.
 
 ## ✨ Key Features
 
-* 📂 **ImageSeq Loader**: Scan folders, browse directories, or drag-and-drop images into isolated upload batches, with natural sorting, subfolder recursion, file-type filtering, `@` path composition, and `output_method` (`SEQUENCE` default or `IMAGE` with resolution consistency checks).
+* ⭐ **Checkpoint resume (Queuer + snapshot):** Interrupt, refresh (F5), reopen, or switch workflows mid-batch and resume at `index + 1` from a repeatable single checkpoint (💾 save / 🚩 load, until Reset), with pending-sequence auto-reload and tiered sequence-match verification — built for 50–100+ image batches.
 
-* 🎛️ **ImageSeq Queuer**: Three-slot equal-priority sequence driver (`1`–`3`) featuring interactive progress scrubbing, step controls (`‹ Prev` / `Next ›`), `Queue all` / `Stop`, `Hold last` / `Hold next`, checkpoint save/restore (`💾` / `🚩`), and optional max-side sizing.
-
-* 🖼️ **ImageSeq Viewer**: Built-in preview stage with `image_a` / `image_b` A/B comparison (`Wipe` & `Toggle`), bottom filmstrip with review flags (`Keep` / `Rework` / `Reject`), `Follow` / `Locked` view modes, and combined path/resolution/size hover tooltips.
-
-* ⏱️ **ImageSeq Timer**: Crisp 7-segment LED readout with `ETA`, `COMPUTE`, and `TOTAL` modes, selectable LED colors, and live progress indicators for both queued and standalone runs.
-
-* 💾 **ImageSeq Saver**: Flexible batch saving with path prefixes, suffixes, filename templates, date overrides, format/quality controls, workflow embedding, conflict modes (`unique` / `overwrite` / `skip`), live parameter-to-panel preview, and customizable display fields.
+* 📂 **ImageSeq Loader**: Scan, browse, native-pick, select, or drag-and-drop folders/files with natural sorting, subfolder recursion, and file-type filtering. `output_method` `sequence` (default) or `image`; wiring the wrong output blocks the run with a clear error instead of a black placeholder.
+* 🎛️ **ImageSeq Queuer**: Three-slot driver with wrap, automatic total with optional maximum, progress scrubbing, `‹ Prev` / `Next ›`, `Queue all` / `Stop`, single-switch **Hold**, checkpoint save/load (`💾` / `🚩`), Rescan calibration, and optional max-side sizing.
+* 🖼️ **ImageSeq Viewer**: A/B comparison (`Wipe` left A / right B, `Toggle` starts on A), batch frames expanded into the filmstrip, review flags (`Keep` / `Rework` / `Reject`, pure record-keeping), `Follow` / `Locked`, scoped cache with three-tier manual clearing.
+* ⏱️ **ImageSeq Timer**: 7-segment LED `ETA` / `COMPUTE` / `TOTAL`. COMPUTE counts only real prompt execution, TOTAL is wall clock including queueing, ETA shows `--:--:--` before the first frame and counts down inside frames. Member Timers cannot be hand-reset; generic Timers time only their own prompt (`[1/1]`).
+* 💾 **ImageSeq Saver**: Explicit `%source_folder` prefix layer (old workflows get it appended once), auto-incrementing `counter` (0 disables), separate `saved` / `skipped` / `completed` counters, `Image` / `Status` / `History` tabs, live next-path preview, full workflow embedding (PNG; EXIF/XMP for JPG/WebP), and atomic `unique` / `overwrite` / `skip` handling.
 
 ## 🚀 Quick Start
 
-A typical pipeline connects directly from input to output:
+`[Loader] → [Queuer] → [Your Processing Nodes] → [Viewer] → [Saver]`, with `Timer` wired from Queuer `MAX_TOTAL` and Queuer `INDEX` wired to Saver `index`. Viewer has no `step` input: its frame step is assigned internally (Queuer run state for members, an internal counter for generic use), and `image_path` passes through to the next node.
 
-`[Loader] → [Queuer] → [Your Processing Nodes] → [Viewer] → [Saver]`
-
-*(Place **`Timer`** in your workflow whenever you want live timing and progress feedback—whether driven by `Queuer` or running a standalone img2img/batch graph.)*
-
-1. **Load your sequence (`ImageSeq Loader`)**: Pick a folder or drag files/folders onto the node. Adjust `include_subdirs`, `file_types`, `sort_order`, or `output_method`, and use `Rescan` or `Clear` whenever needed.
-
-2. **Drive steps (`ImageSeq Queuer`)**: Wire `SEQUENCE` and/or image inputs into slots `1`–`3`. Step manually with `‹ Prev` / `Next ›`, scrub the progress bar during active runs, hold a frame with `Hold last` / `Hold next`, pin a checkpoint (`💾` / `🚩`) for long batches, or run with `Queue all` / `Stop`.
-
-3. **Inspect results (`ImageSeq Viewer`)**: Connect `image_a`, `image_b`, and `image_path` to review sequence frames, flag candidates on the filmstrip, hover for full path/resolution/size details, or compare before-and-after results in A/B mode.
-
-4. **Save cleanly (`ImageSeq Saver`)**: Connect `images`, `image_path`, and `index`, configure your path prefix, filename template, format, quality, and overwrite policy, and inspect the `Image` and `Status` tabs as files are saved.
+1. **Load** a folder or files in Loader (in-place reading preferred; add a material root when asked).
+2. **Drive** with Queuer `Queue all`; interrupt, save a checkpoint, reload it, and resume where you left off.
+3. **Inspect** frames and A/B comparisons in Viewer; flag keepers.
+4. **Save** with Saver templates; check the History tab for every record.
 
 ## 📋 Nodes & Detailed Guides
 
 ### 1. ImageSeq Loader
-
-Scans local directories or handles file/folder picking and drag-and-drop uploads with natural sorting, file-type filters, optional subdirectory recursion, and `@` path support, outputting `SEQUENCE` (default), `TOTAL`, `DIRECTORY`, and optional `IMAGE`.
-
-* 📖 Detailed Guides: [English User Guide](docs/imageseq_loader_user_guide_en.md) · [中文使用指南](docs/imageseq_loader_user_guide_cn.md)
+Sequence scanning and file-list generation; outputs `SEQUENCE`, `TOTAL`, `DIRECTORY`, and optional `IMAGE`.
+* 📖 [English User Guide](docs/imageseq_loader_user_guide_en.md) | [中文使用指南](docs/imageseq_loader_user_guide_cn.md)
 
 ### 2. ImageSeq Queuer
-
-Three-slot sequence scheduler and multi-reference loader (`sequence_1..3` and fallback image inputs) with modulo wrapping, optional `SizePolicy` scaling/cropping, `Queue all` / `Stop`, `Hold last` / `Hold next`, progress scrubbing, and persistent checkpoints (`💾` / `🚩`).
-
-* 📖 Detailed Guides: [English User Guide](docs/imageseq_queuer_user_guide_en.md) · [中文使用指南](docs/imageseq_queuer_user_guide_cn.md)
+Three-slot scheduler and per-frame reader; checkpoint and Hold control centre.
+* 📖 [English User Guide](docs/imageseq_queuer_user_guide_en.md) | [中文使用指南](docs/imageseq_queuer_user_guide_cn.md)
 
 ### 3. ImageSeq Viewer
-
-Output preview and inspection node passing through `IMAGE` and `IMAGE_PATH`, featuring a centered stage, horizontal filmstrip with `K` / `RW` / `X` review flags, `Follow` / `Locked` tracking, combined path/resolution/size hover tooltips, and `Off` / `Wipe` / `Toggle` A/B comparison when both `image_a` and `image_b` are connected.
-
-* 📖 Detailed Guides: [English User Guide](docs/imageseq_viewer_user_guide_en.md) · [中文使用指南](docs/imageseq_viewer_user_guide_cn.md)
+Preview stage and filmstrip with A/B comparison, flags, and scoped display cache.
+* 📖 [English User Guide](docs/imageseq_viewer_user_guide_en.md) | [中文使用指南](docs/imageseq_viewer_user_guide_cn.md)
 
 ### 4. ImageSeq Timer
-
-7-segment LED execution timer with `ETA`, `COMPUTE`, and `TOTAL` modes, five LED colors, click/double-click interactions, and `total_images` progress tracking that works both with `ImageSeq Queuer` and standalone/general img2img workflows.
-
-* 📖 Detailed Guides: [English User Guide](docs/imageseq_timer_user_guide_en.md) · [中文使用指南](docs/imageseq_timer_user_guide_cn.md)
+LED batch timer with true-execution COMPUTE, wall-clock TOTAL, and counting-down ETA.
+* 📖 [English User Guide](docs/imageseq_timer_user_guide_en.md) | [中文使用指南](docs/imageseq_timer_user_guide_cn.md)
 
 ### 5. ImageSeq Saver
+Templated batch saving with counters, history, and workflow embedding.
+* 📖 [English User Guide](docs/imageseq_saver_user_guide_en.md) | [中文使用指南](docs/imageseq_saver_user_guide_cn.md)
 
-Batch image saver writing to ComfyUI's `output` directory using `%filename`, `%suffix`, `%index`, `%date`, `%time`, and `%counter` / `%counter<N>` tokens, supporting `original` / `png` / `jpg` / `webp`, `unique` / `overwrite` / `skip`, `IMAGE` pass-through, and customizable `Image` / `Status` tabs.
-
-* 📖 Detailed Guides: [English User Guide](docs/imageseq_saver_user_guide_en.md) · [中文使用指南](docs/imageseq_saver_user_guide_cn.md)
+Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## 🔌 Compatibility & Workflow Notes
 
-* **Within ComfyUI ImageSequencer:** `Loader` → `Queuer` → `Saver` / `Viewer` / `Timer` share sequence metadata, path tracking, sizing policies, and queue lifecycle events for end-to-end batch automation.
-
-* **With Standard Img2Img & Third-Party Nodes:** All image and primitive ports use standard ComfyUI types (`IMAGE`, `STRING`, `INT`), allowing standalone use of `Viewer` (A/B preview), `Saver` (templated saving), and `Timer` (standalone or batch timing) in general workflows.
+* Ports use standard ComfyUI types (`IMAGE`, `STRING`, `INT`) except `SEQUENCE`, which is a JSON schema string consumed by Queuer.
+* Sharing a workflow file shares no file lists and no snapshot; the receiver re-loads the sequence. Copying a workflow file or Save As starts a fresh identity without inheriting the checkpoint; renaming keeps identity and checkpoint.
+* Old workflows, snapshots, and caches migrate read-only where identity matches exactly; legacy `input/iseq/n<id>` upload sequences load with a warning and are never moved or deleted automatically.
+* **Security note:** `/iseq/list` and `/iseq/browse` only serve configured material roots and can be disabled entirely; `/iseq/image` and `/iseq/thumb` only serve registered sources and owned cache scopes. Still, treat any ComfyUI instance exposed beyond localhost (`--listen`, reverse proxy) as trusted-network only.
 
 ## ⚙️ Customizing Saver Display Fields
 
-`ImageSeq Saver` automatically creates and maintains `config/saver_infofields.json` per node when needed without overwriting your manual edits afterward.
-
-* Toggle visible fields using `true` / `false` (or `//` comments) in `config/saver_infofields.json`, with `quality` and `save_workflow` enabled by default alongside core file and batch status fields.
-
-* Changing parameter controls updates previewable values in the node panel right away, and right-clicking the node → **Refresh Info Fields Config** reloads updated field visibility settings immediately without re-running the workflow.
-
-## 📋 Changelog
-
-### 1.0.0-rc (Public Release Candidate)
-
-* **Checkpoint Start Alignment & Refined Tooltips**: Fixed `Queuer` checkpoint start position so saving at `[ 0 / N ]` before running places the checkpoint triangle at `0%` (far left), streamlined progress-bar and checkpoint tooltips, and cleaned up slot summary formatting.
-
-* **Viewer Combined Metadata Tooltip**: Enhanced `ImageSeq Viewer` hover tooltips (`title`) to display `path  |  resolution  |  size` together for quick inspection of truncated filenames.
-
-* **Loader Output Mode & Path Composition**: Documented `output_method` (`SEQUENCE` default vs. `IMAGE` output with resolution consistency warnings) and `@` path syntax support alongside updated node user guides.
-
-* **Architecture Refactoring & Clean Re-Code**: Reorganized the codebase into modular backend scanning/sorting/sizing layers (`ImageScanner`, `ImageSorter`, `ImageValidator`, `ImageLoader`, `ImageTransformer`, `SizePolicy`) and decoupled frontend state engines (`ViewerPlaylistEngine`, `SaverStateEngine`, `ComputeClock` / `TotalClock` / `EtaClock` / `ProgressEngine` / `RunLifecycleEngine`) with a shared `createNodeUIDOMBox` panel shell.
-
-* **Queuer Scheduling, Checkpoints & Sizing Policy**: Added persistent checkpoints (`💾` / `🚩` synced to local storage and `config/queuer_checkpoints.json`) with sequence-mismatch protection, `Hold last` / `Hold next` inspection locks, live progress-bar scrubbing during runs, and `SizePolicy` proportional max-side scaling (`allow_upscale=false` by default) plus non-proportional crop/pad support.
-
-* **Viewer A/B Inspection & Review Flags**: Added `Off` / `Wipe` (draggable split handle & percentage) / `Toggle` A/B comparison for `image_a` and `image_b`, `Follow` / `Locked` tracking with `New frame ↓` jump indicator, filmstrip scrolling, and `Keep` (`K`) / `Rework` (`RW`) / `Reject` (`X`) review flags.
-
-* **Timer Lifecycle & ETA Smoothing**: Added `FINALIZING` tail-step handling for downstream nodes, checkpoint-aware step/ETA tracking, click/double-click controls on the 7-segment display, and compatibility with both `Queuer`-driven runs and standalone/general workflows.
-
-* **Saver Template Engine & Configurable Info Tabs**: Added `%filename`, `%suffix`, `%index`, `%date`, `%time`, and `%counter` / `%counter<N>` template rendering, `unique` / `overwrite` / `skip` collision policies, `IMAGE` pass-through, and customizable `Image` / `Status` tabs backed by `config/saver_infofields.json` with comment preservation and live widget sync.
-
-### 0.2.5-beta
-
-* **Saver Live Sync & Field Config**: Added real-time panel updates when adjusting saver parameters, expanded available image/status display fields (with `quality` and `save_workflow` enabled by default), and added right-click **Refresh Info Fields Config** for instant config reloading.
-
-* **Unified Node Panels & Sizing**: Refined shared upper/lower panel layout and sizing behavior across nodes for cleaner visual consistency.
-
-* **Queuer & Loader Polish**: Streamlined multi-slot queuing controls, progress scrubbing, and folder/file selection interactions.
-
-### 0.2.2-beta
-
-* Integrated `Loader`, `Queuer`, `Saver`, and `Viewer` into an end-to-end sequence workflow.
-
-* Added LED `Timer` display modes (`ETA`, `COMPUTE`, `TOTAL`) and subfolder-aware saving with filename templates.
-
-### 0.1.0-beta
-
-* Initial sequence loading, natural sorting, previewing, and core backend/frontend scaffolding.
+Display-field configuration is **per Saver node** and travels with the workflow (right-click the node to choose Status fields). `config/saver_infofields.json` only holds the `saver:default` template copied into new Saver nodes; update it explicitly via **Save as global default** in the node menu.
 
 ## 📄 License
 

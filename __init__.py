@@ -1,68 +1,110 @@
-"""ComfyUI-ImageSequencer package entry point."""
+# __init__.py
+# Package entry point for ComfyUI-ImageSequencer nodes, web assets, and HTTP routes.
+# @layer backend
+# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 7 isolated node registration and routes retry
 
 from __future__ import annotations
 
+import importlib
 import logging
-
-from .nodes.loader import (
-    NODE_CLASS_MAPPINGS as LOADER_CLASS_MAPPINGS,
-    NODE_DISPLAY_NAME_MAPPINGS as LOADER_DISPLAY_MAPPINGS,
-)
-from .nodes.queuer import (
-    NODE_CLASS_MAPPINGS as QUEUER_CLASS_MAPPINGS,
-    NODE_DISPLAY_NAME_MAPPINGS as QUEUER_DISPLAY_MAPPINGS,
-)
-from .nodes.saver import (
-    NODE_CLASS_MAPPINGS as SAVER_CLASS_MAPPINGS,
-    NODE_DISPLAY_NAME_MAPPINGS as SAVER_DISPLAY_MAPPINGS,
-)
-from .nodes.timer import (
-    NODE_CLASS_MAPPINGS as TIMER_CLASS_MAPPINGS,
-    NODE_DISPLAY_NAME_MAPPINGS as TIMER_DISPLAY_MAPPINGS,
-)
-from .nodes.viewer import (
-    NODE_CLASS_MAPPINGS as VIEWER_CLASS_MAPPINGS,
-    NODE_DISPLAY_NAME_MAPPINGS as VIEWER_DISPLAY_MAPPINGS,
-)
+import threading
+import time
 
 logger = logging.getLogger("ComfyUI-ImageSequencer")
 
-# --- Node Mappings ---
+# --- Node Registration (isolated per node) ---
+
+_NODE_MODULES = ("loader", "queuer", "viewer", "timer", "saver")
 
 NODE_CLASS_MAPPINGS: dict = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict = {}
 
-for _class_map, _display_map in (
-    (LOADER_CLASS_MAPPINGS, LOADER_DISPLAY_MAPPINGS),
-    (QUEUER_CLASS_MAPPINGS, QUEUER_DISPLAY_MAPPINGS),
-    (VIEWER_CLASS_MAPPINGS, VIEWER_DISPLAY_MAPPINGS),
-    (TIMER_CLASS_MAPPINGS, TIMER_DISPLAY_MAPPINGS),
-    (SAVER_CLASS_MAPPINGS, SAVER_DISPLAY_MAPPINGS),
-):
-    NODE_CLASS_MAPPINGS.update(_class_map)
-    NODE_DISPLAY_NAME_MAPPINGS.update(_display_map)
 
-del _class_map, _display_map
+def _load_node_mappings(importer=importlib.import_module):
+    """Load each node module alone so one failure cannot block the others."""
+    class_mappings: dict = {}
+    display_mappings: dict = {}
+    failed: list[str] = []
+    for name in _NODE_MODULES:
+        try:
+            module = importer(f".nodes.{name}", __package__)
+            class_mappings.update(module.NODE_CLASS_MAPPINGS)
+            display_mappings.update(module.NODE_DISPLAY_NAME_MAPPINGS)
+        except Exception:
+            failed.append(name)
+            logger.exception(
+                "[ImageSequencer] Node module %r failed to load; "
+                "the remaining nodes stay available.",
+                name,
+            )
+    return class_mappings, display_mappings, failed
+
+
+NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, _FAILED_NODE_MODULES = (
+    _load_node_mappings()
+)
 
 # --- Web & Server Registration ---
 
 WEB_DIRECTORY = "web"
 
-try:
-    from server import PromptServer
+_routes_lock = threading.Lock()
+_routes_registered = False
 
-    if getattr(PromptServer, "instance", None) is not None:
-        from . import routes  # noqa: F401
 
+def _try_register_routes() -> bool:
+    """Import routes once PromptServer exists; return True when settled."""
+    global _routes_registered
+    with _routes_lock:
+        if _routes_registered:
+            return True
+        try:
+            from server import PromptServer
+        except ImportError:
+            logger.debug(
+                "[ImageSequencer] ComfyUI server module not available during import."
+            )
+            return True
+        if getattr(PromptServer, "instance", None) is None:
+            return False
+        try:
+            from . import routes  # noqa: F401
+        except Exception:
+            logger.exception(
+                "[ImageSequencer] HTTP routes failed to register; "
+                "nodes loaded but /iseq/* endpoints are unavailable."
+            )
+            _routes_registered = True
+            return True
+        _routes_registered = True
         logger.debug("[ImageSequencer] HTTP routes registered.")
-    else:
-        logger.warning(
-            "[ImageSequencer] PromptServer.instance is not ready; HTTP routes were not registered."
-        )
-except ImportError:
-    logger.debug("[ImageSequencer] ComfyUI server module not available during import.")
-except Exception as exc:
-    logger.warning("[ImageSequencer] Failed to register HTTP routes: %s", exc)
+        return True
+
+
+def _register_routes_with_retry(timeout_sec: float = 30.0, interval_sec: float = 0.5):
+    deadline = time.monotonic() + timeout_sec
+    while not _try_register_routes():
+        if time.monotonic() >= deadline:
+            logger.error(
+                "[ImageSequencer] PromptServer.instance never became ready; "
+                "HTTP routes were not registered and /iseq/* endpoints are unavailable. "
+                "Restart ComfyUI; if this persists, report the startup log."
+            )
+            return False
+        time.sleep(interval_sec)
+    return True
+
+
+if not _try_register_routes():
+    logger.warning(
+        "[ImageSequencer] PromptServer.instance is not ready yet; "
+        "retrying HTTP route registration in the background."
+    )
+    threading.Thread(
+        target=_register_routes_with_retry,
+        name="iseq-routes-retry",
+        daemon=True,
+    ).start()
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",

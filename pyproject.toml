@@ -1,9 +1,10 @@
 [project]
 
-dependencies = ["aiohttp"]
+# torch and numpy come with ComfyUI itself; only these two are declared here.
+dependencies = ["aiohttp", "Pillow"]
 name = "comfyui-imagesequencer"
 description = "A modular image sequence toolkit for ComfyUI with five nodes to scan, schedule, preview, time, and save batch images."
-version = "1.0.0"
+version = "1.0.2"
 license = "MIT"
 
 [project.urls]
@@ -16,5 +17,21 @@ Documentation = "https://github.com/hermankwan/ComfyUI-ImageSequencer/tree/main/
 PublisherId = "hermankwan"
 DisplayName = "ComfyUI-ImageSequencer"
 Icon = "https://avatars.githubusercontent.com/u/138355060?s=64&v=4"
-includes = ["modules", "nodes", "web", "utils", "assets", "workflows"]
-# "requires-comfyui" = ">=0.3.0"  # ComfyUI version compatibility
+# Every runtime file must ship, routes.py included; snapshots/config/cache
+# directories are created at runtime and never packaged with content.
+includes = [
+    "__init__.py",
+    "routes.py",
+    "modules",
+    "nodes",
+    "web",
+    "utils",
+    "assets",
+    "docs",
+    "example_workflows",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+]
+# Tested on ComfyUI 0.46-0.49 (legacy and Nodes 2.0); no hard floor declared.
+# "requires-comfyui" = ">=0.46.0"

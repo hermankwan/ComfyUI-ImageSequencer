@@ -1,19 +1,56 @@
 // web/js/nodes/loader_ui.js
-// View and UI layer for ImageSeqLoader.
+// Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
+// @layer ui
+// @version v1.0.2.20261218.14 | @date 2026-12-18 | Loader hint wording finalized by Herman
 
-import { createNodeUIDOMBox } from "../core/dombox.js";
+import {
+  createNodeUIDOMBox,
+  INITIAL_NODE_WIDTH,
+  LOADER_DROPZONE_EMPTY_TEXT,
+  LOADER_QUEUER_INITIAL_HEIGHT,
+} from "../core/dombox.js";
 
-const INITIAL_NODE_W = 360;
-const INITIAL_NODE_H = 520;
+const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
+const INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT;
+
+// Browse menu labels in click-handler order: files, folder, native, server.
+export const LOADER_BROWSE_MENU_LABELS = Object.freeze([
+  "Select files...",
+  "Select folder...",
+  "Select native folder...",
+  "Select server folder...",
+]);
 const DEFAULT_BROWSE_DIR = "";
 const MONO_FONT =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
-const RESOLUTION_MISMATCH_TEXT =
-  "Resolution mismatch detected. Use SEQUENCE instead or resize before loading.";
+const RESOLUTION_MISMATCH_TEXT = "Resolution mismatch: use SEQUENCE or resize first.";
 
-// --- UI Builders & Helpers ---
+// Terse one-line hints; detail lives in the user guide.
+const LOADER_HINT_SEGMENTS = [
+  [
+    { bold: "SEQUENCE" },
+    ": file list | ",
+    { bold: "IMAGE" },
+    ": batch tensor, must be same W & H size",
+  ],
+  [
+    { bold: "Select files / folder / Drag & drop" },
+    ": read in place if the path is accessible, else scoped upload",
+  ],
+  [
+    { bold: "Select native" },
+    ": use system picker | ",
+    { bold: "Select server" },
+    ": browse folders in-node",
+  ],
+];
+export const LOADER_HINT_LINES = LOADER_HINT_SEGMENTS.map((segments) =>
+  segments.map((seg) => (typeof seg === "string" ? seg : seg.bold)).join(""),
+);
 
-function createWarningTriangleSVG(size = 10) {
+// --- SVG & Helper Builders ---
+
+function createWarningTriangleSVG(size = 10.5) {
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("width", String(size));
@@ -67,10 +104,7 @@ function createGreenReloadArrowSVG(size = 18) {
   const darkGreen = "#25894a";
 
   const arc = document.createElementNS(svgNS, "path");
-  arc.setAttribute(
-    "d",
-    "M20.2 12.5A8.2 8.2 0 1 1 17.6 6.5",
-  );
+  arc.setAttribute("d", "M20.2 12.5A8.2 8.2 0 1 1 17.6 6.5");
   arc.setAttribute("fill", "none");
   arc.setAttribute("stroke", darkGreen);
   arc.setAttribute("stroke-width", "2.7");
@@ -110,6 +144,13 @@ function createDropdownCaretSVG(size = 14) {
   return svg;
 }
 
+function getIncludeSubfoldersValue(node) {
+  const w = Array.isArray(node?.widgets)
+    ? node.widgets.find((item) => item && item.name === "include_subfolders")
+    : null;
+  return Boolean(w?.value);
+}
+
 // --- Node UI Setup ---
 
 export function setupLoaderUI(nodeType) {
@@ -122,18 +163,22 @@ export function setupLoaderUI(nodeType) {
 
     if (node._iseqLoaderUiInitialized) return r;
     node._iseqLoaderUiInitialized = true;
+    node._iseqLoaderUiDisposed = false;
 
     const dombox = createNodeUIDOMBox(node, {
       widgetName: "iseq_loader_dombox",
       initialWidth: INITIAL_NODE_W,
       initialHeight: INITIAL_NODE_H,
+      initialHeightVue: INITIAL_NODE_H,
+      initialHeightLegacy: INITIAL_NODE_H,
       upperDOM: { visible: true, flex: false },
       lowerDOM: { visible: true, flex: true },
       flushUpper: false,
       flushLower: false,
       sideGap: 10,
       bottomGap: 24,
-      minHeight: 170,
+      // Drop zone and buttons stay visible while hints and warnings scroll below this floor.
+      minHeight: 150,
     });
 
     const { upperDOM, lowerDOM } = dombox;
@@ -159,9 +204,11 @@ export function setupLoaderUI(nodeType) {
       cursor: default;
       background: #1d1d1d;
       color: #888;
+      font-family: ${MONO_FONT};
       min-width: 0;
       display: flex;
       align-items: center;
+      transition: border-color 0.14s ease, background 0.14s ease;
     `;
 
     const upperDOMStatusLabel = document.createElement("div");
@@ -170,11 +217,12 @@ export function setupLoaderUI(nodeType) {
       text-overflow: ellipsis;
       white-space: nowrap;
       color: #4a90d9;
+      font-family: ${MONO_FONT};
       font-size: 12px;
       line-height: 1.4;
       width: 100%;
     `;
-    upperDOMStatusLabel.textContent = "Drag & Drop Folder or Files Here";
+    upperDOMStatusLabel.textContent = LOADER_DROPZONE_EMPTY_TEXT;
     upperDOMDropZone.appendChild(upperDOMStatusLabel);
 
     const upperDOMBtnReloadSeq = document.createElement("button");
@@ -256,15 +304,22 @@ export function setupLoaderUI(nodeType) {
     `;
     upperDOMBrowseArrow.appendChild(createDropdownCaretSVG(14));
 
-    for (const part of [upperDOMBrowseMain, upperDOMBrowseArrow]) {
-      part.addEventListener("pointerenter", () => {
-        part.style.background = "#4a4a4a";
-      });
-      part.addEventListener("pointerleave", () => {
-        part.style.background =
-          part === upperDOMBrowseArrow ? "#3d3d3d" : "transparent";
-      });
-    }
+    const onBrowsePartEnter = (part) => () => {
+      if (!node._iseqLoaderUiDisposed && !part.disabled) part.style.background = "#4a4a4a";
+    };
+    const onBrowsePartLeave = (part, defaultBg) => () => {
+      if (!node._iseqLoaderUiDisposed) part.style.background = defaultBg;
+    };
+
+    const browseMainEnter = onBrowsePartEnter(upperDOMBrowseMain);
+    const browseMainLeave = onBrowsePartLeave(upperDOMBrowseMain, "transparent");
+    const browseArrowEnter = onBrowsePartEnter(upperDOMBrowseArrow);
+    const browseArrowLeave = onBrowsePartLeave(upperDOMBrowseArrow, "#3d3d3d");
+
+    upperDOMBrowseMain.addEventListener("pointerenter", browseMainEnter);
+    upperDOMBrowseMain.addEventListener("pointerleave", browseMainLeave);
+    upperDOMBrowseArrow.addEventListener("pointerenter", browseArrowEnter);
+    upperDOMBrowseArrow.addEventListener("pointerleave", browseArrowLeave);
 
     upperDOMBrowseSplitWrap.append(upperDOMBrowseMain, upperDOMBrowseArrow);
 
@@ -294,10 +349,16 @@ export function setupLoaderUI(nodeType) {
     upperDOMBtnClear.className = "iseq-btn";
     upperDOMBtnClear.style.cssText = actionRowBtnCss;
 
+    const upperDOMBtnAddRoot = document.createElement("button");
+    upperDOMBtnAddRoot.type = "button";
+    upperDOMBtnAddRoot.textContent = "Add root";
+    upperDOMBtnAddRoot.className = "iseq-btn";
+    upperDOMBtnAddRoot.style.cssText = `${actionRowBtnCss} display: none;`;
     upperDOMBtnRow.append(
       upperDOMBrowseSplitWrap,
       upperDOMBtnRescan,
       upperDOMBtnClear,
+      upperDOMBtnAddRoot,
     );
 
     const upperDOMFileInput = document.createElement("input");
@@ -335,10 +396,12 @@ export function setupLoaderUI(nodeType) {
       font-family: inherit;
     `;
 
+    const stopMenuPropagation = (e) => e.stopPropagation();
     for (const ev of ["pointerdown", "mousedown", "click", "dblclick", "wheel"]) {
-      browseMenu.addEventListener(ev, (e) => e.stopPropagation());
+      browseMenu.addEventListener(ev, stopMenuPropagation);
     }
 
+    const menuItemListeners = [];
     const styleMenuButton = (btn) => {
       btn.type = "button";
       btn.style.cssText = `
@@ -352,29 +415,38 @@ export function setupLoaderUI(nodeType) {
         font-family: inherit;
         white-space: nowrap;
       `;
-      btn.addEventListener("pointerenter", () => {
+      const onEnter = () => {
         btn.style.background = "#4d78a8";
         btn.style.color = "#ffffff";
-      });
-      btn.addEventListener("pointerleave", () => {
+      };
+      const onLeave = () => {
         btn.style.background = "transparent";
         btn.style.color = "#e6e6e6";
-      });
+      };
+      btn.addEventListener("pointerenter", onEnter);
+      btn.addEventListener("pointerleave", onLeave);
+      menuItemListeners.push({ btn, onEnter, onLeave });
     };
 
     const btnSelectFiles = document.createElement("button");
-    btnSelectFiles.textContent = "Select Files...";
+    btnSelectFiles.textContent = LOADER_BROWSE_MENU_LABELS[0];
     styleMenuButton(btnSelectFiles);
 
     const btnSelectFolder = document.createElement("button");
-    btnSelectFolder.textContent = "Select Folder...";
+    btnSelectFolder.textContent = LOADER_BROWSE_MENU_LABELS[1];
     styleMenuButton(btnSelectFolder);
 
-    const btnNativeServerFolder = document.createElement("button");
-    btnNativeServerFolder.textContent = "Native / Server Folder...";
-    styleMenuButton(btnNativeServerFolder);
+    const btnNativeFolder = document.createElement("button");
+    btnNativeFolder.textContent = LOADER_BROWSE_MENU_LABELS[2];
+    btnNativeFolder.title = "System folder picker on the server machine.";
+    styleMenuButton(btnNativeFolder);
 
-    browseMenu.append(btnSelectFiles, btnSelectFolder, btnNativeServerFolder);
+    const btnServerFolder = document.createElement("button");
+    btnServerFolder.textContent = LOADER_BROWSE_MENU_LABELS[3];
+    btnServerFolder.title = "Browse server folders inside this node.";
+    styleMenuButton(btnServerFolder);
+
+    browseMenu.append(btnSelectFiles, btnSelectFolder, btnNativeFolder, btnServerFolder);
     document.body.appendChild(browseMenu);
     node._iseqLoaderBrowseMenu = browseMenu;
 
@@ -392,7 +464,7 @@ export function setupLoaderUI(nodeType) {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
-      gap: 6px;
+      gap: 3px;
       flex: 0 0 auto;
       width: 100%;
       min-width: 0;
@@ -443,64 +515,60 @@ export function setupLoaderUI(nodeType) {
       return row;
     };
 
-    const lowerDOMInfoLine0 = buildBulletRow([
-      "Uses ",
-      { bold: "SEQUENCE" },
-      " and no ",
-      { bold: "IMAGE" },
-      " output by default. ",
-      { bold: "IMAGE" },
-      " output must have consistent resolution.",
-    ]);
+    lowerDOMHintWrap.append(...LOADER_HINT_SEGMENTS.map(buildBulletRow));
 
-    const lowerDOMInfoLine1 = buildBulletRow([
-      { bold: "Select Files / Select Folder / Drag & Drop" },
-      " uploads image files to ComfyUI/input/iseq folder. Use ",
-      { bold: "Clear" },
-      " to remove uploaded files.",
-    ]);
+    // Reserved blank zone: warnings appear here without moving the hints.
+    const lowerDOMWarnZone = document.createElement("div");
+    lowerDOMWarnZone.className = "iseq-loader-warn-zone";
+    lowerDOMWarnZone.style.cssText = `
+      flex: 1 1 auto;
+      min-height: 46px;
+      width: 100%;
+      min-width: 0;
+      margin-top: 6px;
+      display: flex;
+      align-items: flex-start;
+      box-sizing: border-box;
+    `;
 
-    const lowerDOMInfoLine2 = buildBulletRow([
-      { bold: "Native / Server Folder" },
-      " picks a local folder or browses server directories without uploading.",
-    ]);
-
-    lowerDOMHintWrap.append(
-      lowerDOMInfoLine0,
-      lowerDOMInfoLine1,
-      lowerDOMInfoLine2,
-    );
-
-    const lowerDOMResolutionMismatchWarning = document.createElement("div");
-    lowerDOMResolutionMismatchWarning.className = "iseq-loader-resolution-mismatch-warning";
-    lowerDOMResolutionMismatchWarning.style.cssText = `
-      display: none;
-      flex: 0 0 auto;
+    const lowerDOMErrorBox = document.createElement("div");
+    lowerDOMErrorBox.className = "iseq-loader-error-box";
+    lowerDOMErrorBox.style.cssText = `
+      display: flex;
+      visibility: hidden;
+      flex: 1 1 auto;
       align-items: flex-start;
       gap: 6px;
-      width: fit-content;
-      max-width: 100%;
-      margin-top: 6px;
-      padding: 5px 8px;
+      width: 100%;
+      max-height: 100%;
+      overflow-y: auto;
+      padding: 4px 7px;
       background: rgba(245, 190, 24, 0.08);
       border-left: 2px solid #e0b238;
-      border-radius: 2px;
       color: #e55365;
       font-family: ${MONO_FONT};
-      font-size: 11.5px;
-      line-height: 1.4;
-      overflow-wrap: break-word;
-      word-break: normal;
+      font-size: 10.5px;
+      line-height: 1.32;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
       box-sizing: border-box;
       pointer-events: none;
     `;
-    const mismatchWarnIcon = createWarningTriangleSVG(10);
-    mismatchWarnIcon.style.marginRight = "0";
-    mismatchWarnIcon.style.marginTop = "2px";
-    const mismatchWarnText = document.createElement("span");
-    mismatchWarnText.textContent = RESOLUTION_MISMATCH_TEXT;
-    lowerDOMResolutionMismatchWarning.append(mismatchWarnIcon, mismatchWarnText);
-    lowerDOMResolutionMismatchWarning.title = RESOLUTION_MISMATCH_TEXT;
+    const errorIcon = document.createElement("span");
+    errorIcon.textContent = "⚠";
+    errorIcon.style.cssText = `
+      flex: 0 0 auto;
+      font-size: 10.5px;
+      line-height: 1.32;
+      color: #f5b921;
+      transform: translateY(0.5px);
+    `;
+    const errorText = document.createElement("span");
+    errorText.style.cssText = `
+      flex: 1 1 auto;
+      min-width: 0;
+    `;
+    lowerDOMErrorBox.append(errorIcon, errorText);
 
     const lowerDOMBrowserDrawer = document.createElement("div");
     lowerDOMBrowserDrawer.style.cssText = `
@@ -516,9 +584,10 @@ export function setupLoaderUI(nodeType) {
       line-height: 1.35;
     `;
 
+    lowerDOMWarnZone.appendChild(lowerDOMErrorBox);
     lowerDOM.append(
       lowerDOMHintWrap,
-      lowerDOMResolutionMismatchWarning,
+      lowerDOMWarnZone,
       lowerDOMBrowserDrawer,
     );
 
@@ -527,31 +596,65 @@ export function setupLoaderUI(nodeType) {
     let lastOnPickDir = null;
 
     const setDrawerActiveState = (active) => {
+      if (node._iseqLoaderUiDisposed) return;
+      const wasActive = drawerActive;
       drawerActive = !!active;
       lowerDOMHintWrap.style.display = drawerActive ? "none" : "flex";
+      lowerDOMWarnZone.style.display = drawerActive ? "none" : "flex";
       if (drawerActive) {
-        lowerDOMResolutionMismatchWarning.style.display = "none";
-      } else if (typeof node._iseqSyncResolutionMismatchWarning === "function") {
-        node._iseqSyncResolutionMismatchWarning();
+        lowerDOMErrorBox.style.visibility = "hidden";
+      } else if (typeof node._iseqSyncDiagnostics === "function") {
+        node._iseqSyncDiagnostics();
       }
       lowerDOMBrowserDrawer.style.display = drawerActive ? "flex" : "none";
+      // Every close path restores the loaded count instead of browsing text.
+      if (wasActive && !drawerActive) node._iseqRestoreLoaderStatus?.();
     };
 
     setDrawerActiveState(false);
 
-    node.setResolutionMismatchWarning = function (mismatch) {
-      lowerDOMResolutionMismatchWarning.style.display =
-        !drawerActive && mismatch ? "flex" : "none";
+    node.setErrorMessage = function (message = "") {
+      if (node._iseqLoaderUiDisposed) return;
+      const cleanMsg = String(message || "").trim();
+      if (!drawerActive && cleanMsg) {
+        lowerDOMErrorBox.style.visibility = "visible";
+        errorText.textContent = cleanMsg;
+        lowerDOMErrorBox.title = cleanMsg;
+      } else {
+        lowerDOMErrorBox.style.visibility = "hidden";
+        errorText.textContent = "";
+        lowerDOMErrorBox.title = "";
+      }
       if (node.graph && typeof node.graph.setDirtyCanvas === "function") {
         node.graph.setDirtyCanvas(true, true);
       }
+    };
+
+    node.setResolutionMismatchWarning = function (mismatch) {
+      node.setErrorMessage(mismatch ? RESOLUTION_MISMATCH_TEXT : "");
     };
 
     node.setBrowserDrawerActive = function (active) {
       setDrawerActiveState(active);
     };
 
+    // Busy state while the system dialog is open; blocks repeat Browse clicks.
+    node.setNativePickBusy = function (busy) {
+      if (node._iseqLoaderUiDisposed) return;
+      const active = !!busy;
+      upperDOMBrowseMain.disabled = active;
+      upperDOMBrowseArrow.disabled = active;
+      upperDOMBrowseMain.textContent = active ? "Picking folder..." : "Browse...";
+      upperDOMBrowseMain.title = active
+        ? "Native folder picker is open on the server machine"
+        : "";
+      upperDOMBrowseSplitWrap.style.opacity = active ? "0.55" : "1";
+      upperDOMBrowseSplitWrap.style.cursor = active ? "wait" : "";
+      if (active) closeMenu();
+    };
+
     node.setReloadAvailable = function (available, titleText = "") {
+      if (node._iseqLoaderUiDisposed) return;
       const enabled = !!available;
       upperDOMBtnReloadSeq.disabled = !enabled;
       upperDOMBtnReloadSeq.style.pointerEvents = enabled ? "auto" : "none";
@@ -568,11 +671,33 @@ export function setupLoaderUI(nodeType) {
 
     node.setReloadAvailable(false);
 
+    // The Add root button only renders the logic offer and forwards the click.
+    node.setAddRootAvailable = function (dir = "") {
+      if (node._iseqLoaderUiDisposed) return;
+      const cleanDir = String(dir || "");
+      upperDOMBtnAddRoot.style.display = cleanDir ? "" : "none";
+      upperDOMBtnAddRoot.title = cleanDir
+        ? `Add as material root and retry: ${cleanDir}`
+        : "";
+    };
+    const onAddRootClick = (e) => {
+      e.stopPropagation();
+      node.onAddMaterialRootClicked?.();
+    };
+    upperDOMBtnAddRoot.addEventListener("click", onAddRootClick);
+
     const closeMenu = () => {
       browseMenu.style.display = "none";
     };
 
-    upperDOMBtnReloadSeq.addEventListener("click", (e) => {
+    const onWindowScrollCloseMenu = (e) => {
+      if (browseMenu.style.display !== "flex") return;
+      if (e?.target && browseMenu.contains(e.target)) return;
+      closeMenu();
+    };
+
+    const onReloadClick = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       closeMenu();
       setDrawerActiveState(false);
@@ -580,9 +705,11 @@ export function setupLoaderUI(nodeType) {
       if (typeof node.onReloadSequenceClicked === "function") {
         node.onReloadSequenceClicked();
       }
-    });
+    };
+    upperDOMBtnReloadSeq.addEventListener("click", onReloadClick);
 
     const openMenuAt = (anchorEl) => {
+      if (node._iseqLoaderUiDisposed) return;
       const targetRect = anchorEl
         ? anchorEl.getBoundingClientRect()
         : upperDOMBrowseSplitWrap.getBoundingClientRect();
@@ -601,6 +728,7 @@ export function setupLoaderUI(nodeType) {
     };
 
     const toggleMenuFrom = (e, anchorEl) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       if (browseMenu.style.display === "flex") {
         closeMenu();
@@ -609,96 +737,139 @@ export function setupLoaderUI(nodeType) {
       }
     };
 
-    upperDOMBrowseMain.addEventListener("click", (e) =>
-      toggleMenuFrom(e, upperDOMBrowseSplitWrap),
-    );
-    upperDOMBrowseArrow.addEventListener("click", (e) =>
-      toggleMenuFrom(e, upperDOMBrowseSplitWrap),
-    );
+    const onBrowseMainClick = (e) => toggleMenuFrom(e, upperDOMBrowseSplitWrap);
+    const onBrowseArrowClick = (e) => toggleMenuFrom(e, upperDOMBrowseSplitWrap);
+
+    upperDOMBrowseMain.addEventListener("click", onBrowseMainClick);
+    upperDOMBrowseArrow.addEventListener("click", onBrowseArrowClick);
     document.addEventListener("click", closeMenu);
+    window.addEventListener("resize", closeMenu);
+    window.addEventListener("scroll", onWindowScrollCloseMenu, true);
     node._iseqCloseLoaderMenu = closeMenu;
 
-    btnSelectFiles.addEventListener("click", (e) => {
+    const onSelectFilesClick = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       closeMenu();
       setDrawerActiveState(false);
       upperDOMFileInput.click();
-    });
+    };
 
-    btnSelectFolder.addEventListener("click", (e) => {
+    const onSelectFolderClick = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       closeMenu();
       setDrawerActiveState(false);
       upperDOMDirInput.click();
-    });
+    };
 
-    btnNativeServerFolder.addEventListener("click", async (e) => {
+    const onNativeFolderClick = async (e) => {
+      if (node._iseqLoaderUiDisposed || upperDOMBrowseMain.disabled) return;
       e.stopPropagation();
       closeMenu();
-      if (typeof node.onAutoFolderPickClicked === "function") {
-        await node.onAutoFolderPickClicked(DEFAULT_BROWSE_DIR);
+      if (typeof node.onNativeFolderPickClicked === "function") {
+        await node.onNativeFolderPickClicked(DEFAULT_BROWSE_DIR);
       } else if (typeof node.onBrowseServerClicked === "function") {
+        // Logic layer missing: still never leave the click without feedback.
         setDrawerActiveState(true);
         await node.onBrowseServerClicked(DEFAULT_BROWSE_DIR);
       }
-    });
+    };
 
-    upperDOMBtnRescan.addEventListener("click", (e) => {
+    const onServerFolderClick = async (e) => {
+      if (node._iseqLoaderUiDisposed) return;
+      e.stopPropagation();
+      closeMenu();
+      setDrawerActiveState(true);
+      if (typeof node.onBrowseServerClicked === "function") {
+        await node.onBrowseServerClicked(DEFAULT_BROWSE_DIR);
+      }
+    };
+
+    btnSelectFiles.addEventListener("click", onSelectFilesClick);
+    btnSelectFolder.addEventListener("click", onSelectFolderClick);
+    btnNativeFolder.addEventListener("click", onNativeFolderClick);
+    btnServerFolder.addEventListener("click", onServerFolderClick);
+
+    const onRescanClick = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       closeMenu();
       if (typeof node.onRescanClicked === "function") {
         node.onRescanClicked();
       }
-    });
+    };
 
-    upperDOMBtnClear.addEventListener("click", (e) => {
+    const onClearClick = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.stopPropagation();
       closeMenu();
       setDrawerActiveState(false);
       if (typeof node.onClearClicked === "function") {
         node.onClearClicked();
       }
-    });
+    };
 
-    upperDOMFileInput.addEventListener("change", (e) => {
+    upperDOMBtnRescan.addEventListener("click", onRescanClick);
+    upperDOMBtnClear.addEventListener("click", onClearClick);
+
+    const onFileInputChange = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       const files = Array.from(e.target?.files || []);
       e.target.value = "";
       setDrawerActiveState(false);
       if (files.length > 0 && typeof node.onFilesSelected === "function") {
         node.onFilesSelected(files, { isFolderSelection: false });
       }
-    });
+    };
 
-    upperDOMDirInput.addEventListener("change", (e) => {
-      const files = Array.from(e.target?.files || []);
+    const onDirInputChange = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
+      const rawFiles = Array.from(e.target?.files || []);
       e.target.value = "";
       setDrawerActiveState(false);
-      if (files.length > 0 && typeof node.onFilesSelected === "function") {
-        node.onFilesSelected(files, { isFolderSelection: true });
-      }
-    });
+      if (rawFiles.length === 0 || typeof node.onFilesSelected !== "function") return;
+      node.onFilesSelected(rawFiles, { isFolderSelection: true });
+    };
 
-    upperDOMDropZone.addEventListener("dragover", (e) => {
+    upperDOMFileInput.addEventListener("change", onFileInputChange);
+    upperDOMDirInput.addEventListener("change", onDirInputChange);
+
+    const onDragOver = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
+      e.stopPropagation();
       upperDOMDropZone.style.borderColor = "#4a90d9";
-    });
+      upperDOMDropZone.style.background = "#222933";
+    };
 
-    upperDOMDropZone.addEventListener("dragleave", (e) => {
+    const onDragLeave = (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
+      e.stopPropagation();
       upperDOMDropZone.style.borderColor = "#555";
-    });
+      upperDOMDropZone.style.background = "#1d1d1d";
+    };
 
-    upperDOMDropZone.addEventListener("drop", async (e) => {
+    const onDrop = async (e) => {
+      if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
+      e.stopPropagation();
       upperDOMDropZone.style.borderColor = "#555";
+      upperDOMDropZone.style.background = "#1d1d1d";
       closeMenu();
       setDrawerActiveState(false);
       if (typeof node.onItemsDropped === "function") {
-        await node.onItemsDropped(e.dataTransfer?.items || null);
+        await node.onItemsDropped(e.dataTransfer || null);
       }
-    });
+    };
+
+    upperDOMDropZone.addEventListener("dragover", onDragOver);
+    upperDOMDropZone.addEventListener("dragleave", onDragLeave);
+    upperDOMDropZone.addEventListener("drop", onDrop);
 
     node.openServerBrowser = function (browseData, onPickDir) {
+      if (node._iseqLoaderUiDisposed) return;
       lastBrowseData = browseData || null;
       lastOnPickDir = typeof onPickDir === "function" ? onPickDir : null;
 
@@ -727,7 +898,7 @@ export function setupLoaderUI(nodeType) {
       `;
 
       const triggerJump = async () => {
-        if (!drawerActive) return;
+        if (!drawerActive || node._iseqLoaderUiDisposed) return;
         const target = String(pathInput.value || "").trim();
         if (typeof node.onBrowseServerClicked === "function") {
           await node.onBrowseServerClicked(target);
@@ -768,11 +939,12 @@ export function setupLoaderUI(nodeType) {
       btnUseHere.style.cssText = `${actionBtnCss} background: #2d5a88; color: #fff; border: none;`;
       btnUseHere.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (!drawerActive) return;
+        if (!drawerActive || node._iseqLoaderUiDisposed) return;
         const chosen = String(pathInput.value || lastBrowseData?.dir || "").trim();
+        const pickCb = lastOnPickDir;
         setDrawerActiveState(false);
-        if (chosen && lastOnPickDir) {
-          await lastOnPickDir(chosen);
+        if (chosen && pickCb) {
+          await pickCb(chosen);
         }
       });
 
@@ -802,9 +974,7 @@ export function setupLoaderUI(nodeType) {
         scrollbar-width: thin;
         scrollbar-color: #555 #181818;
       `;
-      listArea.addEventListener("wheel", (ev) => {
-        ev.stopPropagation();
-      });
+      // No local wheel stopper here so dombox boundary release can resume canvas zoom.
 
       const dirRowCss = `
         flex: 0 0 auto;
@@ -825,7 +995,7 @@ export function setupLoaderUI(nodeType) {
         upBtn.style.cssText = `${dirRowCss} background: #262626; color: #bbb; border: 1px solid #3c3c3c;`;
         upBtn.addEventListener("click", async (ev) => {
           ev.stopPropagation();
-          if (!drawerActive) return;
+          if (!drawerActive || node._iseqLoaderUiDisposed) return;
           if (typeof node.onBrowseServerClicked === "function") {
             await node.onBrowseServerClicked(lastBrowseData.parent);
           }
@@ -850,7 +1020,7 @@ export function setupLoaderUI(nodeType) {
         });
         rowBtn.addEventListener("click", async (ev) => {
           ev.stopPropagation();
-          if (!drawerActive) return;
+          if (!drawerActive || node._iseqLoaderUiDisposed) return;
           if (typeof node.onBrowseServerClicked === "function") {
             await node.onBrowseServerClicked(d.path);
           }
@@ -869,19 +1039,21 @@ export function setupLoaderUI(nodeType) {
         overflow: hidden;
         text-overflow: ellipsis;
       `;
-      countHint.textContent = `Subfolders: ${dirs.length} · Images in current folder: ${lastBrowseData?.total ?? 0}`;
+      const subFlagText = getIncludeSubfoldersValue(node) ? "ON" : "OFF";
+      countHint.textContent = `Images: ${lastBrowseData?.total ?? 0} | Subfolders: ${dirs.length} | include_subfolders: ${subFlagText}`;
       lowerDOMBrowserDrawer.appendChild(countHint);
     };
 
     node.updateStatus = function (text, tone = "info", title = "") {
-      const displayText = text || "No folder or files selected";
+      if (node._iseqLoaderUiDisposed) return;
+      const displayText = text || LOADER_DROPZONE_EMPTY_TEXT;
       upperDOMStatusLabel.title = title || "";
 
       if (tone === "error") {
         upperDOMStatusLabel.style.color = "#e57373";
         const cleanMsg = String(displayText).replace(/^⚠️\s*/, "");
         upperDOMStatusLabel.replaceChildren(
-          createWarningTriangleSVG(10),
+          createWarningTriangleSVG(10.5),
           document.createTextNode(cleanMsg),
         );
         return;
@@ -895,14 +1067,54 @@ export function setupLoaderUI(nodeType) {
       }
     };
 
+    node._iseqLoaderUiCleanup = () => {
+      node._iseqLoaderUiDisposed = true;
+      drawerActive = false;
+      lastBrowseData = null;
+      lastOnPickDir = null;
+      closeMenu();
+      upperDOMBtnReloadSeq.removeEventListener("click", onReloadClick);
+      upperDOMBrowseMain.removeEventListener("pointerenter", browseMainEnter);
+      upperDOMBrowseMain.removeEventListener("pointerleave", browseMainLeave);
+      upperDOMBrowseArrow.removeEventListener("pointerenter", browseArrowEnter);
+      upperDOMBrowseArrow.removeEventListener("pointerleave", browseArrowLeave);
+      upperDOMBrowseMain.removeEventListener("click", onBrowseMainClick);
+      upperDOMBrowseArrow.removeEventListener("click", onBrowseArrowClick);
+      btnSelectFiles.removeEventListener("click", onSelectFilesClick);
+      btnSelectFolder.removeEventListener("click", onSelectFolderClick);
+      btnNativeFolder.removeEventListener("click", onNativeFolderClick);
+      btnServerFolder.removeEventListener("click", onServerFolderClick);
+      upperDOMBtnRescan.removeEventListener("click", onRescanClick);
+      upperDOMBtnClear.removeEventListener("click", onClearClick);
+      upperDOMBtnAddRoot.removeEventListener("click", onAddRootClick);
+      upperDOMFileInput.removeEventListener("change", onFileInputChange);
+      upperDOMDirInput.removeEventListener("change", onDirInputChange);
+      upperDOMDropZone.removeEventListener("dragover", onDragOver);
+      upperDOMDropZone.removeEventListener("dragleave", onDragLeave);
+      upperDOMDropZone.removeEventListener("drop", onDrop);
+      document.removeEventListener("click", closeMenu);
+      window.removeEventListener("resize", closeMenu);
+      window.removeEventListener("scroll", onWindowScrollCloseMenu, true);
+      for (const ev of ["pointerdown", "mousedown", "click", "dblclick", "wheel"]) {
+        browseMenu.removeEventListener(ev, stopMenuPropagation);
+      }
+      for (const item of menuItemListeners) {
+        item.btn.removeEventListener("pointerenter", item.onEnter);
+        item.btn.removeEventListener("pointerleave", item.onLeave);
+      }
+      menuItemListeners.length = 0;
+    };
+
     return r;
   };
 
   nodeType.prototype.onRemoved = function () {
-    if (this._iseqCloseLoaderMenu) {
-      document.removeEventListener("click", this._iseqCloseLoaderMenu);
-      this._iseqCloseLoaderMenu = null;
+    this._iseqLoaderUiDisposed = true;
+    if (typeof this._iseqLoaderUiCleanup === "function") {
+      this._iseqLoaderUiCleanup();
+      this._iseqLoaderUiCleanup = null;
     }
+    this._iseqCloseLoaderMenu = null;
     if (this._iseqLoaderBrowseMenu && this._iseqLoaderBrowseMenu.parentNode) {
       this._iseqLoaderBrowseMenu.parentNode.removeChild(this._iseqLoaderBrowseMenu);
       this._iseqLoaderBrowseMenu = null;

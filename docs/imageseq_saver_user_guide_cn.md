@@ -1,47 +1,32 @@
-# ImageSeq Viewer 使用指南（中文版）
+# ImageSeq Saver 使用指南（中文版）
 
-## 1. 节点定位与核心功能
-**ImageSeq Viewer**（节点名 `ImageSeq Viewer`，分类 `image/sequencer`）是 **ComfyUI-ImageSequencer** 的序列预览与 A/B 对比检查节点。它可在批量执行或单步浏览时实时展示图像序列、缩略图胶片条、帧标记状态以及 A/B 图像对比视图，并在底部状态栏与悬停提示中呈现文件名、分辨率、文件大小与完整路径。
+## 1. 节点定位
 
----
+**ImageSeq Saver**（节点名 `ImageSeq Saver`，分类 `image/sequencer`）把输入图片按模板目录与文件名保存到 ComfyUI 的 `output` 目录，并透传 `IMAGE` 与最后保存路径。与 `ImageSeq Queuer` 确实连线（可经第三方节点）时它是**成员节点**：计数与历史进入工作流快照、配合断点续跑；未连线时是**通用节点**，即标准保存节点，历史只活在内存。
 
-## 2. 界面、槽位与参数详解
+## 2. 输入与参数
 
-### 2.1 输入槽位（Inputs）
-* **image_a（`IMAGE`）：** 主预览/基准图像输入，通常连接自 `ImageSeq Queuer` 的 `IMAGE_1` 或其他上游图像节点。
-* **image_b（`IMAGE`）：** 对比图像输入（如处理前后或另一路参考图），当 `image_a` 与 `image_b` 同时连接时可启用 A/B 对比模式。
-* **image_path（`STRING`）：** 当前图像对应的文件路径信息，用于提取文件名、目录路径及辅助元数据展示。
+* **images（`IMAGE`）：** 待保存图片；batch 中每张都会保存并记录。
+* **image_path（`STRING`）：** 当前帧源路径，供 `%filename`、`%source_folder` 与 `original` 格式判定。
+* **index（`INT`）：** 当前步数，通常接 Queuer `INDEX`；供 `%index` 与历史步号。
+* **counter（`INT`，默认 1）：** 每保存一张自动递增，成员节点随快照持久化，断点续跑不重号；设 `0` 禁用。外部连线输入时以输入为准且不回写。
+* **prefix（`STRING`，默认 `images/%date/%source_folder`）：** `output` 下的子目录模板，不会暗中追加任何层：`%source_folder` 是显式最后一层，可移动可删除。旧工作流首次打开时一次性自动补入 `%source_folder` 以保持输出路径不变，之后删改不再补。展开后不得写出 `output` 之外。
+* **suffix（`STRING`，默认 `_generated`）** 与 **filename_template（`STRING`，默认 `%filename%suffix`）：** 文件名模板，不产生子目录；非法字符替换为 `_`，不静默删除。
+* **date_override（`STRING`，默认 `%date`）：** `%date` / `%time` 的展开值。
+* **format（`original` / `png` / `jpg` / `webp`）：** `original` 沿用源扩展名（png/jpg/jpeg/webp），否则 png；**quality** 只作用于 JPG/WebP。
+* **save_workflow（`BOOLEAN`，默认关）：** PNG 嵌入完整 workflow 与 prompt；JPG 写 EXIF UserComment，WebP 写 EXIF+XMP。元数据超限会明确报错，不静默丢弃。
+* **overwrite_mode（`unique` / `overwrite` / `skip`）：** `unique` 原子追加 `_1`、`_2`…；`overwrite` 原子覆盖；`skip` 不写文件，但该帧仍计入 completed 并以 skipped 记录。Hold 重跑默认覆盖同名，调参不堆副本。
 
-### 2.2 输出槽位（Outputs）
-* **IMAGE（`IMAGE`）：** 当前预览/对比输出图像张量。
-* **IMAGE_PATH（`STRING`）：** 当前图像对应的路径字符串。
+模板变量：`%filename`、`%suffix`、`%index`、`%date`、`%time`、`%counter`、`%counter<N>`（补零到 N 位）、`%source_folder`。断点续跑时 `%source_folder` 取断点冻结的源标签，素材目录搬移不分裂输出。`filename_template` 正下方 `Example:` 一行小字实时预览下一保存路径，悬停可看完整路径与变量说明。
 
-### 2.3 自定义交互面板与按钮说明
-* **预览舞台区（Stage）：**
-  * **单图与 A/B 对比模式：** 支持在 `Off`、划动对比（`Wipe`）与点击切换对比（`Toggle`）之间循环切换；`Wipe` 模式下可拖动中央分割线与百分比手柄（如 `50%`）调整分界位置。
-  * **舞台左右翻页按钮（`‹` / `›`）：** 鼠标悬停舞台时在左右两侧显示，点击可切换上一张或下一张已加载帧。
-  * **新帧提示浮标（`New frame ↓`）：** 当用户开启跟进锁定（`Locked`）浏览历史帧且有新帧到达时在右上角显示，点击可立即跳回最新帧并解除锁定。
-* **缩略图胶片条（Filmstrip）：**
-  * 横向展示已收集的帧缩略图（支持鼠标滚轮横向滚动与左右翻页按钮 `‹` / `›`），高亮当前选中帧并显示帧标记角标。
-* **底部信息栏与操作按钮：**
-  * **信息文本与悬停提示：** 底部单行显示 `文件名 | 宽 x 高 pixels | 文件大小`；当文件名较长发生截断时，鼠标悬停即可通过 `title` 提示查看完整路径、分辨率与文件大小。
-  * **A/B 切换按钮（`A/B: Off / Wipe / Toggle`）：** 需同时连接 `image_a` 与 `image_b` 后启用。
-  * **Flag 按钮：** 循环切换当前帧的标记状态（如无标记、保留 `Keep`、返工 `Rework`、拒收 `Reject`），并在缩略图右上角显示对应角标。
-  * **Follow / Locked 按钮：** 默认为 `Follow`（自动跟随最新到达的帧）；手动切图或点击切换为 `Locked` 后锁定当前浏览位置，便于仔细检查。
+## 3. 面板标签页
 
----
+* **Image：** 所选记录的名称、类型、位置、分辨率、大小与创建时间。
+* **Status：** `saved` / `skipped` / `completed` 三个累计计数分开，`completed` 与 Queuer 步数对齐；右键弹出菜单选择显示项，偏好 per-node 保存。
+* **History：** 全部已保存/已跳过记录，新到旧排列，含 step.sub、文件名、状态徽标与时间；文件已不存在的记录灰显 `missing` 但不删除。点击行在 Image 页查看详情，**Open** 打开所在文件夹。历史上限 300 条。
 
-## 3. 专用性、第三方节点兼容性与当前限制
+## 4. 行为说明
 
-### 3.1 包内专用性
-* 与 `ImageSeq Queuer` 联动监听 `iseq:queue-start`、`iseq:queue-tick` 与 `iseq:queue-end` 事件，自动管理批次帧列表、跟随状态与新帧提醒。
-* 优先使用插件预览与缩略图接口渲染，同时抑制原生重复预览框以保持界面紧凑。
-
-### 3.2 第三方节点兼容性
-* 输入与输出均采用标准 `IMAGE` 与 `STRING` 槽位，可接入任意上游图像节点或继续向后级节点传递当前图像与路径。
-* 即使未连接 `ImageSeq Queuer`，单张或逐次到达的图像输入也可在预览舞台与缩略图条中查看。
-
-### 3.3 当前已知限制
-* **A/B 对比需双路输入：** 只有当 `image_a` 与 `image_b` 同时存在有效连线时，`A/B` 对比模式才会启用；否则保持禁用状态。
-* **文件大小异步探测：** 当元数据中未直接携带字节数时，节点会在图片加载或切换后异步探测文件大小，刚切到新帧瞬间可能短暂显示 `n/a`，探测完成后自动刷新提示。
-* **锁定期间自动跳转限制：** 开启 `Locked` 后不会自动跳向新帧，需手动点击缩略图、翻页或点击 `New frame ↓` / `Locked` 切回 `Follow`。
+* Queuer **Reset 永不删除已输出图片**，只清成员状态与历史。
+* 显示字段配置 per-node 随工作流走；`config/saver_infofields.json` 中的全局 `saver:default` 只是新节点默认模板，需在节点菜单显式 **Save as global default** 才修改。
+* 通用（未连线）Saver 不读不写快照，不受 Queuer Reset 影响。

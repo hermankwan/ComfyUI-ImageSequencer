@@ -1,4 +1,7 @@
-"""ComfyUI-ImageSequencer core data models and image processing modules."""
+# modules/__init__.py
+# Core data models and image processing exports for ComfyUI-ImageSequencer.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
 
 from __future__ import annotations
 

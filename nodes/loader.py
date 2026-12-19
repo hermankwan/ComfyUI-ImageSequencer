@@ -1,19 +1,29 @@
-"""ImageSeqLoader — single-sequence directory/file loader and metadata provider node."""
+# nodes/loader.py
+# Directory/sequence scanner, server browser helper, and batch image/sequence provider node for ImageSequencer.
+# @layer backend
+# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 output-method wiring check, rel+size signature, source registration
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import unicodedata
 from typing import Any
 
 import torch
 
 from ..modules.image_processor import ImageLoader, ImageScanner, ImageSorter
 from ..modules.models import FILE_TYPE_MAP, SORT_ORDERS
+from ..modules.path_registry import register_sources
 from ..utils.helpers import normalize_dir
 
 OUTPUT_METHODS = ("sequence", "image")
+RESOLUTION_MISMATCH_TEXT = (
+    "Resolution mismatch detected. Use SEQUENCE instead or resize before loading."
+)
+
+# --- Path & Sequence Helpers ---
 
 
 def _empty_image() -> torch.Tensor:
@@ -26,6 +36,26 @@ def _ensure_batch_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def _normalize_str_path(raw: str) -> str:
+    s = str(raw or "").strip()
+    if len(s) >= 2 and (
+        (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'"))
+    ):
+        s = s[1:-1].strip()
+    return unicodedata.normalize("NFC", s)
+
+
+def _is_hidden_or_macos_meta(name_or_path: str) -> bool:
+    clean = _normalize_str_path(name_or_path).replace("\\", "/")
+    if not clean:
+        return False
+    parts = [p for p in clean.split("/") if p and p not in (".", "..")]
+    return any(
+        part == ".DS_Store" or part.startswith("._") or part == "__MACOSX"
+        for part in parts
+    )
+
+
 def _has_resolution_mismatch(items: list[dict[str, Any]]) -> bool:
     dims: set[tuple[int, int]] = set()
     for entry in items:
@@ -33,7 +63,57 @@ def _has_resolution_mismatch(items: list[dict[str, Any]]) -> bool:
         h = entry.get("height")
         if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
             dims.add((w, h))
-    return len(dims) > 1
+            if len(dims) > 1:
+                return True
+    return False
+
+
+def _build_sequence_signature(items: list[dict[str, Any]]) -> str:
+    """Hash ordered relative paths plus sizes so a moved directory keeps its signature."""
+    lines = []
+    for entry in items:
+        rel = str(entry.get("rel") or entry.get("filename") or "").replace("\\", "/")
+        size = entry.get("size_bytes")
+        lines.append(f"{rel}:{size if isinstance(size, int) else ''}")
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest() if lines else ""
+
+
+def _consumed_output_slots(prompt: Any, unique_id: Any) -> set[int]:
+    """Collect this node's output slots consumed by links in the hidden PROMPT graph."""
+    consumed: set[int] = set()
+    if not isinstance(prompt, dict) or unique_id is None:
+        return consumed
+    own_id = str(unique_id)
+    for node in prompt.values():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for value in inputs.values():
+            if (
+                isinstance(value, (list, tuple))
+                and len(value) == 2
+                and str(value[0]) == own_id
+                and isinstance(value[1], int)
+            ):
+                consumed.add(value[1])
+    return consumed
+
+
+def _validate_output_method(method: str, prompt: Any, unique_id: Any) -> None:
+    """Reject wiring that consumes the placeholder output for the selected method."""
+    consumed = _consumed_output_slots(prompt, unique_id)
+    if method == "sequence" and 0 in consumed:
+        raise ValueError(
+            "ImageSeq Loader output_method is 'sequence' but its IMAGE output is connected; "
+            "IMAGE is only a placeholder in sequence mode. Connect SEQUENCE to the Queuer, "
+            "or switch output_method to 'image'."
+        )
+    if method == "image" and 1 in consumed:
+        raise ValueError(
+            "ImageSeq Loader output_method is 'image' but its SEQUENCE output is connected; "
+            "SEQUENCE is not produced in image mode. Connect IMAGE, "
+            "or switch output_method to 'sequence'."
+        )
 
 
 def build_sequence_items(
@@ -43,12 +123,16 @@ def build_sequence_items(
 ) -> list[dict[str, Any]]:
     """Build structured per-item metadata records for a single sequence."""
     items: list[dict[str, Any]] = []
-    for idx, file_item in enumerate(sorted_files):
+    for file_item in sorted_files:
         raw_path = getattr(file_item, "path", str(file_item))
-        abs_path = os.path.abspath(os.path.expanduser(str(raw_path)))
-        norm_path = abs_path.replace("\\", "/")
+        if _is_hidden_or_macos_meta(raw_path):
+            continue
+        abs_path = os.path.abspath(os.path.expanduser(_normalize_str_path(str(raw_path))))
+        norm_path = unicodedata.normalize("NFC", abs_path.replace("\\", "/"))
         filename = os.path.basename(abs_path)
-        source_dir = os.path.dirname(abs_path).replace("\\", "/")
+        source_dir = unicodedata.normalize(
+            "NFC", os.path.dirname(abs_path).replace("\\", "/")
+        )
 
         size_bytes: int | None
         raw_size = getattr(file_item, "size", None)
@@ -65,11 +149,17 @@ def build_sequence_items(
         width = getattr(file_item, "width", None)
         height = getattr(file_item, "height", None)
 
+        try:
+            rel_path = os.path.relpath(abs_path, normalized_dir) if normalized_dir else filename
+        except ValueError:
+            rel_path = filename
         items.append(
             {
-                "index": idx,
+                "index": len(items),
                 "path": norm_path,
-                "source_dir": source_dir or normalized_dir.replace("\\", "/"),
+                "rel": unicodedata.normalize("NFC", rel_path.replace("\\", "/")),
+                "source_dir": source_dir
+                or unicodedata.normalize("NFC", normalized_dir.replace("\\", "/")),
                 "filename": filename,
                 "source_type": source_type,
                 "size_bytes": size_bytes,
@@ -87,7 +177,7 @@ def browse_server_directory(
     sort_order: str = "natural",
 ) -> dict[str, Any]:
     """List subdirectories and matching sequence images on the server side."""
-    clean_dir = normalize_dir(target_dir)
+    clean_dir = normalize_dir(_normalize_str_path(target_dir))
     if not clean_dir:
         clean_dir = os.getcwd()
 
@@ -102,6 +192,7 @@ def browse_server_directory(
             "files": [],
             "items": [],
             "total": 0,
+            "sequence_signature": "",
             "resolution_mismatch": False,
         }
 
@@ -109,12 +200,16 @@ def browse_server_directory(
     try:
         with os.scandir(abs_dir) as entries:
             for entry in entries:
+                if _is_hidden_or_macos_meta(entry.name):
+                    continue
                 try:
                     if entry.is_dir(follow_symlinks=True):
                         subdirs.append(
                             {
-                                "name": entry.name,
-                                "path": os.path.abspath(entry.path).replace("\\", "/"),
+                                "name": unicodedata.normalize("NFC", entry.name),
+                                "path": unicodedata.normalize(
+                                    "NFC", os.path.abspath(entry.path).replace("\\", "/")
+                                ),
                             }
                         )
                 except OSError:
@@ -129,6 +224,7 @@ def browse_server_directory(
             "files": [],
             "items": [],
             "total": 0,
+            "sequence_signature": "",
             "resolution_mismatch": False,
         }
 
@@ -140,17 +236,19 @@ def browse_server_directory(
     file_paths = [entry["path"] for entry in items]
     mismatch = bool(scan_res.resolution_mismatch) or _has_resolution_mismatch(items)
 
+    register_sources(files=file_paths, dirs=[abs_dir])
     parent_dir = os.path.dirname(abs_dir)
     return {
         "ok": True,
-        "dir": abs_dir.replace("\\", "/"),
-        "parent": parent_dir.replace("\\", "/")
+        "dir": unicodedata.normalize("NFC", abs_dir.replace("\\", "/")),
+        "parent": unicodedata.normalize("NFC", parent_dir.replace("\\", "/"))
         if parent_dir and parent_dir != abs_dir
         else "",
         "dirs": subdirs,
         "files": file_paths,
         "items": items,
         "total": len(items),
+        "sequence_signature": _build_sequence_signature(items),
         "resolution_mismatch": mismatch,
     }
 
@@ -161,9 +259,7 @@ def _load_raw_image_batch(items: list[dict[str, Any]]) -> torch.Tensor:
         return _empty_image()
 
     if _has_resolution_mismatch(items):
-        raise ValueError(
-            "Resolution mismatch detected. Use SEQUENCE instead or resize before loading."
-        )
+        raise ValueError(RESOLUTION_MISMATCH_TEXT)
 
     frames: list[torch.Tensor] = []
     expected_shape: tuple[int, int, int] | None = None
@@ -184,14 +280,14 @@ def _load_raw_image_batch(items: list[dict[str, Any]]) -> torch.Tensor:
             if expected_shape is None:
                 expected_shape = shape_hwc
             elif shape_hwc != expected_shape:
-                raise ValueError(
-                    "Resolution mismatch detected. Use SEQUENCE instead or resize before loading."
-                )
+                raise ValueError(RESOLUTION_MISMATCH_TEXT)
             frames.append(frame)
 
     if not frames:
         return _empty_image()
     return torch.cat(frames, dim=0)
+
+# --- Node Definition ---
 
 
 class ImageSeqLoader:
@@ -211,7 +307,8 @@ class ImageSeqLoader:
                 "file_types": (list(FILE_TYPE_MAP.keys()), {"default": "all"}),
                 "sort_order": (list(SORT_ORDERS), {"default": "natural"}),
                 "output_method": (list(OUTPUT_METHODS), {"default": "sequence"}),
-            }
+            },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     @classmethod
@@ -222,8 +319,10 @@ class ImageSeqLoader:
         file_types: str,
         sort_order: str,
         output_method: str = "sequence",
+        prompt: Any = None,
+        unique_id: Any = None,
     ) -> str:
-        norm_dir = normalize_dir(directory)
+        norm_dir = normalize_dir(_normalize_str_path(directory))
         method = output_method if output_method in OUTPUT_METHODS else "sequence"
         sig_parts = [
             norm_dir,
@@ -242,6 +341,8 @@ class ImageSeqLoader:
                 sorted_files = ImageSorter.sort(scan_res.files, sort_order)
                 for f_item in sorted_files:
                     f_path = getattr(f_item, "path", str(f_item))
+                    if _is_hidden_or_macos_meta(f_path):
+                        continue
                     try:
                         fst = os.stat(f_path)
                         sig_parts.append(
@@ -260,9 +361,18 @@ class ImageSeqLoader:
         file_types: str = "all",
         sort_order: str = "natural",
         output_method: str = "sequence",
+        prompt: Any = None,
+        unique_id: Any = None,
     ) -> dict[str, Any]:
         method = output_method if output_method in OUTPUT_METHODS else "sequence"
-        normalized_dir = normalize_dir(directory)
+        _validate_output_method(method, prompt, unique_id)
+        normalized_dir = normalize_dir(_normalize_str_path(directory))
+        norm_dir_str = (
+            unicodedata.normalize("NFC", normalized_dir.replace("\\", "/"))
+            if normalized_dir
+            else ""
+        )
+
         if not normalized_dir or not os.path.isdir(normalized_dir):
             empty_json = json.dumps([])
             empty_img = _empty_image()
@@ -270,11 +380,13 @@ class ImageSeqLoader:
                 "ui": {
                     "sequence": [empty_json],
                     "total": [0],
-                    "directory": [""],
+                    "directory": [norm_dir_str],
+                    "include_subfolders": [bool(include_subfolders)],
                     "output_method": [method],
+                    "sequence_signature": [""],
                     "resolution_mismatch": [False],
                 },
-                "result": (empty_img, empty_json, 0, ""),
+                "result": (empty_img, empty_json, 0, norm_dir_str),
             }
 
         result = ImageScanner.scan(normalized_dir, file_types, include_subfolders)
@@ -282,8 +394,11 @@ class ImageSeqLoader:
         items = build_sequence_items(
             normalized_dir, sorted_files, source_type="local_path"
         )
+        register_sources(
+            files=[entry["path"] for entry in items], dirs=[normalized_dir]
+        )
         sequence_json = json.dumps(items, ensure_ascii=False)
-        norm_dir_str = normalized_dir.replace("\\", "/")
+        seq_sig = _build_sequence_signature(items)
         mismatch = bool(result.resolution_mismatch) or _has_resolution_mismatch(items)
 
         image_tensor = (
@@ -295,7 +410,9 @@ class ImageSeqLoader:
                 "sequence": [sequence_json],
                 "total": [len(items)],
                 "directory": [norm_dir_str],
+                "include_subfolders": [bool(include_subfolders)],
                 "output_method": [method],
+                "sequence_signature": [seq_sig],
                 "resolution_mismatch": [mismatch],
             },
             "result": (image_tensor, sequence_json, len(items), norm_dir_str),

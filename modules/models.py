@@ -1,4 +1,7 @@
-"""ComfyUI-ImageSequencer data models and constants."""
+# modules/models.py
+# Data models, constants, and serialization schemas for ComfyUI-ImageSequencer.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
 
 from __future__ import annotations
 

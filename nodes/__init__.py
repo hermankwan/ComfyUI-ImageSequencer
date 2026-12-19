@@ -1,4 +1,7 @@
-"""ComfyUI-ImageSequencer node definitions."""
+# nodes/__init__.py
+# Node class and display name registry for ComfyUI-ImageSequencer nodes.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
 
 from __future__ import annotations
 

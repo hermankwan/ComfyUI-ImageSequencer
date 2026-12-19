@@ -1,18 +1,59 @@
+// web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
+// @layer core
+// @version v1.0.2.20261218.15 | @date 2026-12-18 | Notify owners on renderer hot switch so sibling widgets can re-pin
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
 const DEFAULT_SIDE_GAP = 10;
 const DEFAULT_BOTTOM_GAP = 24;
-const BYPASS_POLL_MS = 120;
+const VUE_BOTTOM_PAD = 10;
+const VUE_NODES_SETTING_ID = "Comfy.VueNodes.Enabled";
+
+// One initial width for every node, set by the Queuer; the Viewer keeps a
+// wider stage because it displays images, not just controls.
+export const INITIAL_NODE_WIDTH = 360;
+export const VIEWER_INITIAL_NODE_WIDTH = 500;
+// The Timer is a compact clock, so it starts narrower than the other nodes.
+export const TIMER_INITIAL_NODE_WIDTH = 280;
+// Loader and Queuer start at one shared height in both renderers.
+export const LOADER_QUEUER_INITIAL_HEIGHT = 520;
+// One empty dropzone line shared by the Loader view and its status engine.
+export const LOADER_DROPZONE_EMPTY_TEXT = "Drag & drop folder / files here";
+
+// Inline wrapper properties owned by the Vue fill path.
+const WRAPPER_GEOMETRY_PROPS = ["position", "min-height", "min-width", "overflow"];
+
+// Inline dombox properties owned by the sizing paths.
+const DOMBOX_GEOMETRY_PROPS = [
+  "position",
+  "inset",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "width",
+  "max-width",
+  "min-width",
+  "height",
+  "max-height",
+  "min-height",
+  "padding",
+  "margin",
+  "box-sizing",
+  "overflow",
+  "transition",
+];
 
 function ensureDomboxStyles() {
   if (typeof document === "undefined") return;
   let style = document.getElementById(STYLE_ID);
+  if (style && style.dataset.iseqStyleReady === "1") return;
   if (!style) {
     style = document.createElement("style");
     style.id = STYLE_ID;
     document.head.appendChild(style);
   }
+  style.dataset.iseqStyleReady = "1";
 
   style.textContent = `
     .iseq-dombox {
@@ -25,7 +66,11 @@ function ensureDomboxStyles() {
       background: #242424;
       border: 1px solid #3c3c3c;
       border-radius: 6px;
-      overflow: hidden;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: #4a4a4a transparent;
       box-sizing: border-box;
       color: #ddd;
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -65,6 +110,7 @@ function ensureDomboxStyles() {
 
     .iseq-dombox-upper.fixed-mode {
       flex: 0 0 auto;
+      min-height: 0;
     }
 
     .iseq-dombox-upper.solo-mode {
@@ -105,8 +151,27 @@ function ensureDomboxStyles() {
 
     .iseq-dombox-lower.flex-mode {
       flex: 1 1 auto;
-      min-height: 28px;
+      min-height: 32px;
       align-items: flex-start;
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: #4a4a4a transparent;
+    }
+
+    .iseq-dombox ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    .iseq-dombox ::-webkit-scrollbar-thumb {
+      background: #4a4a4a;
+      border-radius: 3px;
+    }
+
+    .iseq-dombox ::-webkit-scrollbar-track {
+      background: transparent;
     }
 
     .iseq-dombox-lower.fixed-mode {
@@ -141,15 +206,170 @@ function normalizeSlotConfig(raw, fallback) {
   };
 }
 
-function wrapMethod(target, methodName, wrapper) {
-  if (!target || typeof methodName !== "string") return;
-  const flagKey = `_iseqDomboxWrapped_${methodName}`;
-  if (target[flagKey]) return;
-  target[flagKey] = true;
-  const orig = target[methodName];
-  target[methodName] = function () {
-    return wrapper.call(this, orig, arguments);
-  };
+// Reads the Vue nodes setting through every known app shape without assuming one frontend version.
+function readVueNodesSetting(app) {
+  const getters = [
+    () => app?.ui?.settings?.getSettingValue?.(VUE_NODES_SETTING_ID),
+    () => app?.extensionManager?.setting?.get?.(VUE_NODES_SETTING_ID),
+    () => app?.extensionManager?.settings?.get?.(VUE_NODES_SETTING_ID),
+    () => app?.ui?.settings?.get?.(VUE_NODES_SETTING_ID),
+  ];
+  for (const get of getters) {
+    let value;
+    try {
+      value = get();
+    } catch {
+      continue;
+    }
+    if (typeof value === "boolean") return value;
+    if (value === "true" || value === "false") return value === "true";
+    if (value && typeof value === "object" && typeof value.value === "boolean") {
+      return value.value;
+    }
+  }
+  return undefined;
+}
+
+// Pure renderer detection so every signal and the legacy fallback stay unit testable.
+export function detectRenderer(env = {}) {
+  const { liteGraph, app, hostEl } = env ?? {};
+  if (typeof liteGraph?.vueNodesMode === "boolean") {
+    return liteGraph.vueNodesMode ? "vue" : "legacy";
+  }
+  const setting = readVueNodesSetting(app);
+  if (typeof setting === "boolean") {
+    return setting ? "vue" : "legacy";
+  }
+  // The DOM probe is a positive-only heuristic because Vue node container markup is not a stable public contract.
+  try {
+    if (hostEl?.closest?.(".lg-node, [data-node-id]")) return "vue";
+  } catch {
+    // A detached or foreign host element simply falls through to the legacy default.
+  }
+  return "legacy";
+}
+
+// Pure effective minimum height: the declared usable floor, not the full content height.
+export function effectiveMinHeight({
+  minHeight = 120,
+  upperVisible = true,
+  lowerVisible = true,
+} = {}) {
+  if (!upperVisible && !lowerVisible) return 0;
+  return Number.isFinite(minHeight) && minHeight > 0 ? minHeight : 0;
+}
+
+// Pure dombox height from node height minus the top offset and bottom gap.
+export function computeDomHeight({
+  nodeHeight,
+  top,
+  bottomGap = DEFAULT_BOTTOM_GAP,
+  minHeight = 0,
+  hidden = false,
+} = {}) {
+  if (hidden) return 0;
+  const min = Number.isFinite(minHeight) && minHeight > 0 ? minHeight : 0;
+  if (!Number.isFinite(nodeHeight) || nodeHeight <= 0) return min;
+  const gap = Number.isFinite(bottomGap) && bottomGap > 0 ? bottomGap : 0;
+  // An unknown top offset reuses the legacy estimate so early layout calls still return a usable height.
+  const usableTop = Number.isFinite(top) && top > 0 ? top : Math.min(nodeHeight * 0.25, 120);
+  // Never let the minimum push the box past the bottom gap; short boxes scroll internally.
+  return Math.max(0, Math.round(nodeHeight - usableTop - gap));
+}
+
+// Pure Vue height cap so an over-allocated row never crosses the node bottom edge.
+export function computeVueHeightCap({
+  nodeBottom,
+  wrapperTop,
+  scale = 1,
+  wrapperHeight,
+  bottomPad = VUE_BOTTOM_PAD,
+} = {}) {
+  if (!Number.isFinite(nodeBottom) || !Number.isFinite(wrapperTop)) return null;
+  if (!Number.isFinite(wrapperHeight) || wrapperHeight <= 0) return null;
+  const usableScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const pad = Number.isFinite(bottomPad) && bottomPad > 0 ? bottomPad : 0;
+  const available = Math.floor((nodeBottom - wrapperTop) / usableScale - pad);
+  if (available <= 0) return 0;
+  return available < wrapperHeight - 1 ? available : null;
+}
+
+const WHEEL_LINE_PX = 16;
+
+// Pure wheel delta normalization across pixel, line, and page delta modes.
+export function normalizeWheelDelta(delta, deltaMode = 0, pageSize = 0) {
+  const value = Number(delta) || 0;
+  if (deltaMode === 1) return value * WHEEL_LINE_PX;
+  if (deltaMode === 2) {
+    return value * (Number.isFinite(pageSize) && pageSize > 0 ? pageSize : 800);
+  }
+  return value;
+}
+
+// Pure one-axis wheel decision so boundary release to canvas zoom stays unit testable.
+export function wheelScrollDecision({
+  scrollPos = 0,
+  scrollSize = 0,
+  clientSize = 0,
+  delta = 0,
+} = {}) {
+  const max = scrollSize - clientSize;
+  if (!Number.isFinite(max) || max <= 1 || !delta) {
+    return { consume: false, nextPos: scrollPos };
+  }
+  const pos = Math.min(Math.max(scrollPos || 0, 0), max);
+  const canMove = delta > 0 ? pos < max - 0.5 : pos > 0.5;
+  if (!canMove) return { consume: false, nextPos: pos };
+  return { consume: true, nextPos: Math.min(Math.max(pos + delta, 0), max) };
+}
+
+// Manual wheel scrolling because frontend capture handlers can cancel native scrolling before it starts.
+export function handleWheelScroll(e, boundaryEl) {
+  if (!e || e.ctrlKey || !boundaryEl) return false;
+  if (typeof boundaryEl.contains === "function" && !boundaryEl.contains(e.target)) {
+    return false;
+  }
+  // Custom stage areas own their wheel handling and are never scrolled here.
+  if (e.target?.closest?.("[data-iseq-wheel-owner]")) return false;
+  const horizontal = Math.abs(e.deltaX || 0) > Math.abs(e.deltaY || 0);
+  let el = e.target;
+  while (el && el.nodeType === 1) {
+    let overflow = "";
+    try {
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      overflow = style?.[horizontal ? "overflowX" : "overflowY"] || "";
+    } catch {
+      overflow = "";
+    }
+    if (overflow === "auto" || overflow === "scroll") {
+      const clientSize = horizontal ? el.clientWidth : el.clientHeight;
+      const decision = wheelScrollDecision({
+        scrollPos: horizontal ? el.scrollLeft : el.scrollTop,
+        scrollSize: horizontal ? el.scrollWidth : el.scrollHeight,
+        clientSize,
+        delta: normalizeWheelDelta(
+          horizontal ? e.deltaX : e.deltaY,
+          e.deltaMode,
+          clientSize,
+        ),
+      });
+      // An inner panel at its boundary falls through to a scrollable ancestor before canvas zoom.
+      if (decision.consume) {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (horizontal) {
+          el.scrollLeft = decision.nextPos;
+        } else {
+          el.scrollTop = decision.nextPos;
+        }
+        return true;
+      }
+    }
+    if (el === boundaryEl) break;
+    el = el.parentElement;
+  }
+  return false;
 }
 
 export function isNodeBypassed(node) {
@@ -163,11 +383,28 @@ export function isNodeBypassed(node) {
   return node.mode === neverMode || node.mode !== alwaysMode;
 }
 
+// Wraps one method on one target and returns the record needed to restore it on destroy.
+function wrapMethod(target, methodName, wrapper) {
+  if (!target || typeof methodName !== "string") return null;
+  const flagKey = `_iseqDomboxWrapped_${methodName}`;
+  if (target[flagKey]) return null;
+  const hadOwn = Object.prototype.hasOwnProperty.call(target, methodName);
+  const orig = target[methodName];
+  const wrapped = function () {
+    return wrapper.call(this, orig, arguments);
+  };
+  target[flagKey] = true;
+  target[methodName] = wrapped;
+  return { target, methodName, flagKey, hadOwn, orig, wrapped };
+}
+
 export function createNodeUIDOMBox(node, options = {}) {
   const {
     widgetName,
     initialWidth = 360,
     initialHeight = 420,
+    initialHeightVue = null,
+    initialHeightLegacy = null,
     boxBg = "#242424",
     upperDOM: upperOpt,
     lowerDOM: lowerOpt,
@@ -176,6 +413,7 @@ export function createNodeUIDOMBox(node, options = {}) {
     sideGap = DEFAULT_SIDE_GAP,
     bottomGap = DEFAULT_BOTTOM_GAP,
     minHeight = 120,
+    onRendererChange = null,
   } = options;
 
   ensureDomboxStyles();
@@ -197,29 +435,80 @@ export function createNodeUIDOMBox(node, options = {}) {
 
   domboxEl.append(upperDOM, lowerDOM);
 
-  for (const ev of ["pointerdown", "mousedown", "click", "dblclick", "wheel"]) {
-    domboxEl.addEventListener(ev, (e) => e.stopPropagation());
-  }
-
   let widget = null;
-  let userResized = false;
-  let restoredFromWorkflow = false;
+  let boundHostEl = null;
+  let resizeObserver = null;
+  let mutationObserver = null;
+  let mutationTarget = null;
+  let restoredFromWorkflow = Boolean(node._iseqDomboxRestored);
+  // Reset pre-init resize flags on fresh node creation so construction-time widget sizing does not block initial node dimensions.
+  let userResized = restoredFromWorkflow ? Boolean(node._iseqDomboxUserResized) : false;
   let applyingInitialSize = false;
+  let initialSetupDone = false;
+  let destroyed = false;
   let lastAppliedKey = "";
   let lastBypassed = null;
+  let loggedRenderer = null;
   let initTimer = null;
   let lateTimer = null;
   let rafId = null;
+  const wrappedHooks = [];
+
+  // The app object is read defensively because this module must stay importable outside the frontend.
+  const currentEnv = (hostEl) => ({
+    liteGraph: globalThis.LiteGraph,
+    app: globalThis.app ?? globalThis.window?.app,
+    hostEl,
+  });
+
+  let renderer = detectRenderer(currentEnv(null));
+
+  // Vue widget rows are taller, so a fresh node may need a different starting height per renderer.
+  const resolveInitialHeight = () => {
+    const preferred = renderer === "vue" ? initialHeightVue : initialHeightLegacy;
+    return Number.isFinite(preferred) && preferred > 0 ? preferred : initialHeight;
+  };
+
+  Object.defineProperty(node, "_iseqDomboxApplyingInitial", {
+    get: () => applyingInitialSize,
+    configurable: true,
+  });
+  Object.defineProperty(node, "_iseqDomboxInitialSetupDone", {
+    get: () => initialSetupDone,
+    configurable: true,
+  });
+  Object.defineProperty(node, "_iseqDomboxUserResized", {
+    set: (v) => {
+      userResized = !!v;
+    },
+    get: () => userResized,
+    configurable: true,
+  });
+  Object.defineProperty(node, "_iseqDomboxRestored", {
+    set: (v) => {
+      restoredFromWorkflow = !!v;
+    },
+    get: () => restoredFromWorkflow,
+    configurable: true,
+  });
 
   const isBothHidden = () => !upperConfig.visible && !lowerConfig.visible;
   const isSoloUpper = () => upperConfig.visible && !lowerConfig.visible;
   const isSoloLower = () => !upperConfig.visible && lowerConfig.visible;
 
   const syncBypassState = () => {
+    if (destroyed) return false;
     const bypassed = isNodeBypassed(node);
     if (bypassed === lastBypassed) return bypassed;
     lastBypassed = bypassed;
 
+    // Inert plus aria-hidden keeps keyboard focus and assistive tech out of a bypassed box.
+    if ("inert" in domboxEl) domboxEl.inert = bypassed;
+    if (bypassed) {
+      domboxEl.setAttribute("aria-hidden", "true");
+    } else {
+      domboxEl.removeAttribute("aria-hidden");
+    }
     domboxEl.style.pointerEvents = bypassed ? "none" : "auto";
     domboxEl.style.opacity = bypassed ? "0.45" : "1";
     domboxEl.style.filter = bypassed ? "grayscale(0.7)" : "none";
@@ -228,6 +517,7 @@ export function createNodeUIDOMBox(node, options = {}) {
   };
 
   const syncSlotClasses = () => {
+    if (destroyed) return;
     const bothHidden = isBothHidden();
     const soloUpper = isSoloUpper();
     const soloLower = isSoloLower();
@@ -247,7 +537,10 @@ export function createNodeUIDOMBox(node, options = {}) {
     lowerDOM.classList.toggle("fixed-mode", !soloLower && !lowerConfig.flex);
   };
 
-  const getHostEl = () => widget?.element || domboxEl.parentElement || null;
+  // The widget element is the dombox itself; the Vue row wrapper is its parent.
+  const getHostEl = () => widget?.element || domboxEl;
+  const getWrapperEl = () => domboxEl.parentElement || null;
+  let boundWrapperEl = null;
 
   const getTop = (hostEl) => {
     if (typeof widget?.y === "number" && widget.y > 0) return widget.y;
@@ -274,67 +567,204 @@ export function createNodeUIDOMBox(node, options = {}) {
     if (node.size && Number.isFinite(node.size[1]) && node.size[1] > 0) {
       return node.size[1];
     }
-    return initialHeight;
+    return resolveInitialHeight();
   };
 
-  const getEffectiveMinHeight = () => {
-    const upperVisible = upperConfig.visible;
-    const lowerVisible = lowerConfig.visible;
-    const upperMin = upperVisible && !upperConfig.flex ? 112 : 0;
-    const lowerMin = lowerVisible ? 30 : 0;
-    return Math.max(minHeight, upperMin + lowerMin);
-  };
+  const getEffectiveMinHeight = () =>
+    effectiveMinHeight({
+      minHeight,
+      upperVisible: upperConfig.visible,
+      lowerVisible: lowerConfig.visible,
+    });
 
-  const applyHeightToEl = (el, h) => {
-    if (!el) return;
-    el.style.setProperty("min-height", "0px", "important");
-    el.style.setProperty("height", `${h}px`, "important");
-  };
+  const desiredHeight = (sz) =>
+    computeDomHeight({
+      nodeHeight: getNodeHeight(sz),
+      top: getTop(getHostEl()),
+      bottomGap,
+      minHeight: getEffectiveMinHeight(),
+      hidden: isBothHidden(),
+    });
 
-  const syncSize = (sz) => {
-    syncBypassState();
-    const hostEl = getHostEl();
-    if (!hostEl) return;
-
-    const nodeW = getNodeWidth(sz);
-    const nodeH = getNodeHeight(sz);
-    const effectiveSideGap = Math.max(0, sideGap);
-    const effectiveBottomGap = Math.max(0, bottomGap);
-    const innerW = Math.max(0, Math.round(nodeW - effectiveSideGap * 2));
-
-    if (isBothHidden()) {
-      const key = `${innerW}:0:hidden`;
-      if (key === lastAppliedKey) return;
-      lastAppliedKey = key;
-
-      hostEl.style.left = `${effectiveSideGap}px`;
-      hostEl.style.right = "auto";
-      hostEl.style.width = `${innerW}px`;
-      hostEl.style.maxWidth = "none";
-      hostEl.style.minWidth = "0px";
-      hostEl.style.padding = "0px";
-      hostEl.style.margin = "0px";
-      hostEl.style.boxSizing = "border-box";
-      hostEl.style.overflow = "hidden";
-      hostEl.style.transition = "none";
-
-      domboxEl.style.width = "100%";
-      domboxEl.style.maxWidth = "100%";
-      domboxEl.style.minWidth = "0px";
-
-      applyHeightToEl(hostEl, 0);
-      applyHeightToEl(domboxEl, 0);
-      return;
+  const clearWrapperGeometry = (wrapperEl) => {
+    if (!wrapperEl?.style) return;
+    for (const prop of WRAPPER_GEOMETRY_PROPS) {
+      wrapperEl.style.removeProperty(prop);
     }
+    if (boundWrapperEl === wrapperEl) boundWrapperEl = null;
+  };
 
-    const top = getTop(hostEl);
-    const usableTop = top > 0 ? top : Math.min(nodeH * 0.25, 120);
-    const availH = Math.max(0, Math.round(nodeH - usableTop - effectiveBottomGap));
+  // Guarded writes keep our own style mutations from retriggering the observers.
+  const setStyleIfChanged = (el, prop, value) => {
+    if (el?.style && el.style.getPropertyValue(prop) !== value) {
+      el.style.setProperty(prop, value);
+    }
+  };
 
-    const key = `${innerW}:${availH}:${Math.round(usableTop)}:shown`;
+  const clearDomboxGeometry = () => {
+    for (const prop of DOMBOX_GEOMETRY_PROPS) {
+      domboxEl.style.removeProperty(prop);
+    }
+  };
+
+  // Wheel is consumed only while a panel can still move so canvas zoom and stage handlers keep the rest.
+  const wheelHandler = (e) => {
+    if (!destroyed) handleWheelScroll(e, domboxEl);
+  };
+
+  // Pointer and click events stop here so the canvas never drags or selects the node under the box.
+  const stopPropHandler = (e) => {
+    e.stopPropagation();
+  };
+
+  const boxEvents = ["pointerdown", "mousedown", "click", "dblclick"];
+  for (const ev of boxEvents) {
+    domboxEl.addEventListener(ev, stopPropHandler);
+  }
+  domboxEl.addEventListener("wheel", wheelHandler, { passive: false, capture: true });
+  // Window capture runs ahead of frontend container zoom handlers that can swallow panel wheel events.
+  const windowWheelHandler = (e) => {
+    if (!destroyed && domboxEl.contains(e.target)) handleWheelScroll(e, domboxEl);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("wheel", windowWheelHandler, { passive: false, capture: true });
+  }
+
+  const ensureObservers = () => {
+    if (typeof ResizeObserver !== "undefined") {
+      if (!resizeObserver) {
+        // Host and parent resizes re-enter sync so remounts, hot switches, and bypass changes are rechecked without polling.
+        resizeObserver = new ResizeObserver(() => {
+          if (!destroyed) syncSize(node.size);
+        });
+      }
+      resizeObserver.observe(domboxEl);
+      const wrapperEl = getWrapperEl();
+      if (wrapperEl) resizeObserver.observe(wrapperEl);
+      // Node box resizes re-enter sync so the Vue height cap tracks the bottom edge.
+      const nodeEl = wrapperEl?.closest?.(".lg-node, [data-node-id]");
+      if (nodeEl) resizeObserver.observe(nodeEl);
+    }
+    const parent = getWrapperEl();
+    if (typeof MutationObserver !== "undefined" && parent !== mutationTarget) {
+      mutationObserver?.disconnect();
+      mutationTarget = parent;
+      if (parent) {
+        if (!mutationObserver) {
+          // Node container class or style changes are the bypass and renderer switch signal available without polling.
+          mutationObserver = new MutationObserver(() => {
+            if (destroyed) return;
+            syncBypassState();
+          syncSize(node.size);
+          });
+        }
+        mutationObserver.observe(parent, { attributes: true, attributeFilter: ["class", "style"] });
+      }
+    }
+  };
+
+  const unbindHost = () => {
+    if (boundHostEl) {
+      boundHostEl.removeEventListener("wheel", wheelHandler, { capture: true });
+      boundHostEl = null;
+    }
+    resizeObserver?.disconnect();
+    mutationObserver?.disconnect();
+    mutationTarget = null;
+  };
+
+  // A remounted host gets fresh wheel and observer bindings while the stale host is released.
+  const bindHost = (hostEl) => {
+    if (hostEl !== boundHostEl) {
+      unbindHost();
+      boundHostEl = hostEl;
+      if (hostEl) {
+        hostEl.addEventListener("wheel", wheelHandler, { passive: false, capture: true });
+      }
+    }
+    // The dombox itself stays observed even without a host so a later remount can trigger rebinding.
+    ensureObservers();
+  };
+
+  const switchRenderer = (next) => {
+    const prev = renderer;
+    renderer = next;
+    lastAppliedKey = "";
+    // Stale geometry from the other renderer never survives a hot switch.
+    clearWrapperGeometry(boundWrapperEl);
+    clearDomboxGeometry();
+    node.graph?.setDirtyCanvas?.(true, true);
+    // Sibling widgets outside the dombox re-pin themselves for the new renderer.
+    try {
+      onRendererChange?.(next, prev);
+    } catch {
+      // A sibling re-pin failure must never break dombox layout.
+    }
+  };
+
+  const applyVueLayout = () => {
+    const wrapperEl = getWrapperEl();
+    if (boundWrapperEl && boundWrapperEl !== wrapperEl) {
+      clearWrapperGeometry(boundWrapperEl);
+    }
+    if (wrapperEl) {
+      boundWrapperEl = wrapperEl;
+      // The wrapper is the containing block so the dombox fills the row exactly.
+      setStyleIfChanged(wrapperEl, "position", "relative");
+      // A zero floor lets the row shrink below content height instead of spilling.
+      setStyleIfChanged(wrapperEl, "min-height", "0px");
+      // Content min-width must never widen the node past its initial width.
+      setStyleIfChanged(wrapperEl, "min-width", "0px");
+      setStyleIfChanged(wrapperEl, "overflow", "hidden");
+    }
+    // Absolute fill removes content height from row sizing, unlike percentage heights on an auto row.
+    setStyleIfChanged(domboxEl, "position", "absolute");
+    setStyleIfChanged(domboxEl, "inset", "0px");
+    setStyleIfChanged(domboxEl, "width", "auto");
+    setStyleIfChanged(domboxEl, "height", "auto");
+    setStyleIfChanged(domboxEl, "max-width", "100%");
+    setStyleIfChanged(domboxEl, "min-width", "0px");
+    setStyleIfChanged(domboxEl, "min-height", "0px");
+    // An over-allocated row is capped at the node bottom edge as a final guard.
+    let cap = null;
+    const nodeEl = wrapperEl?.closest?.(".lg-node, [data-node-id]");
+    if (wrapperEl && nodeEl && wrapperEl !== nodeEl) {
+      const wrapperRect = wrapperEl.getBoundingClientRect();
+      const nodeRect = nodeEl.getBoundingClientRect();
+      const scale =
+        wrapperEl.clientWidth > 0 ? wrapperRect.width / wrapperEl.clientWidth : 1;
+      cap = computeVueHeightCap({
+        nodeBottom: nodeRect.bottom,
+        wrapperTop: wrapperRect.top,
+        scale,
+        wrapperHeight: wrapperEl.clientHeight,
+      });
+    }
+    if (cap === null) {
+      if (domboxEl.style.getPropertyValue("max-height")) {
+        domboxEl.style.removeProperty("max-height");
+      }
+    } else {
+      setStyleIfChanged(domboxEl, "max-height", `${cap}px`);
+    }
+  };
+
+  const applyLegacyLayout = (hostEl, sz) => {
+    // The legacy container is shared, so only the dombox itself is ever styled.
+    clearWrapperGeometry(boundWrapperEl);
+    const nodeW = getNodeWidth(sz);
+    const effectiveSideGap = Math.max(0, sideGap);
+    const innerW = Math.max(0, Math.round(nodeW - effectiveSideGap * 2));
+    const availH = desiredHeight(sz);
+
+    const key = `${innerW}:${availH}:${isBothHidden() ? "hidden" : "shown"}`;
     if (key === lastAppliedKey) return;
     lastAppliedKey = key;
 
+    // Vue absolute fill is removed so legacy manual geometry owns the box again.
+    for (const prop of ["position", "inset", "top", "bottom", "max-height"]) {
+      domboxEl.style.removeProperty(prop);
+    }
     hostEl.style.left = `${effectiveSideGap}px`;
     hostEl.style.right = "auto";
     hostEl.style.width = `${innerW}px`;
@@ -343,15 +773,44 @@ export function createNodeUIDOMBox(node, options = {}) {
     hostEl.style.padding = "0px";
     hostEl.style.margin = "0px";
     hostEl.style.boxSizing = "border-box";
-    hostEl.style.overflow = "hidden";
+    hostEl.style.overflowX = "hidden";
+    hostEl.style.overflowY = "auto";
     hostEl.style.transition = "none";
+    hostEl.style.setProperty("min-height", "0px", "important");
+    hostEl.style.setProperty("height", `${availH}px`, "important");
+  };
 
-    domboxEl.style.width = "100%";
-    domboxEl.style.maxWidth = "100%";
-    domboxEl.style.minWidth = "0px";
+  // The shortest node still reserves the dombox floor plus the bottom gap in both renderers.
+  const clampNodeHeight = (sz) => {
+    if (!Array.isArray(sz) || !Number.isFinite(sz[1]) || isBothHidden()) return sz;
+    const top = getTop(getHostEl());
+    if (!Number.isFinite(top) || top <= 0) return sz;
+    const floor = Math.round(top + getEffectiveMinHeight() + bottomGap);
+    if (sz[1] < floor) {
+      sz[1] = floor;
+      if (node.size && node.size !== sz) node.size[1] = floor;
+    }
+    return sz;
+  };
 
-    applyHeightToEl(hostEl, availH);
-    applyHeightToEl(domboxEl, availH);
+  const syncSize = (sz) => {
+    if (destroyed) return;
+    syncBypassState();
+    const hostEl = getHostEl();
+    bindHost(hostEl);
+    const next = detectRenderer(currentEnv(hostEl));
+    if (next !== renderer) switchRenderer(next);
+    if (loggedRenderer !== renderer) {
+      loggedRenderer = renderer;
+      // One line per renderer change lets real-machine logs confirm the active layout path.
+      console.info(`[ImageSequencer] dombox renderer=${renderer} widget=${widgetName}`);
+    }
+    if (!hostEl) return;
+    if (renderer === "vue") {
+      applyVueLayout();
+    } else {
+      applyLegacyLayout(hostEl, sz);
+    }
   };
 
   syncSlotClasses();
@@ -365,32 +824,14 @@ export function createNodeUIDOMBox(node, options = {}) {
         return "";
       },
       setValue() {},
-      getMinHeight: () => (isBothHidden() ? 0 : getEffectiveMinHeight()),
+      // Only a minimum height is declared so the frontend layout treats this row as growable.
+      // A computeSize override would reclassify the row as fixed height in Vue nodes.
+      getMinHeight: () => getEffectiveMinHeight(),
     });
-
-    if (widget) {
-      widget.computeSize = function (width) {
-        const w =
-          Number.isFinite(width) && width > 0
-            ? width
-            : node.size && node.size[0] > 0
-              ? node.size[0]
-              : initialWidth;
-        if (isBothHidden()) {
-          return [w, 0];
-        }
-        return [w, getEffectiveMinHeight()];
-      };
-
-      if (widget.element) {
-        widget.element.addEventListener("wheel", (e) => e.stopPropagation(), {
-          passive: false,
-        });
-      }
-    }
   }
 
   const applyInitialSize = () => {
+    if (destroyed) return;
     if (userResized || restoredFromWorkflow) {
       lastAppliedKey = "";
       syncSize(node.size);
@@ -402,9 +843,10 @@ export function createNodeUIDOMBox(node, options = {}) {
         typeof initialWidth === "number" && initialWidth > 0
           ? initialWidth
           : Number(node.size?.[0]) || 360;
+      const resolvedInitialHeight = resolveInitialHeight();
       const targetH =
-        typeof initialHeight === "number" && initialHeight > 0
-          ? initialHeight
+        typeof resolvedInitialHeight === "number" && resolvedInitialHeight > 0
+          ? resolvedInitialHeight
           : Number(node.size?.[1]) || 420;
       if (node.size) {
         node.size[0] = targetW;
@@ -432,63 +874,64 @@ export function createNodeUIDOMBox(node, options = {}) {
     applyInitialSize();
     syncSize(node.size);
   }, 80);
+  // Older Vue frontends auto-fit node width after mount; one late reapply
+  // restores the shared initial width unless the user already resized.
   lateTimer = setTimeout(() => {
     lateTimer = null;
     applyInitialSize();
     syncSize(node.size);
-  }, 200);
+    initialSetupDone = true;
+  }, 500);
 
-  const bypassPollTimer = setInterval(() => {
-    syncBypassState();
-  }, BYPASS_POLL_MS);
-
-  const installHooksOnTarget = (target) => {
-    if (!target) return;
-
-    wrapMethod(target, "onConfigure", function (orig, args) {
-      const info = args?.[0];
-      const savedSize =
-        Array.isArray(info?.size) && info.size.length >= 2 ? [...info.size] : null;
-      if (savedSize) {
-        this._iseqDomboxRestored = true;
-      }
-      const res = orig ? orig.apply(this, args) : undefined;
-      if (savedSize && this.size) {
-        this.size[0] = savedSize[0];
-        this.size[1] = savedSize[1];
-        if (typeof this.setSize === "function") {
-          this.setSize([savedSize[0], savedSize[1]]);
+  // Hooks wrap the instance only so prototype methods stay shared and destroy can restore them exactly.
+  const installHooks = () => {
+    const records = [
+      wrapMethod(node, "onConfigure", function (orig, args) {
+        const info = args?.[0];
+        const savedSize =
+          Array.isArray(info?.size) && info.size.length >= 2 ? [...info.size] : null;
+        if (savedSize) {
+          this._iseqDomboxRestored = true;
         }
-      }
-      this._iseqUIDOMBox?.syncSize?.(this.size);
-      return res;
-    });
-
-    wrapMethod(target, "onResize", function (orig, args) {
-      if (!this._iseqDomboxApplyingInitial) {
-        this._iseqDomboxUserResized = true;
-      }
-      const res = orig ? orig.apply(this, args) : undefined;
-      this._iseqUIDOMBox?.syncSize?.(args?.[0] || this.size);
-      return res;
-    });
-
-    wrapMethod(target, "onDrawBackground", function (orig, args) {
-      const res = orig ? orig.apply(this, args) : undefined;
-      this._iseqUIDOMBox?.syncIfSizeChanged?.();
-      return res;
-    });
-
-    wrapMethod(target, "onRemoved", function (orig, args) {
-      this._iseqUIDOMBox?.destroy?.();
-      if (orig) return orig.apply(this, args);
-    });
+        const res = orig ? orig.apply(this, args) : undefined;
+        if (savedSize && this.size) {
+          this.size[0] = savedSize[0];
+          this.size[1] = savedSize[1];
+          if (typeof this.setSize === "function") {
+            this.setSize([savedSize[0], savedSize[1]]);
+          }
+        }
+        this._iseqUIDOMBox?.syncSize?.(this.size);
+        return res;
+      }),
+      wrapMethod(node, "onResize", function (orig, args) {
+        if (!this._iseqDomboxApplyingInitial && this._iseqDomboxInitialSetupDone) {
+          this._iseqDomboxUserResized = true;
+          clampNodeHeight(args?.[0] || this.size);
+        }
+        const res = orig ? orig.apply(this, args) : undefined;
+        this._iseqUIDOMBox?.syncSize?.(args?.[0] || this.size);
+        return res;
+      }),
+      wrapMethod(node, "onDrawBackground", function (orig, args) {
+        const res = orig ? orig.apply(this, args) : undefined;
+        this._iseqUIDOMBox?.syncIfSizeChanged?.();
+        return res;
+      }),
+      wrapMethod(node, "onRemoved", function (orig, args) {
+        this._iseqUIDOMBox?.destroy?.();
+        if (orig) return orig.apply(this, args);
+      }),
+    ];
+    for (const record of records) {
+      if (record) wrappedHooks.push(record);
+    }
   };
 
-  installHooksOnTarget(node.constructor?.prototype);
-  installHooksOnTarget(node);
+  installHooks();
 
   const refreshLayout = () => {
+    if (destroyed) return;
     lastAppliedKey = "";
     syncSlotClasses();
     syncSize(node.size);
@@ -500,24 +943,30 @@ export function createNodeUIDOMBox(node, options = {}) {
     upperDOM,
     lowerDOM,
     widget,
+    getRenderer: () => renderer,
     setBoxBg(color) {
+      if (destroyed) return;
       if (color) {
         domboxEl.style.background = color;
       }
     },
     setUpperDOMConfig(next = {}) {
+      if (destroyed) return;
       upperConfig = normalizeSlotConfig(next, upperConfig);
       refreshLayout();
     },
     setLowerDOMConfig(next = {}) {
+      if (destroyed) return;
       lowerConfig = normalizeSlotConfig(next, lowerConfig);
       refreshLayout();
     },
     setUpperDOMVisible(visible) {
+      if (destroyed) return;
       upperConfig.visible = !!visible;
       refreshLayout();
     },
     setLowerDOMVisible(visible) {
+      if (destroyed) return;
       lowerConfig.visible = !!visible;
       refreshLayout();
     },
@@ -527,7 +976,8 @@ export function createNodeUIDOMBox(node, options = {}) {
       syncSize(node.size);
     },
     destroy() {
-      clearInterval(bypassPollTimer);
+      if (destroyed) return;
+      destroyed = true;
       if (rafId != null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -540,28 +990,49 @@ export function createNodeUIDOMBox(node, options = {}) {
         clearTimeout(lateTimer);
         lateTimer = null;
       }
+      unbindHost();
+      resizeObserver = null;
+      mutationObserver = null;
+      clearWrapperGeometry(boundWrapperEl);
+      clearDomboxGeometry();
+      for (const ev of boxEvents) {
+        domboxEl.removeEventListener(ev, stopPropHandler);
+      }
+      domboxEl.removeEventListener("wheel", wheelHandler, { capture: true });
+      if (typeof window !== "undefined") {
+        window.removeEventListener("wheel", windowWheelHandler, { capture: true });
+      }
+      if (widget) {
+        if (typeof node.removeWidget === "function") {
+          try {
+            node.removeWidget(widget);
+          } catch {
+            // A renderer that already dropped the widget must not block the rest of destroy.
+          }
+        } else if (Array.isArray(node.widgets)) {
+          const index = node.widgets.indexOf(widget);
+          if (index >= 0) node.widgets.splice(index, 1);
+        }
+        widget = null;
+        controller.widget = null;
+      }
+      if (node._iseqUIDOMBox === controller) {
+        node._iseqUIDOMBox = null;
+      }
+      // Hooks are restored only while they still point at our wrappers so later owners are never clobbered.
+      for (const record of wrappedHooks.splice(0).reverse()) {
+        record.target[record.flagKey] = null;
+        if (record.target[record.methodName] !== record.wrapped) continue;
+        if (record.hadOwn) {
+          record.target[record.methodName] = record.orig;
+        } else {
+          delete record.target[record.methodName];
+        }
+      }
       domboxEl.remove();
     },
   };
 
-  Object.defineProperty(node, "_iseqDomboxApplyingInitial", {
-    get: () => applyingInitialSize,
-    configurable: true,
-  });
-  Object.defineProperty(node, "_iseqDomboxUserResized", {
-    set: (v) => {
-      userResized = !!v;
-    },
-    get: () => userResized,
-    configurable: true,
-  });
-  Object.defineProperty(node, "_iseqDomboxRestored", {
-    set: (v) => {
-      restoredFromWorkflow = !!v;
-    },
-    get: () => restoredFromWorkflow,
-    configurable: true,
-  });
   node._iseqUIDOMBox = controller;
 
   return controller;

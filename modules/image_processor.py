@@ -1,5 +1,9 @@
-"""ComfyUI-ImageSequencer image scanning, sorting, validation, loading, and sizing.
+# modules/image_processor.py
+# Image scanning, sorting, validation, loading, and size/crop policy transformations.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
 
+"""
 Responsibility boundaries:
 - ImageScanner / ImageSorter / ImageValidator / ImageLoader / ImageTransformer
 - Depends only on models.py and utils/helpers.py

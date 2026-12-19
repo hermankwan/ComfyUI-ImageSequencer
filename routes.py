@@ -1,16 +1,26 @@
-"""ComfyUI-ImageSequencer HTTP routes (/iseq/*)."""
+# routes.py
+# HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused migrate_doc import for release
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
 import posixpath
+import re
+import shutil
+import sys
 import threading
 import time
 import traceback
+import unicodedata
+import uuid
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 from PIL import Image
@@ -25,15 +35,37 @@ except Exception as exc:
 import folder_paths
 
 from .modules.image_processor import ImageScanner, ImageSorter, ImageValidator
-from .modules.models import (
-    IMAGE_EXTS,
-    THUMB_DEFAULT,
-    THUMB_MAX,
-    THUMB_MIN,
+from .modules.snapshot_store import (
+    SnapshotStore,
+    delete_snapshot_files,
+    find_adoption_candidates,
+    canonical_node_uid,
+    compute_name_code,
+    empty_section,
+    fnv1a_utf8,
+    migrate_checkpoint,
+    normalize_members,
+    normalize_section,
+    parse_legacy_section_key,
+    write_json_atomic,
+)
+from .modules import cache_store, upload_store
+from .modules.models import IMAGE_EXTS, THUMB_DEFAULT, THUMB_MAX, THUMB_MIN
+from .modules.path_registry import (
+    add_material_root,
+    get_material_roots,
+    is_registered_source,
+    is_within_material_roots,
+    register_snapshot_sources,
+    register_sources,
+    remove_material_root,
+    set_browse_enabled,
 )
 from .nodes.saver import (
     _CONFIG_LOCK as _SAVER_CONFIG_LOCK,
     ensure_and_read_saver_fields,
+    render_saver_fields,
+    save_saver_fields_config,
 )
 from .utils.helpers import clamp, is_supported_ext, normalize_dir
 
@@ -51,6 +83,18 @@ _CONFIG_LOCK = (
 _UPLOAD_SEQ = 0
 _UPLOAD_SEQ_LOCK = threading.Lock()
 MAX_STEM_LEN = 64
+MAX_UPLOAD_FILES = 2000
+MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 1024 * 1024 * 1024
+
+SNAPSHOT_DIR_NAME = "snapshots"
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_TEMP_SEGMENT_RE = re.compile(r"(?:^|/)(?:temp|tmp|cache)(?:/|$)", re.IGNORECASE)
+_VALID_SECTIONS = {"queuer", "loader", "saver", "viewer", "timer"}
+_SNAPSHOT_STORE = SnapshotStore()
+_SNAP_4SEG_RE = re.compile(r"^ss_([A-Za-z0-9_-]+)_([A-Za-z0-9_-]+)_([0-9a-fA-F]{8})\.json$")
+
+# --- Path & File Helpers ---
 
 
 def _next_upload_suffix() -> str:
@@ -60,8 +104,30 @@ def _next_upload_suffix() -> str:
         return f"{int(time.time()) % 100000}_{_UPLOAD_SEQ}"
 
 
-def _json_error(message: str, status: int = 200) -> web.Response:
-    return web.json_response({"ok": False, "error": message}, status=status)
+def _normalize_nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", str(text or ""))
+
+
+def _is_hidden_or_macos_meta(name_or_path: str) -> bool:
+    clean = _normalize_nfc(name_or_path).strip().replace("\\", "/")
+    if not clean:
+        return False
+    lower = clean.lower()
+    if (
+        "imagemetadatastrippertemp" in lower
+        or "bravesoftware" in lower
+        or "brave-browser" in lower
+        or "user data" in lower
+        or "ebwebview" in lower
+        or "/appdata/local/temp" in lower
+        or bool(_TEMP_SEGMENT_RE.search(clean))
+    ):
+        return True
+    parts = [p for p in clean.split("/") if p and p not in (".", "..")]
+    return any(
+        part == ".DS_Store" or part.startswith("._") or part == "__MACOSX"
+        for part in parts
+    )
 
 
 def _get_plugin_root() -> Path:
@@ -71,327 +137,441 @@ def _get_plugin_root() -> Path:
     return here.parent
 
 
-def _get_config_dir() -> Path:
-    config_dir = _get_plugin_root() / "config"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    return config_dir
+def _get_snapshots_dir() -> Path:
+    snap_dir = _get_plugin_root() / SNAPSHOT_DIR_NAME
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    return snap_dir
 
 
-def _get_config_file_path(filename: str) -> Path:
-    return _get_config_dir() / filename
+def _compute_checksum(value: str) -> str:
+    return fnv1a_utf8(str(value or ""))
 
 
-def _read_json_store(path: Path, default_factory) -> dict:
-    fallback = default_factory()
-    if not path.exists():
-        return fallback
+def _sanitize_token(raw: str) -> str:
+    return _SAFE_TOKEN_RE.sub("_", str(raw or "").strip()).strip("_")
+
+
+def _clean_workflow_name(raw: Any, fallback: str = "") -> str:
+    cleaned = _normalize_nfc(str(raw or "")).strip().replace("\\", "/")
+    if "/" in cleaned:
+        cleaned = cleaned.split("/")[-1].strip()
+    if cleaned:
+        return cleaned
+    fb = _normalize_nfc(str(fallback or "")).strip().replace("\\", "/")
+    if "/" in fb:
+        fb = fb.split("/")[-1].strip()
+    return fb
+
+
+def _is_within_directory(target_path: str, base_dir: str) -> bool:
     try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return fallback
-        merged = dict(fallback)
-        merged["version"] = int(data.get("version") or fallback.get("version", 1))
-        merged["updatedAt"] = int(data.get("updatedAt") or 0)
-        for k, v in fallback.items():
-            if k in ("version", "updatedAt"):
-                continue
-            if isinstance(v, dict):
-                merged[k] = dict(data[k]) if isinstance(data.get(k), dict) else {}
-            elif k in data:
-                merged[k] = data[k]
-        return merged
-    except Exception:
-        return fallback
-
-
-def _write_json_store_atomic(path: Path, store: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(store, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
-
-
-def _default_queuer_store() -> dict:
-    return {"version": 1, "updatedAt": 0, "checkpoints": {}}
-
-
-def _default_loader_store() -> dict:
-    return {"version": 1, "updatedAt": 0, "sequences": {}, "pending_clear": {}}
-
-
-def _has_loader_sequence_payload(raw_seq: object) -> bool:
-    if not isinstance(raw_seq, dict):
-        return False
-    if str(raw_seq.get("directory") or "").strip():
-        return True
-    for field in ("uploadedFiles", "files", "items"):
-        val = raw_seq.get(field)
-        if isinstance(val, list) and len(val) > 0:
-            return True
-    try:
-        return int(raw_seq.get("total") or 0) > 0
-    except (TypeError, ValueError):
-        return False
-
-
-def _normalize_loader_sequence_obj(raw_seq: dict, fallback_ts: int) -> dict:
-    uploaded_files = raw_seq.get("uploadedFiles")
-    clean_uploaded = (
-        [str(x) for x in uploaded_files if isinstance(x, str) and x.strip()]
-        if isinstance(uploaded_files, list)
-        else []
-    )
-    raw_items = raw_seq.get("items")
-    clean_items = raw_items if isinstance(raw_items, list) else []
-    raw_files = raw_seq.get("files")
-    clean_files = (
-        [str(x) for x in raw_files if isinstance(x, str) and x.strip()]
-        if isinstance(raw_files, list)
-        else []
-    )
-    try:
-        total_val = max(
-            0, int(raw_seq.get("total", len(clean_files) or len(clean_items)))
+        return (
+            os.path.commonpath([os.path.realpath(target_path), os.path.realpath(base_dir)])
+            == os.path.realpath(base_dir)
         )
-    except (TypeError, ValueError):
-        total_val = len(clean_files) or len(clean_items)
-
-    return {
-        "directory": str(raw_seq.get("directory") or ""),
-        "includeSubfolders": bool(raw_seq.get("includeSubfolders", False)),
-        "fileTypes": str(raw_seq.get("fileTypes") or "all"),
-        "sortOrder": str(raw_seq.get("sortOrder") or "natural"),
-        "sourceType": str(raw_seq.get("sourceType") or "local_path"),
-        "uploadedFiles": clean_uploaded,
-        "total": total_val,
-        "items": clean_items,
-        "files": clean_files,
-        "updatedAt": int(raw_seq.get("updatedAt") or fallback_ts),
-    }
+    except ValueError:
+        return False
 
 
-def _sanitize_node_scope(raw_node_id: str) -> str:
-    cleaned = "".join(
-        ch if (ch.isalnum() or ch in ("_", "-")) else "_"
-        for ch in str(raw_node_id or "").strip()
-    )
-    return cleaned[:32]
+def _resolve_snapshot_file(
+    workflow_uid: str = "",
+    checksum: str = "",
+    file_path: str = "",
+    queuer_id: str = "",
+    workflow_name: str = "",
+    *,
+    create_if_missing: bool = False,
+) -> tuple[str, str, Path | None]:
+    """Resolve the one snapshot file; a UID mismatch returns the mismatch sentinel."""
+    snap_dir = _get_snapshots_dir()
+    clean_uid = _sanitize_token(workflow_uid)
+    clean_qid = _sanitize_token(queuer_id)
+    raw_fp = str(file_path or "").strip().replace("\\", "/")
+    if raw_fp:
+        base_name = os.path.basename(raw_fp)
+        m4 = _SNAP_4SEG_RE.fullmatch(base_name)
+        if not m4:
+            return "__mismatch__", "", None
+        uid_part, q_part, cs_part = m4.group(1), m4.group(2), m4.group(3).lower()
+        if (clean_uid and uid_part != clean_uid) or (clean_qid and q_part != clean_qid):
+            return "__mismatch__", "", None
+        candidate = (snap_dir / base_name).resolve()
+        if not _is_within_directory(str(candidate), str(snap_dir)):
+            return "__mismatch__", "", None
+        if create_if_missing or candidate.is_file():
+            return uid_part, cs_part, candidate
+        return uid_part, cs_part, None
+    if not clean_uid or not clean_qid:
+        return "", "", None
+    clean_cs = re.sub(r"[^0-9a-fA-F]", "", str(checksum or "")).lower()[:8]
+    if len(clean_cs) != 8:
+        clean_cs = compute_name_code(workflow_name) if workflow_name else _compute_checksum(clean_uid)
+    candidate = (snap_dir / f"ss_{clean_uid}_{clean_qid}_{clean_cs}.json").resolve()
+    if not _is_within_directory(str(candidate), str(snap_dir)):
+        return "__mismatch__", "", None
+    if create_if_missing or candidate.is_file():
+        return clean_uid, clean_cs, candidate
+    return clean_uid, clean_cs, None
 
 
 def _get_comfy_root_and_input() -> tuple[str, str]:
-    """Resolve real ComfyUI root directory and input directory via folder_paths."""
     try:
         raw_input = folder_paths.get_input_directory()
     except Exception:
         raw_input = ""
-
-    if raw_input:
-        input_dir = os.path.abspath(os.path.expanduser(raw_input))
-    else:
-        input_dir = os.path.abspath(os.path.join(os.getcwd(), "input"))
-
+    input_dir = (
+        os.path.abspath(os.path.expanduser(raw_input))
+        if raw_input
+        else os.path.abspath(os.path.join(os.getcwd(), "input"))
+    )
     comfy_root = os.path.abspath(os.path.join(input_dir, ".."))
     return comfy_root, input_dir
 
 
 def _resolve_browse_target(raw_dir: str) -> str:
-    """Map placeholder/relative 'ComfyUI[/input]' paths to actual ComfyUI installation paths."""
     comfy_root, input_dir = _get_comfy_root_and_input()
-    cleaned = normalize_dir(raw_dir).strip().strip('"').strip("'")
-
+    cleaned = _normalize_nfc(normalize_dir(raw_dir)).strip().strip('"').strip("'")
     if not cleaned:
-        return (
-            input_dir
-            if os.path.isdir(input_dir)
-            else (
-                comfy_root
-                if os.path.isdir(comfy_root)
-                else os.path.abspath(os.getcwd())
-            )
-        )
+        return input_dir if os.path.isdir(input_dir) else comfy_root
 
     norm_slashes = cleaned.replace("\\", "/").strip("/")
     lower_norm = norm_slashes.lower()
-
     if lower_norm in ("comfyui/input", "comfyui\\input"):
         return input_dir
     if lower_norm == "comfyui":
         return comfy_root
-
     if lower_norm.startswith("comfyui/"):
-        sub_rel = norm_slashes[len("comfyui/") :]
-        candidate = os.path.abspath(os.path.join(comfy_root, sub_rel))
+        candidate = os.path.abspath(os.path.join(comfy_root, norm_slashes[len("comfyui/") :]))
         if os.path.exists(candidate):
             return candidate
 
     expanded = os.path.expanduser(cleaned)
     if os.path.isabs(expanded):
         return os.path.abspath(expanded)
-
     from_root = os.path.abspath(os.path.join(comfy_root, expanded))
-    if os.path.exists(from_root):
-        return from_root
-    return os.path.abspath(os.path.join(os.getcwd(), expanded))
-
-
-def _is_within_directory(target_path: str, base_dir: str) -> bool:
-    real_target = os.path.realpath(target_path)
-    real_base = os.path.realpath(base_dir)
-    try:
-        return os.path.commonpath([real_target, real_base]) == real_base
-    except ValueError:
-        return False
+    return from_root if os.path.exists(from_root) else os.path.abspath(os.path.join(os.getcwd(), expanded))
 
 
 def _shorten_stem_if_needed(stem: str, max_len: int = MAX_STEM_LEN) -> str:
-    clean_stem = (stem or "").strip() or "img"
+    clean_stem = _normalize_nfc(stem).strip() or "img"
     if len(clean_stem) <= max_len:
         return clean_stem
-    short_hash = hashlib.sha1(clean_stem.encode("utf-8", errors="ignore")).hexdigest()[
-        :6
-    ]
-    keep_len = max(8, max_len - len(short_hash) - 1)
-    return f"{clean_stem[:keep_len]}_{short_hash}"
+    digest = hashlib.sha1(clean_stem.encode("utf-8", errors="ignore")).hexdigest()[:6]
+    return f"{clean_stem[: max(8, max_len - len(digest) - 1)]}_{digest}"
 
 
 def _sanitize_upload_rel_path(raw_filename: str) -> str:
-    normalized = posixpath.normpath(raw_filename.replace("\\", "/").lstrip("/"))
+    normalized = posixpath.normpath(_normalize_nfc(raw_filename).replace("\\", "/").lstrip("/"))
     if not normalized or normalized in (".", ".."):
         return ""
-    parts = [part for part in normalized.split("/") if part and part != ".."]
+    parts = [p for p in normalized.split("/") if p and p != ".."]
     if not parts:
         return ""
 
     safe_parts: list[str] = []
     for idx, part in enumerate(parts):
-        is_last = idx == len(parts) - 1
-        if not is_last:
+        if _is_hidden_or_macos_meta(part):
+            return ""
+        if idx < len(parts) - 1:
             safe_parts.append(_shorten_stem_if_needed(part, max_len=40))
-            continue
-
-        stem, ext = posixpath.splitext(part)
-        if not ext:
-            ext = ".png"
-        safe_stem = _shorten_stem_if_needed(stem, max_len=MAX_STEM_LEN)
-        safe_parts.append(f"{safe_stem}{ext.lower()}")
-
+        else:
+            stem, ext = posixpath.splitext(part)
+            safe_parts.append(f"{_shorten_stem_if_needed(stem)}{(ext or '.png').lower()}")
     return "/".join(safe_parts)
 
 
-def _clear_directory_contents(dir_path: str, protected_root: str) -> None:
-    """Remove files and subdirectories inside a node-scoped upload folder without removing the folder itself."""
-    if not dir_path or not os.path.isdir(dir_path):
-        return
-    real_dir = os.path.realpath(dir_path)
-    real_root = os.path.realpath(protected_root)
-    if real_dir == real_root or not _is_within_directory(real_dir, real_root):
-        return
+# --- Snapshot Document Store ---
 
-    for entry in os.scandir(real_dir):
-        entry_real = os.path.realpath(entry.path)
-        if not _is_within_directory(entry_real, real_dir) or entry_real == real_dir:
-            continue
+
+def _snapshot_identity(
+    workflow_uid: str, queuer_id: str, rel_path: str, workflow_name: str, bound_path: str
+) -> dict[str, str]:
+    return {
+        "workflow_uid": workflow_uid,
+        "queuer_uid": queuer_id,
+        "workflow_name": workflow_name,
+        "bound_path": bound_path,
+        "file_name": os.path.basename(rel_path),
+        "file_path": rel_path,
+    }
+
+
+def _read_snapshot_doc(path: Path | None) -> dict[str, Any] | None:
+    if not path or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    write_json_atomic(path, payload)
+
+
+# --- HTTP Route Handlers ---
+
+
+def _json_error(message: str, status: int = 500) -> web.Response:
+    # Standard HTTP status plus the ok field older frontends branch on.
+    return web.json_response({"ok": False, "error": message}, status=status)
+
+
+def _default_material_roots() -> list[str]:
+    comfy_root, input_dir = _get_comfy_root_and_input()
+    # The input tree itself is a root so a junctioned input dir still covers
+    # scoped uploads after realpath resolution.
+    return [comfy_root, input_dir]
+
+
+def _is_scoped_upload_dir(directory: str) -> bool:
+    """Return True for input/iseq/<workflowUid>/<nodeUid>/... upload scopes."""
+    _comfy_root, input_dir = _get_comfy_root_and_input()
+    upload_root = os.path.join(input_dir, "iseq")
+    if not _is_within_directory(directory, upload_root):
+        return False
+    try:
+        parts = Path(os.path.realpath(directory)).relative_to(
+            Path(os.path.realpath(upload_root))
+        ).parts
+    except ValueError:
+        return False
+    return len(parts) >= 2 and _valid_scope_token(parts[0]) and _valid_scope_token(parts[1])
+
+
+def _browse_gate(directory: str) -> web.Response | None:
+    """Reject browse/list outside configured material roots or when browsing is disabled."""
+    # Scoped uploads are plugin-owned state; restoring them never needs a root grant,
+    # even when general browsing is disabled for remote deployments.
+    if _is_scoped_upload_dir(directory):
+        return None
+    info = get_material_roots(_default_material_roots())
+    if not info["browse_enabled"]:
+        return web.json_response(
+            {"ok": False, "code": "browse_disabled", "error": "Browse/list endpoints are disabled.", "roots": info["roots"]},
+            status=403,
+        )
+    if not is_within_material_roots(directory, _default_material_roots()):
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "outside_material_roots",
+                "error": "Directory is outside the configured material roots; add it as a material root first.",
+                "dir": _normalize_nfc(directory).replace(chr(92), "/"),
+                "roots": info["roots"],
+            },
+            status=403,
+        )
+    return None
+
+
+def _resolve_servable_image(raw_path: str) -> str | None:
+    """Resolve only registered sources, owned cache scopes, and scoped uploads."""
+    cached = cache_store.resolve_cache_path(None, raw_path)
+    if cached is not None:
+        return str(cached)
+    path = os.path.normpath(os.path.expanduser(str(raw_path or "").replace("\\", "/")))
+    if not path:
+        return None
+    if is_registered_source(path):
+        return path
+    _comfy_root, input_dir = _get_comfy_root_and_input()
+    upload_root = os.path.join(input_dir, "iseq")
+    if _is_within_directory(path, upload_root):
         try:
-            if entry.is_symlink() or entry.is_file():
-                os.unlink(entry_real)
-            elif entry.is_dir():
-                for sub_root, sub_dirs, sub_files in os.walk(entry_real, topdown=False):
-                    for fname in sub_files:
-                        try:
-                            os.unlink(os.path.join(sub_root, fname))
-                        except OSError:
-                            pass
-                    for dname in sub_dirs:
-                        try:
-                            os.rmdir(os.path.join(sub_root, dname))
-                        except OSError:
-                            pass
-                os.rmdir(entry_real)
-        except OSError:
-            pass
+            parts = Path(os.path.realpath(path)).relative_to(
+                Path(os.path.realpath(upload_root))
+            ).parts
+        except ValueError:
+            return None
+        # Scoped uploads are input/iseq/<workflowUid>/<nodeUid>/<folder>/...
+        if len(parts) >= 4 and _valid_scope_token(parts[0]) and _valid_scope_token(parts[1]):
+            return path
+    return None
+
+
+def _frame_cache_names(frames: Any, *, flagged_only: bool = False) -> list[str]:
+    names: list[str] = []
+    for frame in frames if isinstance(frames, list) else []:
+        if not isinstance(frame, dict):
+            continue
+        if flagged_only and str(frame.get("flag") or "none") == "none":
+            continue
+        for key in ("a_cache", "b_cache"):
+            name = os.path.basename(str(frame.get(key) or "").replace("\\", "/"))
+            if cache_store.parse_frame_filename(name):
+                names.append(name)
+    return names
+
+
+def _sync_viewer_cache_refs(workflow_uid: str, viewer_uid: str, section: Any) -> None:
+    frames = section.get("frames") if isinstance(section, dict) else None
+    cache_store.update_references(
+        None,
+        workflow_uid,
+        viewer_uid,
+        referenced=_frame_cache_names(frames),
+        flagged=_frame_cache_names(frames, flagged_only=True),
+    )
+
+
+def _sync_checkpoint_cache_marks(workflow_uid: str, checkpoint: Any, members: Any) -> None:
+    viewers = checkpoint.get("viewers") if isinstance(checkpoint, dict) else None
+    if isinstance(viewers, dict) and viewers:
+        cache_store.set_checkpoint_marks(
+            None,
+            workflow_uid,
+            {
+                uid: _frame_cache_names(entry.get("frames") if isinstance(entry, dict) else None)
+                for uid, entry in viewers.items()
+            },
+            has_checkpoint=True,
+        )
+        return
+    member_viewers = members.get("viewers") if isinstance(members, dict) else []
+    cache_store.set_checkpoint_marks(
+        None,
+        workflow_uid,
+        {str(uid): [] for uid in (member_viewers or [])},
+        has_checkpoint=False,
+    )
+
+
+def _unregistered_response(path: str) -> web.Response:
+    return web.json_response(
+        {
+            "ok": False,
+            "code": "unregistered_source",
+            "error": "Image path is not a registered source; load it through the Loader, browse, upload, or a snapshot first.",
+            "path": _normalize_nfc(path).replace(chr(92), "/"),
+        },
+        status=403,
+    )
+
+
+def _valid_scope_token(raw: Any) -> str:
+    return upload_store.valid_scope_token(raw)
+
+
+def _workflow_path_exists(raw_path: str) -> bool:
+    cleaned = _normalize_nfc(str(raw_path or "")).strip().strip('"').strip("'")
+    if not cleaned or not cleaned.lower().endswith(".json"):
+        return False
+    expanded = os.path.expanduser(cleaned.replace("\\", "/"))
+    if os.path.isabs(expanded):
+        return os.path.isfile(expanded)
+    comfy_root, _input_dir = _get_comfy_root_and_input()
+    candidates = [
+        os.path.join(comfy_root, expanded),
+        os.path.join(comfy_root, "user", "default", expanded),
+        os.path.join(comfy_root, "user", expanded),
+        os.path.join(comfy_root, "user", "default", "workflows", expanded),
+        os.path.join(os.getcwd(), expanded),
+    ]
+    return any(os.path.isfile(candidate) for candidate in candidates)
+
+
+@routes.post("/iseq/identity/path_exists")
+async def iseq_identity_path_exists(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON payload", status=400)
+    if not isinstance(payload, dict):
+        return _json_error("Invalid payload object", status=400)
+    return web.json_response({"ok": True, "exists": _workflow_path_exists(payload.get("path", ""))})
 
 
 @routes.get("/iseq/list")
 async def iseq_list(request: web.Request) -> web.Response:
-    raw_dir = request.query.get("dir", "")
-    raw_types = request.query.get("types", "all")
-    raw_subdirs = request.query.get("subdirs", "0")
-    raw_sort = request.query.get("sort", "natural")
-
-    directory = normalize_dir(raw_dir)
-    if not directory or not os.path.isdir(directory):
+    directory = _normalize_nfc(normalize_dir(request.query.get("dir", "")))
+    if not directory:
+        return web.json_response({"ok": True, "dir": directory, "total": 0, "files": []})
+    if not os.path.isdir(directory):
         return web.json_response(
-            {"ok": True, "dir": directory, "total": 0, "files": []}
+            {"ok": False, "code": "directory_not_found", "error": f"Directory does not exist: {directory!r}", "dir": directory, "total": 0, "files": []},
+            status=404,
         )
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
 
-    include_subdirs = raw_subdirs in ("1", "true", "True", "yes")
+    raw_types = request.query.get("types", "all")
+    include_subdirs = request.query.get("subdirs", "0") in ("1", "true", "True", "yes")
+    raw_sort = request.query.get("sort", "natural")
 
     try:
         result = ImageScanner.scan(directory, raw_types, include_subdirs)
+        result.files = [
+            f
+            for f in result.files
+            if not _is_hidden_or_macos_meta(getattr(f, "name", "") or getattr(f, "path", ""))
+        ]
         result.files = ImageSorter.sort(result.files, raw_sort)
         result.total = len(result.files)
+        register_sources(
+            files=[getattr(f, "path", "") for f in result.files], dirs=[directory]
+        )
+        return web.json_response(result.to_dict())
     except Exception as exc:
         return _json_error(f"Scan failed: {exc}")
-
-    return web.json_response(result.to_dict())
 
 
 @routes.get("/iseq/browse")
 async def iseq_browse(request: web.Request) -> web.Response:
-    raw_dir = request.query.get("dir", "")
-    directory = _resolve_browse_target(raw_dir)
-
+    directory = _resolve_browse_target(request.query.get("dir", ""))
     if not os.path.isdir(directory):
-        return _json_error(
-            f"Directory does not exist or is inaccessible: {directory!r}"
-        )
+        return _json_error(f"Directory does not exist: {directory!r}", status=404)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
 
-    dirs: list[dict] = []
-    files: list[dict] = []
+    dirs: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
     try:
-        entries = list(os.scandir(directory))
+        for entry in os.scandir(directory):
+            if _is_hidden_or_macos_meta(entry.name):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if entry.is_dir():
+                dirs.append(
+                    {
+                        "name": _normalize_nfc(entry.name),
+                        "path": _normalize_nfc(os.path.abspath(entry.path)).replace("\\", "/"),
+                        "is_dir": True,
+                        "mtime": st.st_mtime,
+                        "size": 0,
+                    }
+                )
+            elif entry.is_file() and is_supported_ext(entry.name, IMAGE_EXTS):
+                files.append(
+                    {
+                        "name": _normalize_nfc(entry.name),
+                        "is_dir": False,
+                        "mtime": st.st_mtime,
+                        "size": st.st_size,
+                    }
+                )
     except OSError as exc:
         return _json_error(f"Failed to read directory: {exc}")
 
-    for entry in entries:
-        try:
-            stat_info = entry.stat()
-        except OSError:
-            continue
-        if entry.is_dir():
-            abs_sub = os.path.abspath(entry.path).replace("\\", "/")
-            dirs.append(
-                {
-                    "name": entry.name,
-                    "path": abs_sub,
-                    "is_dir": True,
-                    "mtime": stat_info.st_mtime,
-                    "size": 0,
-                }
-            )
-        elif entry.is_file() and is_supported_ext(entry.name, IMAGE_EXTS):
-            files.append(
-                {
-                    "name": entry.name,
-                    "is_dir": False,
-                    "mtime": stat_info.st_mtime,
-                    "size": stat_info.st_size,
-                }
-            )
-
     dirs.sort(key=lambda item: item["name"].lower())
     files.sort(key=lambda item: item["name"].lower())
+    register_sources(
+        files=[os.path.join(directory, f["name"]) for f in files], dirs=[directory]
+    )
 
-    norm_dir = os.path.abspath(directory).replace("\\", "/")
+    norm_dir = _normalize_nfc(os.path.abspath(directory)).replace("\\", "/")
     parent_raw = os.path.dirname(directory)
     parent = (
         None
         if parent_raw == directory
-        else os.path.abspath(parent_raw).replace("\\", "/")
+        else _normalize_nfc(os.path.abspath(parent_raw)).replace("\\", "/")
     )
-
     return web.json_response(
         {
             "ok": True,
@@ -406,115 +586,370 @@ async def iseq_browse(request: web.Request) -> web.Response:
 
 @routes.get("/iseq/thumb")
 async def iseq_thumb(request: web.Request) -> web.Response:
-    raw_path = request.query.get("path", "")
-    raw_size = request.query.get("size", str(THUMB_DEFAULT))
-
-    path = raw_path.strip().strip('"').strip("'").replace("\\", "/")
-    path = os.path.normpath(os.path.expanduser(path))
-
-    if not path or not ImageValidator.exists(path):
+    raw_path = _normalize_nfc(request.query.get("path", "")).strip().strip('"').strip("'")
+    path = _resolve_servable_image(raw_path)
+    if path is None:
+        return _unregistered_response(raw_path)
+    if not ImageValidator.exists(path):
         return web.Response(status=404, text="File not found.")
 
     try:
-        size = clamp(int(raw_size), THUMB_MIN, THUMB_MAX)
+        size = clamp(int(request.query.get("size", str(THUMB_DEFAULT))), THUMB_MIN, THUMB_MAX)
     except (TypeError, ValueError):
         size = THUMB_DEFAULT
 
     try:
-        with Image.open(path) as image:
-            rgb_image = image.convert("RGB")
-            rgb_image.thumbnail((size, size))
-            buffer = io.BytesIO()
-            rgb_image.save(buffer, format="JPEG", quality=85)
+        with Image.open(path) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((size, size))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=85)
             return web.Response(
-                body=buffer.getvalue(),
+                body=buf.getvalue(),
                 content_type="image/jpeg",
                 headers={"Cache-Control": "public, max-age=3600"},
             )
     except Exception as exc:
-        return web.Response(status=500, text=f"Thumbnail generation failed: {exc}")
+        return web.Response(status=500, text=f"Thumbnail failed: {exc}")
+
+
+@routes.get("/iseq/image")
+async def iseq_image(request: web.Request) -> web.Response:
+    raw_path = _normalize_nfc(request.query.get("path", "")).strip().strip('"').strip("'")
+    path = _resolve_servable_image(raw_path)
+    if path is None:
+        return _unregistered_response(raw_path)
+    if not ImageValidator.exists(path):
+        return web.Response(status=404, text="File not found.")
+
+    ext = os.path.splitext(path)[1].lower()
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+    }
+    return web.FileResponse(
+        path=path,
+        headers={"Content-Type": mime_map.get(ext, "application/octet-stream")},
+    )
+
+
+def _is_known_output_path(path: str) -> bool:
+    """Allow existence checks only for registered sources and the output tree."""
+    if is_registered_source(path):
+        return True
+    try:
+        return _is_within_directory(path, folder_paths.get_output_directory())
+    except Exception:
+        return False
+
+
+@routes.post("/iseq/saver/exists")
+async def iseq_saver_exists(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    raw_paths = payload.get("paths") if isinstance(payload, dict) else []
+    exists: dict[str, bool] = {}
+    for raw in (raw_paths or [])[:300]:
+        path = os.path.normpath(os.path.expanduser(str(raw or "").replace("\\", "/")))
+        # Unknown paths report False without leaking filesystem state.
+        exists[str(raw)] = bool(path and _is_known_output_path(path) and os.path.isfile(path))
+    return web.json_response({"ok": True, "exists": exists})
+
+
+@routes.post("/iseq/saver/open_folder")
+async def iseq_saver_open_folder(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    raw = str(payload.get("path") or "") if isinstance(payload, dict) else ""
+    path = os.path.normpath(os.path.expanduser(raw.replace("\\", "/")))
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    if not folder or not _is_known_output_path(folder) or not os.path.isdir(folder):
+        return web.json_response(
+            {"ok": False, "code": "unregistered_source", "error": "Folder is not a known output location."},
+            status=403,
+        )
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(folder)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            import subprocess
+
+            subprocess.Popen(["open", folder])
+        else:
+            import subprocess
+
+            subprocess.Popen(["xdg-open", folder])
+    except Exception as exc:
+        return web.json_response({"ok": False, "code": "open_failed", "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "dir": folder})
+
+
+@routes.get("/iseq/roots")
+async def iseq_roots_get(request: web.Request) -> web.Response:
+    info = get_material_roots(_default_material_roots())
+    return web.json_response({"ok": True, **info})
+
+
+@routes.post("/iseq/roots")
+async def iseq_roots_post(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON payload", status=400)
+    if not isinstance(payload, dict):
+        return _json_error("Invalid payload object", status=400)
+    action = str(payload.get("action") or "add").strip().lower()
+    try:
+        if action == "add":
+            added = add_material_root(str(payload.get("path") or ""))
+            info = get_material_roots(_default_material_roots())
+            return web.json_response({"ok": True, "added": added, **info})
+        if action == "remove":
+            removed = remove_material_root(str(payload.get("path") or ""))
+            info = get_material_roots(_default_material_roots())
+            return web.json_response({"ok": True, "removed": removed, **info})
+        if action in ("set_enabled", "enable", "disable"):
+            enabled = bool(payload.get("enabled", action == "enable"))
+            set_browse_enabled(enabled)
+            info = get_material_roots(_default_material_roots())
+            return web.json_response({"ok": True, **info})
+    except ValueError as exc:
+        return web.json_response({"ok": False, "code": "invalid_material_root", "error": str(exc)}, status=400)
+    return _json_error("Unknown action", status=400)
+
+
+def _native_pick_folder(start_dir: str) -> str:
+    """Open the OS folder dialog on the server machine; raise RuntimeError when unavailable."""
+    if sys.platform not in ("win32", "linux"):
+        raise RuntimeError(f"native picker unsupported on {sys.platform}")
+    if sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise RuntimeError("no desktop display on the server")
+    import tkinter
+    from tkinter import filedialog
+
+    root = tkinter.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        picked = filedialog.askdirectory(
+            initialdir=start_dir if start_dir and os.path.isdir(start_dir) else None,
+            mustexist=True,
+            title="Select image folder",
+        )
+    finally:
+        root.destroy()
+    return str(picked or "")
+
+
+@routes.post("/iseq/pick-folder")
+async def iseq_pick_folder(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    start_dir = str(payload.get("dir") or "") if isinstance(payload, dict) else ""
+    try:
+        picked = await asyncio.wait_for(
+            asyncio.to_thread(_native_pick_folder, start_dir), timeout=180
+        )
+    except asyncio.TimeoutError:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "native_picker_timeout",
+                "error": "Native folder picker timed out waiting for a selection.",
+                "fallback": "server_browse",
+            },
+            status=503,
+        )
+    except Exception as exc:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "native_picker_unavailable",
+                "error": f"Native folder picker is unavailable on this server ({exc}).",
+                "fallback": "server_browse",
+            },
+            status=503,
+        )
+    if not picked:
+        # Cancel is a user choice, not a failure: no Server drawer fallback.
+        return web.json_response(
+            {"ok": False, "code": "native_picker_cancelled", "error": "Folder selection was cancelled."}
+        )
+    picked_dir = os.path.abspath(picked)
+    try:
+        add_material_root(picked_dir)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "code": "invalid_material_root", "error": str(exc)}, status=400)
+    return web.json_response(
+        {"ok": True, "dir": _normalize_nfc(picked_dir).replace(chr(92), "/"), "added_as_root": True}
+    )
 
 
 @routes.post("/iseq/upload")
 async def iseq_upload(request: web.Request) -> web.Response:
+    """Validate every file first, then atomically replace one scoped source folder."""
     try:
         reader = await request.multipart()
-        _, input_dir = _get_comfy_root_and_input()
-        saved_files: list[str] = []
-        node_scope = ""
-        pending_parts: list[tuple[str, bytes]] = []
+        _comfy_root, input_dir = _get_comfy_root_and_input()
+        fields: dict[str, str] = {}
+        pending: list[tuple[str, bytes]] = []
+        total_bytes = 0
 
         while True:
             part = await reader.next()
             if part is None:
                 break
-            if part.name == "node_id":
-                raw_val = (
-                    (await part.read(decode=False))
-                    .decode("utf-8", errors="ignore")
-                    .strip()
+            if part.name in ("workflow_uid", "node_uid", "source_folder", "node_id"):
+                fields[part.name] = (
+                    (await part.read(decode=False)).decode("utf-8", errors="ignore").strip()
                 )
-                if raw_val and raw_val != "-1" and not raw_val.startswith("-"):
-                    node_scope = _sanitize_node_scope(raw_val)
                 continue
             if part.name != "file" or not part.filename:
                 continue
-            if not is_supported_ext(part.filename, IMAGE_EXTS):
-                continue
-
+            clean_name = _normalize_nfc(part.filename)
             buf = bytearray()
             while True:
                 chunk = await part.read_chunk()
                 if not chunk:
                     break
                 buf.extend(chunk)
-            pending_parts.append((part.filename, bytes(buf)))
+                if len(buf) > MAX_UPLOAD_FILE_BYTES:
+                    return web.json_response(
+                        {"ok": False, "code": "upload_too_large", "error": f"File exceeds {MAX_UPLOAD_FILE_BYTES} bytes: {clean_name}"},
+                        status=413,
+                    )
+            total_bytes += len(buf)
+            if total_bytes > MAX_UPLOAD_TOTAL_BYTES or len(pending) >= MAX_UPLOAD_FILES:
+                return web.json_response(
+                    {"ok": False, "code": "upload_too_large", "error": "Upload exceeds the file count or total size limit."},
+                    status=413,
+                )
+            pending.append((clean_name, bytes(buf)))
 
-        base_target_dir = (
-            os.path.join(input_dir, "iseq", f"n{node_scope}")
-            if node_scope
-            else input_dir
-        )
-        os.makedirs(base_target_dir, exist_ok=True)
+        workflow_uid = _valid_scope_token(fields.get("workflow_uid"))
+        node_uid = _valid_scope_token(fields.get("node_uid"))
+        if not workflow_uid or not node_uid:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "missing_upload_scope",
+                    "error": "Upload requires valid workflow_uid and node_uid form fields.",
+                },
+                status=400,
+            )
+        if not pending:
+            return web.json_response(
+                {"ok": False, "code": "no_valid_files", "error": "No image files were uploaded."},
+                status=400,
+            )
 
-        if node_scope:
-            _clear_directory_contents(base_target_dir, input_dir)
-
-        for raw_filename, file_bytes in pending_parts:
-            safe_rel_path = _sanitize_upload_rel_path(raw_filename)
-            if not safe_rel_path or not is_supported_ext(safe_rel_path, IMAGE_EXTS):
-                continue
-
-            target_path = os.path.join(base_target_dir, safe_rel_path)
-            if not _is_within_directory(target_path, base_target_dir):
-                continue
-
-            target_dir = os.path.dirname(target_path)
-            if target_dir:
-                os.makedirs(target_dir, exist_ok=True)
-
-            final_rel_path = safe_rel_path
-            final_path = target_path
-            if os.path.exists(final_path):
-                stem, ext = os.path.splitext(safe_rel_path)
-                short_stem = _shorten_stem_if_needed(stem, max_len=MAX_STEM_LEN - 12)
-                final_rel_path = f"{short_stem}_{_next_upload_suffix()}{ext}"
-                final_path = os.path.join(base_target_dir, final_rel_path)
-
+        # Validate names, extensions, and image headers before touching the old sequence.
+        validated: list[tuple[str, bytes]] = []
+        for clean_name, data_bytes in pending:
+            if _is_hidden_or_macos_meta(clean_name) or not is_supported_ext(clean_name, IMAGE_EXTS):
+                return web.json_response(
+                    {"ok": False, "code": "invalid_upload_file", "error": f"Unsupported upload file: {clean_name}"},
+                    status=400,
+                )
+            rel = _sanitize_upload_rel_path(clean_name)
+            if not rel or not is_supported_ext(rel, IMAGE_EXTS):
+                return web.json_response(
+                    {"ok": False, "code": "invalid_upload_file", "error": f"Invalid upload path: {clean_name}"},
+                    status=400,
+                )
             try:
-                with open(final_path, "wb") as out_file:
-                    out_file.write(file_bytes)
+                with Image.open(io.BytesIO(data_bytes)) as probe:
+                    probe.verify()
             except Exception:
-                continue
+                return web.json_response(
+                    {"ok": False, "code": "invalid_upload_file", "error": f"File is not a readable image: {clean_name}"},
+                    status=400,
+                )
+            validated.append((rel, data_bytes))
 
-            rel_to_input = os.path.relpath(final_path, input_dir).replace("\\", "/")
-            saved_files.append(rel_to_input)
+        raw_source = fields.get("source_folder") or ""
+        if not raw_source:
+            first_parts = validated[0][0].split("/")
+            raw_source = first_parts[0] if len(first_parts) > 1 else "upload"
+        source_folder = _shorten_stem_if_needed(
+            re.sub(
+                r'[<>:"|?*\x00-\x1f/\\]',
+                "_",
+                os.path.basename(raw_source.replace(chr(92), "/")),
+            ).strip(" .")
+            or "upload",
+            max_len=40,
+        )
 
+        scope_dir = os.path.join(input_dir, "iseq", workflow_uid, node_uid)
+        target_dir = os.path.join(scope_dir, source_folder)
+        staging_dir = os.path.join(scope_dir, f".staging-{uuid.uuid4().hex}")
+        staging_target = os.path.join(staging_dir, source_folder)
+        os.makedirs(staging_target, exist_ok=True)
+        saved_files: list[str] = []
+        try:
+            for rel, data_bytes in validated:
+                rel_parts = rel.split("/")
+                inner_rel = "/".join(rel_parts[1:]) if rel_parts[0] == source_folder and len(rel_parts) > 1 else rel
+                target = os.path.join(staging_target, inner_rel)
+                if not _is_within_directory(target, staging_target):
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                final_path = target
+                if os.path.exists(final_path):
+                    stem, ext = os.path.splitext(inner_rel)
+                    final_path = os.path.join(
+                        staging_target,
+                        f"{_shorten_stem_if_needed(stem, max_len=MAX_STEM_LEN - 12)}_{_next_upload_suffix()}{ext}",
+                    )
+                with open(final_path, "wb") as f:
+                    f.write(data_bytes)
+                saved_files.append(
+                    _normalize_nfc(
+                        os.path.join("iseq", workflow_uid, node_uid, source_folder, os.path.relpath(final_path, staging_target))
+                    ).replace(chr(92), "/")
+                )
+            # Swap only after staging succeeded; roll the old folder back on failure.
+            backup_dir = os.path.join(scope_dir, f".old-{uuid.uuid4().hex}")
+            had_old = os.path.isdir(target_dir)
+            if had_old:
+                os.replace(target_dir, backup_dir)
+            try:
+                os.replace(staging_target, target_dir)
+            except Exception:
+                if had_old and os.path.isdir(backup_dir) and not os.path.isdir(target_dir):
+                    os.replace(backup_dir, target_dir)
+                raise
+            if had_old:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+        register_sources(
+            files=[os.path.join(input_dir, rel) for rel in saved_files], dirs=[target_dir]
+        )
         return web.json_response(
             {
                 "ok": True,
-                "dir": base_target_dir.replace("\\", "/"),
+                "dir": _normalize_nfc(target_dir).replace(chr(92), "/"),
                 "files": saved_files,
+                "workflow_uid": workflow_uid,
+                "node_uid": node_uid,
+                "source_folder": source_folder,
             }
         )
     except Exception as exc:
@@ -524,82 +959,117 @@ async def iseq_upload(request: web.Request) -> web.Response:
 
 @routes.post("/iseq/delete")
 async def iseq_delete(request: web.Request) -> web.Response:
+    """Delete listed files or the whole exact workflow/Loader upload scope."""
     try:
         payload = await request.json()
-        files = payload.get("files", [])
-        if not files:
-            return web.json_response({"ok": True, "deleted": 0})
+    except Exception:
+        return _json_error("Invalid JSON payload", status=400)
+    if not isinstance(payload, dict):
+        return _json_error("Invalid payload object", status=400)
+    workflow_uid = _valid_scope_token(payload.get("workflow_uid"))
+    node_uid = _valid_scope_token(payload.get("node_uid"))
+    if not workflow_uid or not node_uid:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "missing_delete_scope",
+                "error": "Delete requires valid workflow_uid and node_uid; nothing was deleted.",
+                "deleted": 0,
+                "rejected": [],
+                "failed": [],
+            },
+            status=400,
+        )
+    _comfy_root, input_dir = _get_comfy_root_and_input()
+    # Whole-scope cleanup never trusts a client path, only exact identity.
+    if payload.get("clear_scope"):
+        return web.json_response(
+            upload_store.clear_upload_scope(input_dir, workflow_uid, node_uid)
+        )
+    return web.json_response(
+        upload_store.delete_uploaded_files(
+            input_dir, workflow_uid, node_uid, payload.get("files", [])
+        )
+    )
 
-        _, input_dir = _get_comfy_root_and_input()
-        real_input_dir = os.path.realpath(input_dir)
-        deleted_count = 0
-        deleted_rel_set: set[str] = set()
-        candidate_dirs: set[str] = set()
 
-        for rel_file in files:
-            if not isinstance(rel_file, str) or not rel_file:
-                continue
-            norm_rel = rel_file.replace("\\", "/").lstrip("/")
-            candidate_path = os.path.join(input_dir, norm_rel)
-            if (
-                _is_within_directory(candidate_path, input_dir)
-                and os.path.realpath(candidate_path) != real_input_dir
-                and os.path.isfile(candidate_path)
-            ):
-                parent_dir = os.path.dirname(os.path.realpath(candidate_path))
-                os.remove(candidate_path)
-                deleted_count += 1
-                deleted_rel_set.add(norm_rel)
-                if parent_dir != real_input_dir:
-                    candidate_dirs.add(parent_dir)
+@routes.get("/iseq/cache/stats")
+async def iseq_cache_stats(request: web.Request) -> web.Response:
+    return web.json_response({"ok": True, **cache_store.cache_stats(None)})
 
-        for d in sorted(candidate_dirs, key=len, reverse=True):
-            curr = d
-            while (
-                curr
-                and curr != real_input_dir
-                and _is_within_directory(curr, real_input_dir)
-            ):
-                try:
-                    if os.path.isdir(curr) and not os.listdir(curr):
-                        os.rmdir(curr)
-                        curr = os.path.dirname(curr)
-                    else:
-                        break
-                except OSError:
-                    break
 
-        if deleted_rel_set:
-            seq_path = _get_config_file_path("loader_sequences.json")
-            with _CONFIG_LOCK:
-                store = _read_json_store(seq_path, _default_loader_store)
-                pending_map = store["pending_clear"]
-                changed = False
-                for p_key, p_rec in list(pending_map.items()):
-                    if not isinstance(p_rec, dict) or not isinstance(
-                        p_rec.get("sequence"), dict
-                    ):
-                        continue
-                    up_list = p_rec["sequence"].get("uploadedFiles")
-                    if isinstance(up_list, list):
-                        filtered = [
-                            f
-                            for f in up_list
-                            if str(f).replace("\\", "/").lstrip("/")
-                            not in deleted_rel_set
-                        ]
-                        if len(filtered) != len(up_list):
-                            p_rec["sequence"]["uploadedFiles"] = filtered
-                            if not _has_loader_sequence_payload(p_rec["sequence"]):
-                                pending_map.pop(p_key, None)
-                            changed = True
-                if changed:
-                    store["updatedAt"] = int(time.time() * 1000)
-                    _write_json_store_atomic(seq_path, store)
+@routes.post("/iseq/cache/refs")
+async def iseq_cache_refs(request: web.Request) -> web.Response:
+    """Sync one viewer's referenced/flagged cache names for quota eviction."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON payload", status=400)
+    if not isinstance(payload, dict):
+        return _json_error("Invalid payload object", status=400)
+    updated = cache_store.update_references(
+        None,
+        payload.get("workflow_uid"),
+        payload.get("viewer_uid"),
+        referenced=payload.get("referenced") if isinstance(payload.get("referenced"), list) else None,
+        flagged=payload.get("flagged") if isinstance(payload.get("flagged"), list) else None,
+        member=bool(payload["member"]) if isinstance(payload.get("member"), bool) else None,
+    )
+    if not updated:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "cache_scope_not_found",
+                "error": "Cache scope does not exist or its owner does not match.",
+            },
+            status=404,
+        )
+    return web.json_response({"ok": True})
 
-        return web.json_response({"ok": True, "deleted": deleted_count})
-    except Exception as exc:
-        return _json_error(f"Delete failed: {exc}")
+
+@routes.post("/iseq/cache/clear")
+async def iseq_cache_clear(request: web.Request) -> web.Response:
+    """Exact scoped deletion only; legacy guess payloads delete nothing."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON payload", status=400)
+    if not isinstance(payload, dict):
+        return _json_error("Invalid payload object", status=400)
+    try:
+        if payload.get("scope") == "all":
+            if payload.get("confirm") is not True:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "code": "confirmation_required",
+                        "error": "Global cache clear requires confirm=true.",
+                        **cache_store.cache_stats(None),
+                    },
+                    status=400,
+                )
+            result = cache_store.clear_all(None)
+        else:
+            viewer_uids = payload.get("viewer_uids")
+            if not isinstance(viewer_uids, list):
+                raise cache_store.CacheScopeError(
+                    "missing_cache_scope",
+                    "Cache clear requires workflow_uid and viewer_uids, or scope=all with confirm.",
+                )
+            result = cache_store.clear_scopes(None, payload.get("workflow_uid"), viewer_uids)
+    except cache_store.CacheScopeError as exc:
+        return web.json_response(
+            {"ok": False, "code": exc.code, "error": str(exc), "removed_files": 0},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "deleted": result["removed_files"],
+            "removed": result["removed_files"],
+            **result,
+        }
+    )
 
 
 @routes.post("/iseq/queuer_checkpoint")
@@ -608,227 +1078,317 @@ async def iseq_queuer_checkpoint(request: web.Request) -> web.Response:
         payload = await request.json()
     except Exception:
         return _json_error("Invalid JSON payload", status=400)
-
     if not isinstance(payload, dict):
         return _json_error("Invalid payload object", status=400)
 
-    action = str(payload.get("action") or ("clear" if payload.get("clear") else "save"))
-    key = str(payload.get("key") or "").strip()
-    if not key:
-        return _json_error("Missing checkpoint key", status=400)
+    action = str(payload.get("action") or "get").strip().lower()
+    if action not in ("get", "save", "clear"):
+        return _json_error("Unknown action", status=400)
+    wf_uid = _sanitize_token(str(payload.get("workflow_uid") or "").strip())
+    queuer_id = _sanitize_token(str(payload.get("queuer_id") or "").strip())
+    wf_name = _clean_workflow_name(payload.get("workflow_name"), "")
+    checksum = str(payload.get("name_code") or payload.get("checksum") or "").strip()
+    file_path = str(payload.get("file_path") or "").strip()
+    bound_path = str(payload.get("bound_path") or "").strip().replace("\\", "/")
+    raw_ckpt = payload.get("checkpoint") if isinstance(payload.get("checkpoint"), dict) else None
+    expected_version = payload.get("expected_version")
 
-    ckpt_path = _get_config_file_path("queuer_checkpoints.json")
-    now_ms = int(time.time() * 1000)
+    resolved_uid, resolved_cs, target_file = _resolve_snapshot_file(
+        wf_uid, checksum, file_path, queuer_id, wf_name,
+        create_if_missing=(action == "save"),
+    )
+    if resolved_uid == "__mismatch__":
+        return _json_error("Snapshot file_path UID mismatch", status=400)
+    if not resolved_uid or not queuer_id:
+        return _json_error("Invalid or missing workflow_uid/queuer_id", status=400)
+    rel_path = f"{SNAPSHOT_DIR_NAME}/{target_file.name}" if target_file else (
+        f"{SNAPSHOT_DIR_NAME}/ss_{resolved_uid}_{queuer_id}_{resolved_cs}.json"
+    )
+    identity = _snapshot_identity(resolved_uid, queuer_id, rel_path, wf_name, bound_path)
 
     try:
-        with _CONFIG_LOCK:
-            store = _read_json_store(ckpt_path, _default_queuer_store)
-            ckpts = store["checkpoints"]
-
-            if action == "get":
-                return web.json_response({"ok": True, "checkpoint": ckpts.get(key)})
-
-            if action == "clear":
-                ckpts.pop(key, None)
-                store["updatedAt"] = now_ms
-                _write_json_store_atomic(ckpt_path, store)
-                return web.json_response({"ok": True, "checkpoint": None})
-
-            raw_ckpt = payload.get("checkpoint")
-            if not isinstance(raw_ckpt, dict):
-                return _json_error("Missing checkpoint object", status=400)
-
-            incoming_ts = int(raw_ckpt.get("updatedAt") or now_ms)
-            existing = ckpts.get(key)
-            if (
-                isinstance(existing, dict)
-                and int(existing.get("updatedAt") or 0) > incoming_ts
-            ):
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "checkpoint": existing,
-                        "ignoredStale": True,
-                    }
-                )
-
-            anchor_idx = max(
-                0, int(raw_ckpt.get("anchorIndex", raw_ckpt.get("index", 0)))
+        if action == "get":
+            doc, dropped, rejected = _SNAPSHOT_STORE.read(target_file, **identity)
+            if rejected:
+                return _json_error("Snapshot identity mismatch", status=400)
+            register_snapshot_sources(doc)
+            return web.json_response({
+                "ok": True,
+                "checkpoint": doc["checkpoint"],
+                "doc": doc,
+                "version": doc["version"],
+                "dropped_legacy_keys": dropped,
+                "file_path": rel_path,
+            })
+        if target_file is None:
+            _, _, target_file = _resolve_snapshot_file(
+                wf_uid, checksum, file_path, queuer_id, wf_name, create_if_missing=True
             )
-            anchor_completed = max(
-                0,
-                int(
-                    raw_ckpt.get(
-                        "anchorCompletedCount", raw_ckpt.get("completedCount", 0)
-                    )
-                ),
-            )
-            anchor_exec_step = max(
-                -1,
-                int(
-                    raw_ckpt.get(
-                        "anchorExecutedStepIndex", raw_ckpt.get("executedStepIndex", -1)
-                    )
-                ),
-            )
+            if target_file is None:
+                return _json_error("Failed to resolve snapshot file", status=400)
+            rel_path = f"{SNAPSHOT_DIR_NAME}/{target_file.name}"
+            identity = _snapshot_identity(resolved_uid, queuer_id, rel_path, wf_name, bound_path)
+        if action == "save" and raw_ckpt is None:
+            return _json_error("Missing checkpoint object", status=400)
+        checkpoint = migrate_checkpoint(raw_ckpt, queuer_id) if action == "save" else None
+        if action == "save" and checkpoint is None:
+            return _json_error("Invalid checkpoint object", status=400)
+        members = normalize_members(payload.get("members") or (checkpoint or {}).get("members"))
 
-            ckpts[key] = {
-                "pinned": bool(raw_ckpt.get("pinned", True)),
-                "index": max(0, int(raw_ckpt.get("index", 0))),
-                "completedCount": max(0, int(raw_ckpt.get("completedCount", 0))),
-                "executedStepIndex": max(
-                    -1, int(raw_ckpt.get("executedStepIndex", -1))
-                ),
-                "anchorIndex": anchor_idx,
-                "anchorCompletedCount": anchor_completed,
-                "anchorExecutedStepIndex": anchor_exec_step,
-                "maxTotal": max(0, int(raw_ckpt.get("maxTotal", 0))),
-                "slotSignature": str(raw_ckpt.get("slotSignature") or ""),
-                "filename": str(raw_ckpt.get("filename") or ""),
-                "updatedAt": incoming_ts,
-            }
-            store["updatedAt"] = max(now_ms, incoming_ts)
-            _write_json_store_atomic(ckpt_path, store)
+        def apply(doc: dict[str, Any]) -> None:
+            doc["checkpoint"] = checkpoint
+            if members["loaders"] or members["viewers"] or members["savers"] or members["timers"]:
+                doc["members"] = members
+            if wf_name:
+                doc["workflow_name"] = wf_name
+            if bound_path:
+                doc["bound_path"] = bound_path
 
-            return web.json_response({"ok": True, "checkpoint": ckpts[key]})
+        doc, version, rejected = _SNAPSHOT_STORE.mutate(
+            target_file, expected_version, apply, **identity
+        )
+        if rejected:
+            return _json_error("Snapshot identity mismatch", status=400)
+        if doc is None:
+            return web.json_response(
+                {"ok": False, "error": "version_conflict", "version": version, "file_path": rel_path},
+                status=409,
+            )
+        register_snapshot_sources(doc)
+        _sync_checkpoint_cache_marks(resolved_uid, doc["checkpoint"], doc.get("members"))
+        return web.json_response({
+            "ok": True,
+            "checkpoint": doc["checkpoint"],
+            "doc": doc,
+            "version": version,
+            "file_path": rel_path,
+        })
     except Exception as exc:
         traceback.print_exc()
         return _json_error(f"Checkpoint persistence failed: {exc}")
 
 
-@routes.post("/iseq/loader_sequences")
-async def iseq_loader_sequences(request: web.Request) -> web.Response:
+@routes.post("/iseq/snapshot_state")
+async def iseq_snapshot_state(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
     except Exception:
         return _json_error("Invalid JSON payload", status=400)
-
     if not isinstance(payload, dict):
         return _json_error("Invalid payload object", status=400)
 
-    action = str(payload.get("action") or ("clear" if payload.get("clear") else "save"))
-    key = str(payload.get("key") or "").strip()
-    if not key:
-        return _json_error("Missing loader sequence key", status=400)
+    action = str(payload.get("action") or "get").strip().lower()
+    if action not in ("get", "save", "clear", "delete_file", "adopt_lookup"):
+        return _json_error("Unknown action", status=400)
+    if action == "adopt_lookup":
+        # Adoption lookup only lists candidates; the frontend decision stays pure.
+        found = find_adoption_candidates(
+            _get_snapshots_dir(),
+            str(payload.get("bound_path") or ""),
+            _sanitize_token(str(payload.get("workflow_uid") or "").strip()),
+            _sanitize_token(str(payload.get("queuer_id") or "").strip()),
+        )
+        return web.json_response({"ok": True, **found})
+    section = str(payload.get("section") or "").strip().lower()
+    if action != "delete_file" and section not in _VALID_SECTIONS:
+        return _json_error("Invalid snapshot section", status=400)
+    clear_section_flag = bool(payload.get("clear_section"))
+    raw_node_key = str(payload.get("node_key") or "").strip()
+    node_uid = ""
+    if action != "delete_file" and not clear_section_flag:
+        node_uid = parse_legacy_section_key(section, raw_node_key) or canonical_node_uid(raw_node_key, section)
+        if not node_uid or node_uid.isdigit() or node_uid in ("default", "latest"):
+            return _json_error("Missing or invalid node_key", status=400)
 
-    seq_path = _get_config_file_path("loader_sequences.json")
-    now_ms = int(time.time() * 1000)
+    wf_uid = _sanitize_token(str(payload.get("workflow_uid") or "").strip())
+    queuer_id = _sanitize_token(str(payload.get("queuer_id") or "").strip())
+    wf_name = _clean_workflow_name(payload.get("workflow_name"), "")
+    checksum = str(payload.get("name_code") or payload.get("checksum") or "").strip()
+    file_path = str(payload.get("file_path") or "").strip()
+    bound_path = str(payload.get("bound_path") or "").strip().replace("\\", "/")
+    expected_version = payload.get("expected_version")
+
+    resolved_uid, resolved_cs, target_file = _resolve_snapshot_file(
+        wf_uid, checksum, file_path, queuer_id, wf_name,
+        create_if_missing=(action == "save"),
+    )
+    if resolved_uid == "__mismatch__":
+        return _json_error("Snapshot file_path UID mismatch", status=400)
+    if not resolved_uid or not queuer_id:
+        return _json_error("Invalid or missing workflow_uid/queuer_id", status=400)
+    rel_path = f"{SNAPSHOT_DIR_NAME}/{target_file.name}" if target_file else (
+        f"{SNAPSHOT_DIR_NAME}/ss_{resolved_uid}_{queuer_id}_{resolved_cs}.json"
+    )
+    identity = _snapshot_identity(resolved_uid, queuer_id, rel_path, wf_name, bound_path)
 
     try:
-        with _CONFIG_LOCK:
-            store = _read_json_store(seq_path, _default_loader_store)
-            seqs = store["sequences"]
-            pending_map = store["pending_clear"]
-
-            if action == "get":
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "sequence": seqs.get(key),
-                        "pendingClear": pending_map.get(key),
-                    }
-                )
-
-            if action == "clear":
-                prev_pending = pending_map.pop(key, None)
-                seqs.pop(key, None)
-
-                raw_pending_seq = payload.get("pendingSequence")
-                if _has_loader_sequence_payload(raw_pending_seq):
-                    pending_map[key] = {
-                        "markedForDelete": True,
-                        "markedAt": now_ms,
-                        "sequence": _normalize_loader_sequence_obj(
-                            raw_pending_seq, now_ms
-                        ),
-                    }
-
-                store["updatedAt"] = now_ms
-                _write_json_store_atomic(seq_path, store)
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "sequence": None,
-                        "previousMarkedForDelete": prev_pending,
-                        "pendingClear": pending_map.get(key),
-                    }
-                )
-
-            if action == "consume_pending":
-                pending_map.pop(key, None)
-                store["updatedAt"] = now_ms
-                _write_json_store_atomic(seq_path, store)
-                return web.json_response({"ok": True, "pendingClear": None})
-
-            raw_seq = payload.get("sequence")
-            if not isinstance(raw_seq, dict):
-                return _json_error("Missing sequence object", status=400)
-
-            if not _has_loader_sequence_payload(raw_seq):
-                seqs.pop(key, None)
-                store["updatedAt"] = now_ms
-                _write_json_store_atomic(seq_path, store)
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "sequence": None,
-                        "pendingClear": pending_map.get(key),
-                    }
-                )
-
-            incoming_ts = int(raw_seq.get("updatedAt") or now_ms)
-            existing = seqs.get(key)
-            if (
-                isinstance(existing, dict)
-                and int(existing.get("updatedAt") or 0) > incoming_ts
-            ):
-                return web.json_response(
-                    {
-                        "ok": True,
-                        "sequence": existing,
-                        "pendingClear": pending_map.get(key),
-                        "ignoredStale": True,
-                    }
-                )
-
-            seqs[key] = _normalize_loader_sequence_obj(raw_seq, incoming_ts)
-            store["updatedAt"] = max(now_ms, incoming_ts)
-            _write_json_store_atomic(seq_path, store)
-
-            return web.json_response(
-                {
-                    "ok": True,
-                    "sequence": seqs[key],
-                    "pendingClear": pending_map.get(key),
-                }
+        if action == "get":
+            doc, _dropped, rejected = _SNAPSHOT_STORE.read(target_file, **identity)
+            if rejected:
+                return _json_error("Snapshot identity mismatch", status=400)
+            register_snapshot_sources(doc)
+            state = doc["sections"].get(section, {}).get(node_uid)
+            return web.json_response({
+                "ok": True, "state": state, "version": doc["version"], "file_path": rel_path,
+            })
+        if action == "delete_file":
+            with _SNAPSHOT_STORE.lock:
+                if bool(payload.get("delete_all_identity_files")):
+                    # Reset and Queuer removal delete every name-code variant of this identity.
+                    deleted_names = delete_snapshot_files(
+                        _get_snapshots_dir(), resolved_uid, queuer_id
+                    )
+                    deleted = bool(deleted_names)
+                else:
+                    # Rename migration deletes only the previous bound path.
+                    deleted = bool(target_file is not None and target_file.is_file())
+                    deleted_names = [target_file.name] if deleted else []
+                    if deleted:
+                        target_file.unlink(missing_ok=True)
+            return web.json_response({
+                "ok": True,
+                "deleted": deleted,
+                "deleted_count": len(deleted_names),
+                "file_path": rel_path,
+            })
+        if target_file is None:
+            _, _, target_file = _resolve_snapshot_file(
+                wf_uid, checksum, file_path, queuer_id, wf_name, create_if_missing=True
             )
+            if target_file is None:
+                return _json_error("Failed to resolve snapshot file", status=400)
+            rel_path = f"{SNAPSHOT_DIR_NAME}/{target_file.name}"
+            identity = _snapshot_identity(resolved_uid, queuer_id, rel_path, wf_name, bound_path)
+
+        members = normalize_members(payload.get("members"))
+        state_payload = payload.get("state")
+        if action == "save" and not isinstance(state_payload, dict):
+            return _json_error("Missing state object", status=400)
+        # Empty state is a legal write; clearing must reach disk.
+        normalized = (
+            {**empty_section(section), "node_uid": node_uid}
+            if action == "save" and not state_payload
+            else {**normalize_section(section, state_payload), "node_uid": node_uid}
+            if action == "save"
+            else None
+        )
+
+        def apply(doc: dict[str, Any]) -> None:
+            if action == "save":
+                doc["sections"].setdefault(section, {})[node_uid] = normalized
+            elif clear_section_flag:
+                doc["sections"][section] = {}
+            else:
+                doc["sections"].setdefault(section, {})[node_uid] = {
+                    **empty_section(section), "node_uid": node_uid,
+                }
+            if members["loaders"] or members["viewers"] or members["savers"] or members["timers"]:
+                doc["members"] = members
+            if wf_name:
+                doc["workflow_name"] = wf_name
+            if bound_path:
+                doc["bound_path"] = bound_path
+
+        doc, version, rejected = _SNAPSHOT_STORE.mutate(
+            target_file, expected_version, apply, **identity
+        )
+        if rejected:
+            return _json_error("Snapshot identity mismatch", status=400)
+        if doc is None:
+            return web.json_response(
+                {"ok": False, "error": "version_conflict", "version": version, "file_path": rel_path},
+                status=409,
+            )
+        register_snapshot_sources(doc)
+        if section == "viewer" and node_uid:
+            _sync_viewer_cache_refs(
+                resolved_uid,
+                node_uid,
+                doc["sections"].get(section, {}).get(node_uid),
+            )
+        return web.json_response({
+            "ok": True,
+            "state": doc["sections"].get(section, {}).get(node_uid) if node_uid else None,
+            "version": version,
+            "file_path": rel_path,
+        })
     except Exception as exc:
         traceback.print_exc()
-        return _json_error(f"Loader sequence persistence failed: {exc}")
+        return _json_error(f"Snapshot state failed: {exc}")
 
 
 @routes.post("/iseq/saver_infofields")
 async def iseq_saver_infofields(request: web.Request) -> web.Response:
+    """Render per-node fields from the request; saver:default is only the new-node template."""
     try:
         payload = await request.json()
     except Exception:
         payload = {}
-
     if not isinstance(payload, dict):
         return _json_error("Invalid payload object", status=400)
 
-    node_key = (
-        str(payload.get("node_key") or payload.get("key") or "saver:default").strip()
-        or "saver:default"
+    action = str(payload.get("action") or "ensure").strip().lower()
+    node_key = str(payload.get("node_key") or payload.get("key") or "").strip()
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else None
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else None
+    save_as_default = bool(payload.get("save_as_default") or action == "save_default")
+    apply_to_keys = (
+        payload.get("apply_to_keys")
+        if isinstance(payload.get("apply_to_keys"), list)
+        else None
     )
+
+    if not node_key and not save_as_default:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "missing_node_key",
+                "error": "saver_infofields requires node_key; saver:default is only a template.",
+            },
+            status=400,
+        )
+    if node_key == "saver:default" and action in ("save", "apply_to_keys") and not save_as_default:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "template_read_only",
+                "error": "saver:default is the new-node template; send per-node fields or save_as_default to change the template.",
+            },
+            status=400,
+        )
 
     try:
         with _CONFIG_LOCK:
-            cfg = ensure_and_read_saver_fields(node_key)
+            if action in ("save", "save_default", "apply_to_keys") and (save_as_default or apply_to_keys):
+                # Only template writes and explicit multi-node applies persist to the config file.
+                cfg = save_saver_fields_config(
+                    node_key or "saver:default",
+                    fields or {},
+                    meta=meta,
+                    save_as_default=save_as_default,
+                    apply_to_keys=apply_to_keys,
+                )
+            elif fields is not None:
+                # Per-node configs live in node properties and are rendered, not stored server-side.
+                cfg = render_saver_fields(
+                    fields,
+                    na_text=str(payload.get("na_text") or ""),
+                    resolution_unit=str(payload.get("resolution_unit") or ""),
+                    node_key=node_key,
+                )
+            elif node_key == "saver:default":
+                cfg = render_saver_fields(None, node_key=node_key)
+            else:
+                cfg = ensure_and_read_saver_fields(node_key, meta=meta)
         return web.json_response({"ok": True, "node_key": node_key, "config": cfg})
     except Exception as exc:
         traceback.print_exc()
         return _json_error(f"Saver display config failed: {exc}")
 
+
+try:
+    cache_store.cleanup_orphans(None)
+except Exception:
+    pass
 
 __all__ = ["routes"]

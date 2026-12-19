@@ -1,3 +1,8 @@
+# nodes/timer.py
+# Backend timer node reporting the configured total to the frontend.
+# @layer backend
+# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
+
 """ImageSeqTimer — batch execution timer node."""
 
 from __future__ import annotations

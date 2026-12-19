@@ -42,7 +42,7 @@
 
 * **Metadata Bar & Action Buttons:**
 
-  * **Metadata Summary & Tooltip:** Displays `filename | width x height pixels | size` (e.g., `img19_1920x1200.jpg | 3840 x 2400 pixels | 441 KB`) on the bottom bar; hovering over truncated text reveals the **full path**, **resolution**, and **file size** in the tooltip.
+  * **Metadata Summary & Tooltip:** Displays `filename | width x height px | size` on the bottom bar, and the stage corner label uses `A: 1234 x 4567 px | 150 KB` form; hovering over truncated text reveals the **full path**, **resolution**, and **file size** in the tooltip.
 
   * **A/B Comparison Button (`A/B: Off` / `A/B: Wipe` / `A/B: Toggle`):**
 
@@ -70,7 +70,7 @@
 
 * Suppresses ComfyUI's built-in image/text preview widgets to avoid overlapping the custom stage and filmstrip.
 
-* Saves up to `1024px` max-side PNG previews into ComfyUI's temp directory (`temp/iseq_viewer`) and listens to `iseq:queue-start`, `iseq:queue-tick`, and `iseq:queue-end` to reset filmstrips cleanly across batch runs and match upstream sequence filenames.
+* Only images with no readable source file are cached, as display copies (long side ≤ 2048, JPEG q90) under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion; a frame pixel-identical to `image_path` (either side) is read in place via that path. Frame step is assigned internally from the Queuer run (member) or an internal counter (generic); there is no `step` input. Quotas evict unreferenced frames first and flagged/checkpoint frames last, leaving placeholders instead of broken images. Right-click offers clear-this-Viewer and clear-all-cache; Queuer Reset clears member Viewers only.
 
 ### 3.2 Third-Party Compatibility
 
@@ -84,4 +84,4 @@
 
 * **Reset on Graph Configure:** On `onConfigure`, `compareMode` resets to `off` (while `splitRatio` restores from local storage if available, defaulting to `0.5`).
 
-* **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags drive the UI button and thumbnail badges in the active session rather than writing external sidecar files on their own.
+* **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags are pure record-keeping (button and thumbnail badges); they never affect execution and write no sidecar files. A batch input expands into individual filmstrip frames, and re-running a frame replaces it in place, keeping its flag. A/B sides have equal status and both direct-read against `image_path`.

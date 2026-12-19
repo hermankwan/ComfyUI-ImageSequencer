@@ -38,7 +38,11 @@ tmp/
 test_images/
 test_output/
 
-# Runtime state and local config files
-loader_sequences.json
-queuer_checkpoints.json
-saver_infofields.json
+# ImageSequencer runtime state (never commit user snapshots or caches)
+snapshots/*.json
+config/*.json
+.iseq_cache/
+
+# Local-only (kept locally, never uploaded)
+tests/
+eslint.config.mjs

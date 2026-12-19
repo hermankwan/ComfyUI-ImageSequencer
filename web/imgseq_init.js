@@ -1,5 +1,7 @@
 // web/imgseq_init.js
 // Frontend extension entry point for ComfyUI-ImageSequencer.
+// @layer entry
+// @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 7 isolated per-node registration
 
 import { app } from '/scripts/app.js';
 import { registerLoaderLogic } from './js/nodes/loader_logic.js';
@@ -10,12 +12,22 @@ import { registerSaverLogic } from './js/nodes/saver_logic.js';
 
 // --- Registration Helpers ---
 
+// One node failing to register must not block the remaining node types.
 function safeRegister(registerFn, nodeType, nodeData, key) {
-  if (typeof registerFn !== 'function' || !nodeType?.prototype) return;
+  if (typeof registerFn !== 'function' || !nodeType?.prototype) return false;
   const guardKey = `_iseqRegistered_${key}`;
-  if (nodeType.prototype[guardKey]) return;
+  if (nodeType.prototype[guardKey]) return true;
+  try {
+    registerFn(nodeType, nodeData);
+  } catch (err) {
+    console.error(
+      `[ImageSequencer] ${key} node registration failed; other nodes stay available.`,
+      err,
+    );
+    return false;
+  }
   nodeType.prototype[guardKey] = true;
-  registerFn(nodeType, nodeData);
+  return true;
 }
 
 // --- Extension Registration ---

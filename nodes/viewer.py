@@ -1,4 +1,7 @@
-"""ImageSeqViewer — A/B image preview & comparison node passing through image_a."""
+# nodes/viewer.py
+# A/B image preview node; sourceless frames cache as scoped display copies.
+# @layer backend
+# @version v1.0.2.20261217.3 | @date 2026-12-17 | Stage 7.2 slim inputs, image_path direct-read, internal step
 
 from __future__ import annotations
 
@@ -10,79 +13,137 @@ import numpy as np
 import torch
 from PIL import Image
 
-try:
-    import folder_paths  # type: ignore
-except Exception:  # pragma: no cover
-    folder_paths = None
+from ..modules import cache_store
+from ..modules.path_registry import register_sources
 
-PREVIEW_MAX_SIDE = 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
 
-def _extract_2d_or_3d_frame(tensor: torch.Tensor) -> torch.Tensor:
-    if tensor.ndim == 4:
-        return tensor[0]
-    if tensor.ndim == 3:
-        return tensor
-    raise ValueError(f"Expected 3D or 4D image tensor, got shape {tuple(tensor.shape)}")
+# --- Tensor and source helpers ---
 
 
-def _frame_to_pil(frame: torch.Tensor) -> Image.Image:
+def _frame_pil(tensor: torch.Tensor, sub: int) -> Image.Image:
+    frame = tensor[sub] if tensor.ndim == 4 else tensor
     arr = np.clip(frame.detach().cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
     if arr.ndim == 3 and arr.shape[2] == 1:
         arr = arr[:, :, 0]
     return Image.fromarray(arr)
 
 
-def _save_preview_image(
-    tensor: torch.Tensor,
-    prefix: str,
-    subfolder: str = "iseq_viewer",
-    max_side: int = PREVIEW_MAX_SIDE,
-) -> dict[str, Any] | None:
-    """Save a lightweight preview frame from [B, H, W, C] into ComfyUI temp dir."""
-    if (
-        not isinstance(tensor, torch.Tensor)
-        or tensor.numel() == 0
-        or folder_paths is None
-    ):
-        return None
+def _digest(pil_img: Image.Image) -> str:
+    raw = np.ascontiguousarray(pil_img).tobytes()
+    head = f"{pil_img.size[0]}x{pil_img.size[1]}:{pil_img.mode}:".encode()
+    return hashlib.sha256(head + raw).hexdigest()[:12]
 
-    temp_dir = folder_paths.get_temp_directory()
-    out_dir = os.path.join(temp_dir, subfolder) if subfolder else temp_dir
-    os.makedirs(out_dir, exist_ok=True)
 
-    frame = _extract_2d_or_3d_frame(tensor)
-    orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
-    if orig_h <= 0 or orig_w <= 0:
-        return None
+def _sanitize_label(source_label: str) -> str:
+    base = os.path.basename(str(source_label or "").replace("\\", "/").split("?")[0])
+    return "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in base)[:48]
 
-    pil_img = _frame_to_pil(frame)
-    raw_bytes = np.ascontiguousarray(pil_img).tobytes()
-    digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
 
-    if max_side > 0 and max(orig_w, orig_h) > max_side:
-        scale = max_side / float(max(orig_w, orig_h))
-        new_w = max(1, int(round(orig_w * scale)))
-        new_h = max(1, int(round(orig_h * scale)))
-        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+def _source_matches(pil_img: Image.Image, source_path: str) -> bool:
+    """True only when the tensor is that source file, so direct reading is exact."""
+    clean = str(source_path or "").strip()
+    if not clean or os.path.splitext(clean.lower())[1] not in IMAGE_EXTS:
+        return False
+    if not os.path.isfile(clean):
+        return False
+    try:
+        with Image.open(clean) as source:
+            if source.size != pil_img.size:
+                return False
+            left = np.asarray(pil_img.convert("RGB"), dtype=np.int16)
+            right = np.asarray(source.convert("RGB"), dtype=np.int16)
+        return left.shape == right.shape and int(np.abs(left - right).max()) <= 2
+    except Exception:
+        return False
 
-    filename = f"{prefix}_{orig_w}x{orig_h}_{digest}.png"
-    full_path = os.path.join(out_dir, filename)
-    if not os.path.exists(full_path):
-        pil_img.save(full_path, compress_level=4, optimize=False)
 
-    return {
-        "filename": filename,
-        "subfolder": subfolder,
-        "type": "temp",
-        "orig_width": orig_w,
-        "orig_height": orig_h,
-    }
+# --- Identity from the submitted workflow ---
+
+
+def _identity(extra_pnginfo: Any, unique_id: Any) -> tuple[str, str]:
+    workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
+    if not isinstance(workflow, dict):
+        return "", ""
+    extra = workflow.get("extra") if isinstance(workflow.get("extra"), dict) else {}
+    workflow_uid = cache_store.valid_token(extra.get("iseq_workflow_uid"))
+    viewer_uid = ""
+    for node in workflow.get("nodes") or []:
+        if isinstance(node, dict) and str(node.get("id")) == str(unique_id):
+            props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+            viewer_uid = cache_store.valid_token(
+                props.get("iseq_node_uid") or props.get("iseq_instance_uid")
+            )
+            break
+    return workflow_uid, viewer_uid
+
+
+def _is_member(prompt: Any, unique_id: Any) -> bool:
+    """Member means a Queuer is reachable upstream of this Viewer in the prompt."""
+    if not isinstance(prompt, dict) or unique_id is None:
+        return False
+    seen: set[str] = set()
+    stack = [str(unique_id)]
+    while stack:
+        node_id = stack.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        entry = prompt.get(node_id)
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("class_type") == "ImageSeqQueuer":
+            return True
+        inputs = entry.get("inputs") if isinstance(entry.get("inputs"), dict) else {}
+        for value in inputs.values():
+            if isinstance(value, (list, tuple)) and value:
+                stack.append(str(value[0]))
+    return False
+
+
+def _member_step(prompt: Any, unique_id: Any) -> int:
+    """Member step is the upstream Queuer index carried by this prompt."""
+    if not isinstance(prompt, dict) or unique_id is None:
+        return 0
+    seen: set[str] = set()
+    stack = [str(unique_id)]
+    while stack:
+        node_id = stack.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        entry = prompt.get(node_id)
+        if not isinstance(entry, dict):
+            continue
+        inputs = entry.get("inputs") if isinstance(entry.get("inputs"), dict) else {}
+        if entry.get("class_type") == "ImageSeqQueuer":
+            raw = inputs.get("index")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return max(0, int(raw))
+            return 0
+        for value in inputs.values():
+            if isinstance(value, (list, tuple)) and value:
+                stack.append(str(value[0]))
+    return 0
+
+
+def _next_scope_step(workflow_uid: str, viewer_uid: str) -> int:
+    """Generic runs append after the scope's last cached step."""
+    try:
+        scope = cache_store.scope_dir(None, workflow_uid, viewer_uid)
+    except cache_store.CacheScopeError:
+        return 1
+    owner = cache_store.read_owner(scope) or {}
+    frames = owner.get("frames") if isinstance(owner.get("frames"), dict) else {}
+    steps = [int(f.get("step") or 0) for f in frames.values() if isinstance(f, dict)]
+    return max(steps, default=0) + 1
+
+
+# --- Node ---
 
 
 class ImageSeqViewer:
-    """Preview image_a (with optional image_b for A/B comparison) and pass through image_a and image_path."""
-
     CATEGORY = "image/sequencer"
     FUNCTION = "view"
     RETURN_TYPES = ("IMAGE", "STRING")
@@ -92,12 +153,15 @@ class ImageSeqViewer:
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
-            "required": {
-                "image_a": ("IMAGE",),
-            },
+            "required": {"image_a": ("IMAGE",)},
             "optional": {
                 "image_b": ("IMAGE",),
                 "image_path": ("STRING", {"default": "", "forceInput": True}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
             },
         }
 
@@ -106,44 +170,165 @@ class ImageSeqViewer:
         image_a: torch.Tensor,
         image_b: torch.Tensor | None = None,
         image_path: str = "",
+        unique_id: Any = None,
+        prompt: Any = None,
+        extra_pnginfo: Any = None,
     ) -> dict[str, Any]:
-        if (
-            image_a is None
-            or not isinstance(image_a, torch.Tensor)
-            or image_a.numel() == 0
-        ):
+        if image_a is None or not isinstance(image_a, torch.Tensor) or image_a.numel() == 0:
             raise ValueError("No valid image_a provided.")
 
-        frame_a = _extract_2d_or_3d_frame(image_a)
-        orig_h, orig_w = int(frame_a.shape[0]), int(frame_a.shape[1])
-
-        ui_payload: dict[str, Any] = {
-            "image_width": [orig_w],
-            "image_height": [orig_h],
-        }
-
+        workflow_uid, viewer_uid = _identity(extra_pnginfo, unique_id)
+        member = _is_member(prompt, unique_id)
         clean_path = str(image_path or "").strip().replace("\\", "/")
+        # Step identity is internal: member prompts carry the Queuer index,
+        # generic runs append after the scope's last cached frame.
+        safe_step = _member_step(prompt, unique_id) or (
+            _next_scope_step(workflow_uid, viewer_uid) if workflow_uid and viewer_uid else 1
+        )
+        frame_a = _frame_pil(image_a, 0)
+        ui: dict[str, Any] = {
+            "image_a_width": [frame_a.size[0]],
+            "image_a_height": [frame_a.size[1]],
+            "image_width": [frame_a.size[0]],
+            "image_height": [frame_a.size[1]],
+            "workflow_uid": [workflow_uid],
+            "viewer_uid": [viewer_uid],
+            "member": [member],
+            "step": [safe_step],
+            "batch_count": [int(image_a.shape[0]) if image_a.ndim == 4 else 1],
+        }
+        ui["batch_count_a"] = ui["batch_count"]
         if clean_path:
-            ui_payload["source_path"] = [clean_path]
-            dir_part = clean_path.rsplit("/", 1)[0] if "/" in clean_path else ""
-            if dir_part:
-                ui_payload["source_dir"] = [dir_part]
+            ui["source_path"] = [clean_path]
+            if "/" in clean_path:
+                ui["source_dir"] = [clean_path.rsplit("/", 1)[0]]
+            if _sanitize_label(clean_path):
+                ui["image_a_filename"] = [_sanitize_label(clean_path)]
 
-        preview_a = _save_preview_image(image_a, "iseq_a", max_side=PREVIEW_MAX_SIDE)
-        if preview_a:
-            ui_payload["iseq_preview"] = [preview_a]
+        evicted: list[dict[str, str]] = []
+        errors: list[str] = []
+
+        def previews(tensor: torch.Tensor, kind: str, source_path: str) -> list[dict[str, Any]]:
+            """One preview per batch frame; source frames read direct, others cache."""
+            count = int(tensor.shape[0]) if tensor.ndim == 4 else 1
+            out: list[dict[str, Any]] = []
+            for sub in range(count):
+                pil_img = _frame_pil(tensor, sub)
+                base = {
+                    "step": safe_step,
+                    "sub": sub,
+                    "batch_index": sub,
+                    "kind": kind,
+                    "orig_width": pil_img.size[0],
+                    "orig_height": pil_img.size[1],
+                    "width": pil_img.size[0],
+                    "height": pil_img.size[1],
+                    "display_name": _sanitize_label(clean_path if kind == "a" else ""),
+                }
+                # Only a frame that is its source file may skip the cache.
+                if sub == 0 and _source_matches(pil_img, source_path):
+                    register_sources(files=[source_path])
+                    out.append(
+                        {
+                            **base,
+                            "display_name": _sanitize_label(source_path),
+                            "filename": os.path.basename(source_path.replace("\\", "/")),
+                            "subfolder": "",
+                            "type": "source",
+                            "full_path": str(source_path).replace("\\", "/"),
+                            "source_path": str(source_path).replace("\\", "/"),
+                            "cache_name": None,
+                            "cache_rel": None,
+                            "size_bytes": os.path.getsize(source_path),
+                        }
+                    )
+                    continue
+                if not workflow_uid or not viewer_uid:
+                    message = (
+                        "Viewer cache identity is missing (workflow/node UID); "
+                        "preview was not cached."
+                    )
+                    errors.append(message)
+                    out.append({**base, "full_path": "", "cache_error": message})
+                    continue
+                try:
+                    saved = cache_store.save_display_copy(
+                        None,
+                        workflow_uid,
+                        viewer_uid,
+                        pil_img,
+                        step=safe_step,
+                        sub=sub,
+                        kind=kind,
+                        digest=_digest(pil_img),
+                        member=member,
+                    )
+                except Exception as exc:
+                    # Save failure shows a placeholder; another frame is never substituted.
+                    message = f"Viewer cache save failed: {exc}"
+                    errors.append(message)
+                    out.append({**base, "full_path": "", "cache_error": message})
+                    continue
+                evicted.extend(saved["evicted"])
+                out.append(
+                    {
+                        **base,
+                        "filename": saved["filename"],
+                        "subfolder": saved["rel_path"].rsplit("/", 1)[0],
+                        "type": "cache",
+                        "full_path": saved["path"].replace("\\", "/"),
+                        "source_path": None,
+                        "cache_name": saved["filename"],
+                        "cache_rel": saved["rel_path"],
+                        "size_bytes": saved["size_bytes"],
+                        "width": saved["width"],
+                        "height": saved["height"],
+                    }
+                )
+            return out
+
+        # Both sides compare against the one sequence path; a pixel-identical
+        # frame reads its source in place and is never cached.
+        previews_a = previews(image_a, "a", clean_path)
+        ui["iseq_previews"] = [previews_a]
+        ui["frames"] = [
+            [
+                {
+                    "step": p["step"],
+                    "sub": p["sub"],
+                    "path": p.get("full_path", ""),
+                    "cache_name": p.get("cache_name"),
+                    "cache_error": p.get("cache_error"),
+                }
+                for p in previews_a
+            ]
+        ]
+        if previews_a:
+            ui["iseq_preview"] = [previews_a[0]]
+            if previews_a[0].get("full_path"):
+                ui["image_a_preview_path"] = [previews_a[0]["full_path"]]
+            if previews_a[0].get("size_bytes"):
+                ui["image_a_size_bytes"] = [previews_a[0]["size_bytes"]]
+                ui["size_bytes"] = [previews_a[0]["size_bytes"]]
 
         if isinstance(image_b, torch.Tensor) and image_b.numel() > 0:
-            preview_b = _save_preview_image(
-                image_b, "iseq_b", max_side=PREVIEW_MAX_SIDE
-            )
-            if preview_b:
-                ui_payload["iseq_compare"] = [preview_b]
+            frame_b = _frame_pil(image_b, 0)
+            ui["image_b_width"] = [frame_b.size[0]]
+            ui["image_b_height"] = [frame_b.size[1]]
+            ui["batch_count_b"] = [int(image_b.shape[0]) if image_b.ndim == 4 else 1]
+            previews_b = previews(image_b, "b", clean_path)
+            ui["iseq_compares"] = [previews_b]
+            if previews_b:
+                ui["iseq_compare"] = [previews_b[0]]
+                if previews_b[0].get("full_path"):
+                    ui["compare_path"] = [previews_b[0]["full_path"]]
+                if previews_b[0].get("size_bytes"):
+                    ui["image_b_size_bytes"] = [previews_b[0]["size_bytes"]]
 
-        return {
-            "ui": ui_payload,
-            "result": (image_a, clean_path),
-        }
+        ui["cache_evicted"] = [evicted]
+        if errors:
+            ui["cache_error"] = [errors[0]]
+        return {"ui": ui, "result": (image_a, clean_path)}
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqViewer": ImageSeqViewer}
