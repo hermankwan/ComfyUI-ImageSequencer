@@ -7,7 +7,7 @@
 
 A modular batch image sequence toolkit for ComfyUI. **ComfyUI ImageSequencer** brings together five dedicated nodes—**Loader**, **Queuer**, **Viewer**, **Timer**, and **Saver**—so you can scan, step through, inspect, time, and save image sequences smoothly within a single workflow.
 
-> ⭐ **Headline Feature — Checkpoint Resume (断点续跑):** Long batches (50–100+ images) survive refresh, reopen, and even a crash. Interrupt a run, save a checkpoint, and later resume exactly at the next unfinished frame instead of starting over.
+> ⭐ **Headline Feature — Checkpoint Resume:** Long batches (50–100+ images) survive refresh, reopen, and even a crash. Interrupt a run, save a checkpoint, and later resume exactly at the next unfinished frame instead of starting over.
 
 ## 📌 Where to Find It
 
@@ -87,23 +87,23 @@ Loader reads real local paths **in place** whenever the browser exposes them; up
 
 ### 1. ImageSeq Loader
 Sequence scanning and file-list generation; outputs `SEQUENCE`, `TOTAL`, `DIRECTORY`, and optional `IMAGE`.
-* 📖 [English User Guide](docs/imageseq_loader_user_guide_en.md) | [中文使用指南](docs/imageseq_loader_user_guide_cn.md)
+* 📖 [English User Guide](docs/imageseq_loader_user_guide_en.md) | [Chinese User Guide](docs/imageseq_loader_user_guide_cn.md)
 
 ### 2. ImageSeq Queuer
 Three-slot scheduler and per-frame reader; checkpoint and Hold control centre.
-* 📖 [English User Guide](docs/imageseq_queuer_user_guide_en.md) | [中文使用指南](docs/imageseq_queuer_user_guide_cn.md)
+* 📖 [English User Guide](docs/imageseq_queuer_user_guide_en.md) | [Chinese User Guide](docs/imageseq_queuer_user_guide_cn.md)
 
 ### 3. ImageSeq Viewer
 Preview stage and filmstrip with A/B comparison, flags, and scoped display cache.
-* 📖 [English User Guide](docs/imageseq_viewer_user_guide_en.md) | [中文使用指南](docs/imageseq_viewer_user_guide_cn.md)
+* 📖 [English User Guide](docs/imageseq_viewer_user_guide_en.md) | [Chinese User Guide](docs/imageseq_viewer_user_guide_cn.md)
 
 ### 4. ImageSeq Timer
 LED batch timer with true-execution COMPUTE, wall-clock TOTAL, counting-down ETA, and an ANY passthrough.
-* 📖 [English User Guide](docs/imageseq_timer_user_guide_en.md) | [中文使用指南](docs/imageseq_timer_user_guide_cn.md)
+* 📖 [English User Guide](docs/imageseq_timer_user_guide_en.md) | [Chinese User Guide](docs/imageseq_timer_user_guide_cn.md)
 
 ### 5. ImageSeq Saver
 Templated batch saving with counters, history, Description embedding, a text `REPORT` output, and workflow embedding.
-* 📖 [English User Guide](docs/imageseq_saver_user_guide_en.md) | [中文使用指南](docs/imageseq_saver_user_guide_cn.md)
+* 📖 [English User Guide](docs/imageseq_saver_user_guide_en.md) | [Chinese User Guide](docs/imageseq_saver_user_guide_cn.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md).
 
