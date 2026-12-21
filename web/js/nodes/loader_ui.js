@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/loader_ui.js
 // Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
 // @layer ui
-// @version v1.0.2.20261218.14 | @date 2026-12-18 | Loader hint wording finalized by Herman
+// @version v1.0.3.20261220.1 | @date 2026-12-20 | flowing hint paragraphs, Herman casing and 10px
 
 import {
   createNodeUIDOMBox,
@@ -11,42 +12,53 @@ import {
 } from "../core/dombox.js";
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
-const INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT;
+// Taller than Queuer so the three hint paragraphs plus the warning
+// reserve below them fit at initial size without a scrollbar.
+export const LOADER_INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT + 60;
+const INITIAL_NODE_H = LOADER_INITIAL_NODE_H;
 
 // Browse menu labels in click-handler order: files, folder, native, server.
 export const LOADER_BROWSE_MENU_LABELS = Object.freeze([
   "Select files...",
   "Select folder...",
-  "Select native folder...",
-  "Select server folder...",
+  "Select Native folder...",
+  "Select Server folder...",
 ]);
 const DEFAULT_BROWSE_DIR = "";
 const MONO_FONT =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 const RESOLUTION_MISMATCH_TEXT = "Resolution mismatch: use SEQUENCE or resize first.";
 
-// Terse one-line hints; detail lives in the user guide.
-const LOADER_HINT_SEGMENTS = [
-  [
-    { bold: "SEQUENCE" },
-    ": file list | ",
-    { bold: "IMAGE" },
-    ": batch tensor, must be same W & H size",
-  ],
-  [
-    { bold: "Select files / folder / Drag & drop" },
-    ": read in place if the path is accessible, else scoped upload",
-  ],
-  [
-    { bold: "Select native" },
-    ": use system picker | ",
-    { bold: "Select server" },
-    ": browse folders in-node",
-  ],
+// Status tones are the single color source for the first frame and later renders.
+export const LOADER_STATUS_COLORS = Object.freeze({
+  muted: "#888888",
+  info: "#4a90d9",
+  error: "#e57373",
+});
+// The resting dropzone is pale blue; drag-over deepens to the info blue.
+export const LOADER_DROPZONE_BORDER = "#6fa8dc";
+export const LOADER_DROPZONE_ACTIVE_BORDER = "#4a90d9";
+
+// Finalized hints: bold lead-in flows into the body in one paragraph.
+export const LOADER_HINT_SEGMENTS = [
+  {
+    bold: "SEQUENCE / IMAGE:",
+    body: "File list only; no images are actually loaded / Batch tensor; requires matching image dimensions.",
+  },
+  {
+    bold: "Select files / folder / Drag & drop:",
+    body: "Direct access when available; otherwise, scoped upload to ComfyUI/input.",
+  },
+  {
+    bold: "Select Native / Server folder:",
+    body: "Opens the system folder picker / Browses server folders within the node.",
+  },
 ];
-export const LOADER_HINT_LINES = LOADER_HINT_SEGMENTS.map((segments) =>
-  segments.map((seg) => (typeof seg === "string" ? seg : seg.bold)).join(""),
+export const LOADER_HINT_LINES = LOADER_HINT_SEGMENTS.map(
+  (seg) => `${seg.bold} ${seg.body}`,
 );
+// Hints stay subordinate: muted tones, one step under the panel text.
+export const LOADER_HINT_FONT_SIZE = "10px";
 
 // --- SVG & Helper Builders ---
 
@@ -199,7 +211,7 @@ export function setupLoaderUI(nodeType) {
       flex: 1 1 auto;
       padding: 8px 11px;
       text-align: left;
-      border: 2px dashed #555;
+      border: 2px dashed ${LOADER_DROPZONE_BORDER};
       border-radius: 4px;
       cursor: default;
       background: #1d1d1d;
@@ -216,7 +228,7 @@ export function setupLoaderUI(nodeType) {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      color: #4a90d9;
+      color: ${LOADER_STATUS_COLORS.muted};
       font-family: ${MONO_FONT};
       font-size: 12px;
       line-height: 1.4;
@@ -464,22 +476,24 @@ export function setupLoaderUI(nodeType) {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
-      gap: 3px;
+      gap: 7px;
       flex: 0 0 auto;
       width: 100%;
       min-width: 0;
-      color: #8e8e8e;
+      font-size: ${LOADER_HINT_FONT_SIZE};
+      line-height: 1.45;
+      color: #7a7a7a;
       pointer-events: none;
     `;
 
     const makeBold = (text) => {
       const strong = document.createElement("strong");
       strong.textContent = text;
-      strong.style.cssText = "font-weight: 700; color: #a6a6a6;";
+      strong.style.cssText = "font-weight: 600; color: #8f8f8f;";
       return strong;
     };
 
-    const buildBulletRow = (segments) => {
+    const buildBulletRow = (segment) => {
       const row = document.createElement("div");
       row.style.cssText = `
         display: flex;
@@ -501,15 +515,10 @@ export function setupLoaderUI(nodeType) {
         word-break: normal;
       `;
 
-      for (const seg of segments) {
-        if (typeof seg === "string") {
-          const span = document.createElement("span");
-          span.textContent = seg;
-          textCol.appendChild(span);
-        } else if (seg && seg.bold) {
-          textCol.appendChild(makeBold(seg.bold));
-        }
-      }
+      textCol.append(
+        makeBold(segment.bold),
+        document.createTextNode(` ${segment.body}`),
+      );
 
       row.append(bullet, textCol);
       return row;
@@ -839,7 +848,7 @@ export function setupLoaderUI(nodeType) {
       if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
       e.stopPropagation();
-      upperDOMDropZone.style.borderColor = "#4a90d9";
+      upperDOMDropZone.style.borderColor = LOADER_DROPZONE_ACTIVE_BORDER;
       upperDOMDropZone.style.background = "#222933";
     };
 
@@ -847,7 +856,7 @@ export function setupLoaderUI(nodeType) {
       if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
       e.stopPropagation();
-      upperDOMDropZone.style.borderColor = "#555";
+      upperDOMDropZone.style.borderColor = LOADER_DROPZONE_BORDER;
       upperDOMDropZone.style.background = "#1d1d1d";
     };
 
@@ -855,7 +864,7 @@ export function setupLoaderUI(nodeType) {
       if (node._iseqLoaderUiDisposed) return;
       e.preventDefault();
       e.stopPropagation();
-      upperDOMDropZone.style.borderColor = "#555";
+      upperDOMDropZone.style.borderColor = LOADER_DROPZONE_BORDER;
       upperDOMDropZone.style.background = "#1d1d1d";
       closeMenu();
       setDrawerActiveState(false);
@@ -965,7 +974,7 @@ export function setupLoaderUI(nodeType) {
       listArea.style.cssText = `
         display: flex;
         flex-direction: column;
-        gap: 3px;
+        gap: 7px;
         flex: 1 1 auto;
         min-height: 0;
         overflow-y: auto;
@@ -1046,11 +1055,12 @@ export function setupLoaderUI(nodeType) {
 
     node.updateStatus = function (text, tone = "info", title = "") {
       if (node._iseqLoaderUiDisposed) return;
-      const displayText = text || LOADER_DROPZONE_EMPTY_TEXT;
+      // An explicit empty string stays blank while a folder picker is open.
+      const displayText = text == null ? LOADER_DROPZONE_EMPTY_TEXT : String(text);
       upperDOMStatusLabel.title = title || "";
 
       if (tone === "error") {
-        upperDOMStatusLabel.style.color = "#e57373";
+        upperDOMStatusLabel.style.color = LOADER_STATUS_COLORS.error;
         const cleanMsg = String(displayText).replace(/^⚠️\s*/, "");
         upperDOMStatusLabel.replaceChildren(
           createWarningTriangleSVG(10.5),
@@ -1060,11 +1070,8 @@ export function setupLoaderUI(nodeType) {
       }
 
       upperDOMStatusLabel.textContent = displayText;
-      if (tone === "muted") {
-        upperDOMStatusLabel.style.color = "#888888";
-      } else {
-        upperDOMStatusLabel.style.color = "#4a90d9";
-      }
+      upperDOMStatusLabel.style.color =
+        LOADER_STATUS_COLORS[tone] || LOADER_STATUS_COLORS.info;
     };
 
     node._iseqLoaderUiCleanup = () => {

@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/viewer_ui.js
 // View and UI layer for ImageSeqViewer (Stage + Filmstrip + A/B Wipe/Toggle + High-Res Zoom/Pan).
 // @layer ui
-// @version v1.0.2.20261218.12 | @date 2026-12-18 | Viewer initial width from shared constant; pipe separators
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage info shows original dimensions
 
 import { createNodeUIDOMBox, VIEWER_INITIAL_NODE_WIDTH } from "../core/dombox.js";
 import { hasBothABInputsConnected } from "./viewer_inputs.js";

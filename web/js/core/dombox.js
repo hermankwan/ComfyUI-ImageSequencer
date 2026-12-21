@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 // @layer core
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Notify owners on renderer hot switch so sibling widgets can re-pin
+// @version v1.0.3.20261220.1 | @date 2026-12-20 | onRendererChange callback for hot-switch relayout
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
 const DEFAULT_SIDE_GAP = 10;
@@ -687,18 +688,18 @@ export function createNodeUIDOMBox(node, options = {}) {
   };
 
   const switchRenderer = (next) => {
-    const prev = renderer;
     renderer = next;
     lastAppliedKey = "";
     // Stale geometry from the other renderer never survives a hot switch.
     clearWrapperGeometry(boundWrapperEl);
     clearDomboxGeometry();
     node.graph?.setDirtyCanvas?.(true, true);
-    // Sibling widgets outside the dombox re-pin themselves for the new renderer.
+    // Sibling DOM widgets (Example line, embed editor) relayout for the
+    // new renderer instead of waiting for a page refresh.
     try {
-      onRendererChange?.(next, prev);
+      onRendererChange?.(next);
     } catch {
-      // A sibling re-pin failure must never break dombox layout.
+      // A relayout failure must never break the dombox switch itself.
     }
   };
 

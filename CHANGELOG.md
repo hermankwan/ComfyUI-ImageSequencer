@@ -1,11 +1,42 @@
 # Changelog
 
+## 1.0.3
+
+Loader/Timer/Saver/Viewer/Queuer refinements from real-machine batch testing.
+
+### Added
+- Timer `passthrough` (ANY) input and `PASSTHROUGH` output: slot the Timer into any chain; it passes the value through unchanged and does not affect member detection or snapshots.
+- Timer third-party total compatibility: wiring `total_images` to any node that reports an image count (for example a SequentialImageLoader-style total output, a reroute, or a math node) now counts per prompt as `[x/N]` against the wired value in generic mode. Idle shows `[0/N]` when the value can be inferred from an upstream widget or known output; otherwise it idles at `[0/0]` and the first prompt's executed return corrects the counter to `[1/N]`, after which the value is remembered for that link. The parameter is never rewritten by a wired value, disconnecting falls back to the manual value, and a wired `0` counts as a single item.
+- Timer batch counting from a Loader: wiring `total_images` directly to an ImageSeq Loader `TOTAL` follows that Loader's image count (`[0/N]` idle). For an `image` batch the counter shows full `[N/N]` in running colour while running (a batch has no per-image progress to report), green on completion, and keeps `[N/N]` in yellow/red on interrupt/error; `sequence` mode counts per prompt as before. This works without a Queuer and does not enter the snapshot.
+- Saver `embed_text`: optional multi-line text written to each saved file's Description only (PNG iTXt, JPEG EXIF + XMP, WebP XMP), expanded per image. Variables include `%copyright` (expands to the © symbol itself), `%year`, `%user` (the operating-system display name of the user running ComfyUI, falling back to the account name—on a remote deployment that is the server user, and it is only expanded when you write it yourself), plus `%date`, `%time`, `%counter`, `%filename`, `%index`, and `%source_folder`. Independent of `save_workflow`; empty text writes nothing.
+- Saver `REPORT` (STRING) output: a plain-text summary of **all** Image / Status / History items (not limited by the Status display-field choices), for third-party multi-text display or archive nodes.
+- Queuer `Restoring...` state after refresh/reopen, with **Queue all** disabled until restoration settles, so a restoring workflow is never mistaken for a lost one.
+
+### Changed
+- Timer `total_images` now defaults to `0` and the counter starts at `[0/0]`. Whenever it is `0` and unwired, a direct run jumps the value itself to `1` and keeps it as a manual `1` (counter `[1/1]`, idle `[0/1]` after a reset, disconnecting a wire falls back to `1`) — this applies alike to the default `0`, a `0` set back by hand, and a `0` restored from an old saved workflow. Wired to a third-party total, the wired value becomes the per-prompt denominator (see Added above) and the parameter is not rewritten; member (Queuer) and direct Loader `TOTAL` wires likewise never rewrite it. Setting `N > 0` by hand keeps multi-prompt batch counting (`[0/N]`, advancing per prompt, a new round past `N`); setting it back to `0` returns the counter to `[0/0]`, and the next unlinked direct run jumps it to `1` again. A wired value falls back to the manual value (or `0` if it never auto-jumped) when disconnected, and manually connecting `total_images` while interrupted or completed re-initialises the Timer to `[0/N]` (or `[0/0]` for a third-party total that cannot be inferred yet, corrected to `[1/N]` on the first frame) with all three clocks at zero (links restored with the workflow do not trigger this, so checkpoints are preserved).
+- Timer counting is decoupled from the clocks in generic mode: pausing or double-click resetting never changes `[x/N]`; a running double-click clears all three clocks and keeps counting, a stopped/completed/interrupted double-click clears clocks and count together. ETA samples only complete items inside the current clock window.
+- Saver `counter` is now a starting seed only: the program never rewrites the parameter (or any other parameter widget, including `overwrite_mode` during Hold; the sole exception is the Timer zero-total jump above). The internal next value advances per saved image, is shown as Counter in Status, follows checkpoint resume, and resets when you edit the seed; `0` still disables, and a wired counter input still wins.
+- Saver History uses global sequence numbers (`#1`…`#8`, next run `#9`…`#16`) and each row shows only number, filename, and time. Clicking a filename opens the image in the system viewer; right-click opens its folder; missing files stay greyed with strikethrough.
+- Saver Status on **new** nodes defaults to five fields only—Last, Saved, Skipped, Progress, Counter. Existing nodes keep their saved field choices; the rest remain available in the menu.
+- Loader on-node introduction rewritten, empty-state text is muted grey from creation, and the drop-zone dashed border is light blue.
+- Loader status stays quiet while the native/server folder picker is open; once a source is chosen it shows `Images loading...` while loading and `N images loaded` when done, for every source (native, server, drag & drop, select files/folder). Failures still report errors.
+- Queuer slot summary format is now `Slot: i1/s1=54; i2/s2=0; i3/s3=0 | Total: 54 (max)` (semicolons between slots, `|` before Total; `(auto)` / `(max)` unchanged). An idle, not-yet-run Queuer shows `[0/N]` at 0%.
+- Viewer info line shows the **original** image dimensions on both A and B sides; file size is shown only when a real source file exists, never the display copy's size. Display copies themselves are unchanged.
+- Registered source paths (`config/source_registry.json`) are timestamped and periodically cleaned: missing or long-unused entries are dropped (and a registered directory no longer registers every file inside it). Snapshot restore re-registers what it needs, so checkpoint resume is unaffected.
+
+### Fixed
+- Generic Viewer at the end of a chain could miss finished frames (e.g. an 8-image batch showed no image and an empty filmstrip); batch frames now arrive reliably, with workflow isolation unchanged. Same-class audit applied to generic Saver/Timer.
+- Save As now forks the workflow identity reliably before any destructive action: clearing Loaders or resetting the Queuer in the new copy can no longer delete the original workflow's snapshot or scoped uploads. Destructive actions wait for identity to settle and abort if it cannot be verified.
+- Switching workflows and back no longer loses a Loader's scoped-upload sequence or reports a false `output_method` warning, and the Queuer no longer shows a phantom `[1/5]` progress before anything has run.
+- Refreshing after interrupting a large sequence restores much faster (image sizes are read from file headers instead of full decoding, and restore work no longer blocks the server), with the new `Restoring...` indicator covering the wait.
+- Saver `counter` no longer climbs in the parameter itself across runs (two 8-image batches used to leave it at 17); see the seed change above.
+- Switching to another workflow and back mid-run no longer stalls Queue All: the live run, its in-flight prompt, and the member Timer clocks/count survive node recreation, a frame that finishes while switched away is committed on return, and dispatch continues to completion (the next frame is never queued into the other workflow).
+
 ## 1.0.2
 
 Identity, membership, snapshot, cache, and Nodes 2.0 overhaul (stages 1–7).
 
 ### Added
-- Checkpoint resume as the headline workflow: continuous snapshot persistence, Interrupt-then-save (💾), repeatable load (🚩) until Reset, resume at `index + 1`, F5/reopen/tab-switch recovery, pending-sequence auto-reload, and tiered sequence-match verification for 50–100+ image batches.
 - Member mechanism: wiring decides management. Member nodes live in the workflow snapshot and follow checkpoints; unconnected nodes are generic and untouched by Queuer Reset.
 - Five-layer identity (workflow / node / session / run / prompt) with fork detection: unsaved workflows are isolated, copies and Save As do not inherit checkpoints, renames keep identity, directory-external workflows are supported.
 - Snapshot schema v2: nodeUid-keyed sections, Loader pending file list and signature, frozen member list and source-folder labels, per-node timers, version-locked writes, tiered sequence matching on checkpoint load.
@@ -34,8 +65,6 @@ Identity, membership, snapshot, cache, and Nodes 2.0 overhaul (stages 1–7).
 - Natural-sort crash on mixed numeric/alpha filenames; connection-change ReferenceError; Viewer A/B helper and Loader init crashes.
 - Saver user guides were copies of the Viewer guides; rewritten in English and Chinese.
 - Example workflows carried personal paths and pending state; cleaned.
-- Saver `Example:` row now re-pins itself when switching between the legacy canvas and Nodes 2.0 in either direction, so no page refresh is needed after a renderer hot switch.
-- Release packaging excludes runtime state (`config/`, `snapshots/`, `.iseq_cache/`, `tmp/`) from both the Registry package and the release zip; `tests/` and internal architecture notes stay local and are excluded from both GitHub and the Registry package.
 
 ## 1.0.0-rc
 

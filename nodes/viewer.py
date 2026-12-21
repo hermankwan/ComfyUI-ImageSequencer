@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # nodes/viewer.py
 # A/B image preview node; sourceless frames cache as scoped display copies.
 # @layer backend
-# @version v1.0.2.20261217.3 | @date 2026-12-17 | Stage 7.2 slim inputs, image_path direct-read, internal step
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Original dimensions and source-only file size
 
 from __future__ import annotations
 
@@ -221,6 +222,7 @@ class ImageSeqViewer:
                     "kind": kind,
                     "orig_width": pil_img.size[0],
                     "orig_height": pil_img.size[1],
+                    "orig_size_bytes": None,
                     "width": pil_img.size[0],
                     "height": pil_img.size[1],
                     "display_name": _sanitize_label(clean_path if kind == "a" else ""),
@@ -240,6 +242,7 @@ class ImageSeqViewer:
                             "cache_name": None,
                             "cache_rel": None,
                             "size_bytes": os.path.getsize(source_path),
+                            "orig_size_bytes": os.path.getsize(source_path),
                         }
                     )
                     continue
@@ -280,7 +283,8 @@ class ImageSeqViewer:
                         "source_path": None,
                         "cache_name": saved["filename"],
                         "cache_rel": saved["rel_path"],
-                        "size_bytes": saved["size_bytes"],
+                        # Display-copy bytes are never presented as the image size.
+                        "display_size_bytes": saved["size_bytes"],
                         "width": saved["width"],
                         "height": saved["height"],
                     }
@@ -299,6 +303,10 @@ class ImageSeqViewer:
                     "path": p.get("full_path", ""),
                     "cache_name": p.get("cache_name"),
                     "cache_error": p.get("cache_error"),
+                    "orig_width": p.get("orig_width"),
+                    "orig_height": p.get("orig_height"),
+                    "orig_size_bytes": p.get("orig_size_bytes"),
+                    "source_path": p.get("source_path"),
                 }
                 for p in previews_a
             ]
@@ -307,9 +315,9 @@ class ImageSeqViewer:
             ui["iseq_preview"] = [previews_a[0]]
             if previews_a[0].get("full_path"):
                 ui["image_a_preview_path"] = [previews_a[0]["full_path"]]
-            if previews_a[0].get("size_bytes"):
-                ui["image_a_size_bytes"] = [previews_a[0]["size_bytes"]]
-                ui["size_bytes"] = [previews_a[0]["size_bytes"]]
+            if previews_a[0].get("orig_size_bytes"):
+                ui["image_a_size_bytes"] = [previews_a[0]["orig_size_bytes"]]
+                ui["size_bytes"] = [previews_a[0]["orig_size_bytes"]]
 
         if isinstance(image_b, torch.Tensor) and image_b.numel() > 0:
             frame_b = _frame_pil(image_b, 0)
@@ -322,8 +330,8 @@ class ImageSeqViewer:
                 ui["iseq_compare"] = [previews_b[0]]
                 if previews_b[0].get("full_path"):
                     ui["compare_path"] = [previews_b[0]["full_path"]]
-                if previews_b[0].get("size_bytes"):
-                    ui["image_b_size_bytes"] = [previews_b[0]["size_bytes"]]
+                if previews_b[0].get("orig_size_bytes"):
+                    ui["image_b_size_bytes"] = [previews_b[0]["orig_size_bytes"]]
 
         ui["cache_evicted"] = [evicted]
         if errors:

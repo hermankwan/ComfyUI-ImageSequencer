@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused register alias; Dropzone empty text and renamed Browse menu in status text
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Upload restore fix, loading status, destructive gate, manifest-first restore
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -14,6 +15,8 @@ import {
   clearLoaderUploadScopeEndpoint,
   clearSnapshotSectionState,
   dispatchHubEvent,
+  ensureDestructiveIdentitySettled,
+  validateDestructiveGate,
   findActiveQueuerNode,
   unwrapEnvelope,
   getWorkflowRestoreMode,
@@ -29,11 +32,13 @@ import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { LOADER_DROPZONE_EMPTY_TEXT } from "../core/dombox.js";
 import {
   CHECKPOINT_SEQUENCE_NOT_FOUND,
+  canonicalUploadedPath,
   checkpointLoaderEntry,
   directoryInUploadScope,
   gradedMatch,
   loaderSectionToSequence,
   normalizeLoaderSection,
+  parseUploadScope,
   planCheckpointLoaderRestore,
   planLoaderClearUploadCleanup,
   uploadCleanupFailureDetail,
@@ -60,6 +65,11 @@ const DIMENSION_PROBE_BATCH_SIZE = 24;
 const RESOLUTION_MISMATCH_TEXT =
   "Resolution mismatch detected. Use SEQUENCE instead or resize before loading.";
 const NO_IMAGES_IN_FOLDER_TEXT = "No images found in selected folder.";
+
+function sequenceEnginePathOf(entry) {
+  if (typeof entry === "string") return entry;
+  return entry?.path || entry?.fullPath || entry?.relativePath || entry?.filename || "";
+}
 
 // --- Sequence & Path Engine ---
 
@@ -162,12 +172,15 @@ export class LoaderSequenceEngine {
     }
     for (const relPath of Array.isArray(uploadedPaths) ? uploadedPaths : []) {
       const parts = this.normalizePath(relPath).split("/").filter(Boolean);
-      // New scope is iseq/<workflowUid>/<nodeUid>/<sourceFolder>/... and legacy is iseq/n<id>/<sourceFolder>/...
+      // The iseq scope segment anchors absolute and relative forms alike;
+      // a drive letter or filesystem root is never a source folder name.
+      const scope = parseUploadScope(relPath);
+      if (scope?.sourceFolder) return scope.sourceFolder;
       if (parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") && parts.length >= 4) {
         return parts[2];
       }
-      if (parts[0] === "iseq" && parts.length >= 5) return parts[3];
-      if (parts.length >= 2) return parts[0];
+      if (this.isLocalFilesystemPath(relPath)) continue;
+      if (parts.length >= 2 && !/^[A-Za-z]:$/.test(parts[0])) return parts[0];
     }
     return "";
   }
@@ -210,16 +223,37 @@ export class LoaderSequenceEngine {
     };
   }
 
-  isDirectChildUnderRoot(pathStr = "", rootFolderName = "") {
-    const parts = this.normalizePath(pathStr).split("/").filter(Boolean);
+  isDirectChildUnderRoot(pathStr = "", rootFolderName = "", directory = "") {
+    const path = this.normalizePath(pathStr);
+    const parts = path.split("/").filter(Boolean);
     if (parts.length === 0) return false;
-    if (rootFolderName) {
-      const idx = parts.findIndex((p) => p.toLowerCase() === rootFolderName.toLowerCase());
-      if (idx >= 0) return parts.length - idx <= 2;
+    // A known directory decides directness by the relative remainder alone.
+    const dir = this.normalizePath(directory).replace(/\/+$/, "");
+    if (dir && path.toLowerCase().startsWith(`${dir.toLowerCase()}/`)) {
+      return !path.slice(dir.length + 1).includes("/");
     }
-    if (parts[0] === "iseq" && parts.length >= 6) return parts.length <= 6;
-    if (parts[0] === "iseq" && parts.length >= 3) return parts.length <= 4;
+    // Scoped uploads are exact: source folder plus one file segment.
+    const scopeIdx = parts.indexOf("iseq");
+    if (scopeIdx >= 0 && parts.length - scopeIdx >= 5) {
+      return parts.length - scopeIdx === 5;
+    }
+    if (parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") && parts.length >= 4) {
+      return parts.length === 4;
+    }
+    if (rootFolderName) {
+      const lowerRoot = String(rootFolderName).toLowerCase();
+      const idx = parts.map((part) => part.toLowerCase()).lastIndexOf(lowerRoot);
+      if (idx >= 0) return parts.length - idx === 2;
+    }
+    if (this.isLocalFilesystemPath(path)) return false;
     return parts.length <= 2;
+  }
+
+  // Uploaded paths are stored input-relative, never as absolute filesystem paths.
+  canonicalUploadedFiles(files = [], directory = "") {
+    return (Array.isArray(files) ? files : [])
+      .map((file) => canonicalUploadedPath(sequenceEnginePathOf(file), directory))
+      .filter(Boolean);
   }
 
   filterEntriesBySubfolderRule(entries = [], includeSubfolders = true, isFolderSelection = false) {
@@ -488,15 +522,22 @@ export class LoaderStatusEngine {
   emptyState() {
     return { text: LOADER_DROPZONE_EMPTY_TEXT, tone: "muted", title: "" };
   }
+  loadingState() {
+    return { text: "Images loading...", tone: "info", title: "" };
+  }
   uploadingState(count) {
     return {
-      text: count === 1 ? "Uploading 1 image..." : `Uploading ${count} images...`,
+      text: "Images loading...",
       tone: "info",
-      title: "",
+      title: count === 1 ? "Uploading 1 image" : `Uploading ${count} images`,
     };
   }
+  // Picker time stays blank; attention belongs on the folder dialog or drawer.
+  pickingState() {
+    return { text: "", tone: "muted", title: "" };
+  }
   browsingState(dir) {
-    return { text: "Browsing server folder...", tone: "info", title: dir || "ComfyUI/input" };
+    return { text: "", tone: "muted", title: dir || "ComfyUI/input" };
   }
   loadedState(dir, total) {
     const count = Number(total) || 0;
@@ -626,10 +667,11 @@ async function requestUploadEntries(entries, scope = {}) {
   return coreApi.uploadFiles(formData);
 }
 
-async function requestDeleteUploadedFiles(files, scope = {}) {
+async function requestDeleteUploadedFiles(files, scope = {}, reason = "delete_uploaded_files") {
   const list = Array.isArray(files) ? files.filter((f) => typeof f === "string" && f.trim()) : [];
   if (list.length === 0) return { ok: true, deleted: 0, rejected: [], failed: [] };
-  const data = await coreApi.deleteFiles(list, scopePayload(scope));
+  console.info(`[ImageSequencer] delete uploaded files reason=${reason} count=${list.length}`);
+  const data = await coreApi.deleteFiles(list, { ...scopePayload(scope), reason });
   // A rejected or failed file is a failed cleanup, never a silent success.
   if (!data?.ok || data.rejected?.length || data.failed?.length) {
     throw new Error(uploadCleanupFailureDetail(data || {}));
@@ -796,7 +838,7 @@ function captureLegacyLoaderState(node) {
     captured.uploadedFiles.length > 0 &&
     !(Array.isArray(node._iseqUploadedFiles) && node._iseqUploadedFiles.length > 0)
   ) {
-    node._iseqUploadedFiles = [...captured.uploadedFiles];
+    node._iseqUploadedFiles = sequenceEngine.canonicalUploadedFiles(captured.uploadedFiles);
   }
   return captured;
 }
@@ -898,6 +940,12 @@ export function registerLoaderLogic(nodeType) {
     node._iseqRuntimeError = "";
     node._iseqFolderWarning = "";
     node._iseqLastFolderEntries = null;
+    node._iseqRestoreSettled = false;
+    node._iseqRestorePromise = null;
+    node._iseqBackgroundValidating = false;
+    node._iseqPendingMismatchToast = "";
+    node._iseqUploadScopeOwnerUid = "";
+    node._iseqLoaderTotalState = null;
     node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: initialSourceType });
 
     const beginOp = () => ++node._iseqOpSeq;
@@ -960,6 +1008,7 @@ export function registerLoaderLogic(nodeType) {
       const total = Number(snap.total) || 0;
       const dir = snap.directory || "";
 
+      publishLoaderTotalState(reason);
       const queuerNode = findActiveQueuerNode(node);
       if (!queuerNode || !connectedLoaderSlot(node.graph, queuerNode, node)) return;
       // A Loader added after creation may lack a UID because creation-time
@@ -1001,6 +1050,35 @@ export function registerLoaderLogic(nodeType) {
         },
       );
     };
+
+    // Timer sibling link reads this directly; it is not member or snapshot state.
+    const publishLoaderTotalState = (reason = "updated", dispatch = true) => {
+      const snap = node._sequenceSnapshot || sequenceEngine.buildSequenceSnapshot();
+      const pending = getPendingClearRecord();
+      const state = {
+        nodeId: node.id,
+        nodeUid: readNodeUid(node, "loader"),
+        total: Math.max(0, Math.floor(Number(snap.total) || 0)),
+        outputMethod: String(findWidgetValue("output_method") || "sequence").toLowerCase(),
+        directory: snap.directory || "",
+        sourceType: snap.sourceType || node._iseqSourceType || "local_path",
+        hasActiveSequence: Boolean(snap.directory) || (Number(snap.total) || 0) > 0,
+        pending: Boolean(pending?.sequence),
+        canReload: Boolean(pending?.sequence),
+        reason,
+        updatedAt: Date.now(),
+      };
+      node._iseqLoaderTotalState = state;
+      if (!dispatch) return state;
+      try {
+        getEventBus()?.dispatchEvent?.(
+          new CustomEvent("iseq-loader-total-changed", { detail: state }),
+        );
+      } catch (_) {}
+      return state;
+    };
+    node.getLoaderTotalState = () => publishLoaderTotalState("read", false);
+    node._iseqPublishLoaderTotalState = publishLoaderTotalState;
 
     const syncReloadButtonState = () => {
       if (node._iseqDisposed || typeof node.setReloadAvailable !== "function") return;
@@ -1077,6 +1155,26 @@ export function registerLoaderLogic(nodeType) {
         node.updateStatus?.(statusObj.text, statusObj.tone, statusObj.title || "");
       }
     };
+
+    // Destructive or replacing actions wait for restore, then settle identity.
+    const awaitDestructiveGate = async (reason) => {
+      if (!node._iseqRestoreSettled && node._iseqRestorePromise) {
+        await Promise.race([
+          node._iseqRestorePromise.catch(() => null),
+          delay(10000),
+        ]);
+      }
+      if (!node._iseqRestoreSettled) {
+        pushStatus(
+          loaderStatusEngine.loadErrorState(
+            "Restore has not settled yet; nothing was changed. Wait a moment and try again.",
+          ),
+        );
+        return { ok: false, reason: "restore_unsettled" };
+      }
+      return ensureDestructiveIdentitySettled(node, { reason });
+    };
+    node._iseqAwaitDestructiveGate = awaitDestructiveGate;
 
     // Closing the drawer must not leave the browsing text over the real state.
     node._iseqRestoreLoaderStatus = () => {
@@ -1157,14 +1255,18 @@ export function registerLoaderLogic(nodeType) {
       }
     };
 
-    const syncDiagnostics = () => {
+    const syncDiagnostics = ({ flushToast = false } = {}) => {
       if (node._iseqDisposed) return;
       const outputMethod = String(findWidgetValue("output_method") || "sequence").toLowerCase();
       const connected = getConnectedOutputFlags(node);
       const connMismatchMsg = sequenceEngine.detectOutputMethodMismatch(outputMethod, connected);
       if (connMismatchMsg !== node._iseqOutputMethodMismatch) {
         node._iseqOutputMethodMismatch = connMismatchMsg;
-        if (connMismatchMsg) {
+        // Restore-time wiring is transient; its toast waits for restore to settle.
+        if (connMismatchMsg && !node._iseqRestoreSettled) {
+          node._iseqPendingMismatchToast = connMismatchMsg;
+        } else if (connMismatchMsg) {
+          node._iseqPendingMismatchToast = "";
           try {
             app?.extensionManager?.toast?.add?.({
               severity: "warn",
@@ -1175,6 +1277,23 @@ export function registerLoaderLogic(nodeType) {
           } catch (_) {}
         }
       }
+      if (
+        flushToast &&
+        node._iseqRestoreSettled &&
+        connMismatchMsg &&
+        node._iseqPendingMismatchToast === connMismatchMsg
+      ) {
+        node._iseqPendingMismatchToast = "";
+        try {
+          app?.extensionManager?.toast?.add?.({
+            severity: "warn",
+            summary: "ImageSeq Loader",
+            detail: connMismatchMsg,
+            life: 5000,
+          });
+        } catch (_) {}
+      }
+      if (!connMismatchMsg) node._iseqPendingMismatchToast = "";
       if (connMismatchMsg) {
         applyErrorDisplay(connMismatchMsg);
         return;
@@ -1225,11 +1344,15 @@ export function registerLoaderLogic(nodeType) {
 
     const buildPersistedSequence = (snap, overrides = {}) => {
       const prev = node._iseqSequenceRecord || {};
-      const uploadedFiles = Array.isArray(overrides.uploadedFiles)
+      const rawUploadedFiles = Array.isArray(overrides.uploadedFiles)
         ? [...overrides.uploadedFiles]
         : Array.isArray(node._iseqUploadedFiles)
           ? [...node._iseqUploadedFiles]
           : [];
+      const uploadedFiles = sequenceEngine.canonicalUploadedFiles(
+        rawUploadedFiles,
+        overrides.directory ?? snap?.directory ?? prev.directory ?? "",
+      );
       const items = Array.isArray(snap?.items) ? [...snap.items] : [];
       const files = Array.isArray(snap?.files) ? [...snap.files] : [];
       const total =
@@ -1263,6 +1386,14 @@ export function registerLoaderLogic(nodeType) {
         file_types: String(overrides.fileTypes || findWidgetValue("file_types") || prev.fileTypes || "all"),
         sortOrder: String(overrides.sortOrder || findWidgetValue("sort_order") || prev.sortOrder || "natural"),
         sort_order: String(overrides.sortOrder || findWidgetValue("sort_order") || prev.sortOrder || "natural"),
+        outputMethod: String(
+          overrides.outputMethod || overrides.output_method ||
+            findWidgetValue("output_method") || prev.outputMethod || prev.output_method || "sequence",
+        ).toLowerCase(),
+        output_method: String(
+          overrides.outputMethod || overrides.output_method ||
+            findWidgetValue("output_method") || prev.outputMethod || prev.output_method || "sequence",
+        ).toLowerCase(),
         sourceType:
           overrides.sourceType ||
           snap?.sourceType ||
@@ -1309,7 +1440,9 @@ export function registerLoaderLogic(nodeType) {
         const p = sequenceEngine.getEntryPath(ent);
         if (!p) return false;
         if (sourceType === "uploaded") {
-          return !rootFolderName || sequenceEngine.isDirectChildUnderRoot(p, rootFolderName);
+          // Uncertain path forms are kept; filtering never proves a file is nested.
+          if (!rootFolderName && !dir) return true;
+          return sequenceEngine.isDirectChildUnderRoot(p, rootFolderName, dir);
         }
         if (dir && p.startsWith(`${dir}/`)) {
           return !p.slice(dir.length + 1).includes("/");
@@ -1337,13 +1470,24 @@ export function registerLoaderLogic(nodeType) {
         if (typeof sOrder === "string" && sOrder) {
           setWidgetValueSilent("sort_order", sOrder);
         }
+        const outMethod = seq.outputMethod || seq.output_method;
+        if (typeof outMethod === "string" && outMethod) {
+          setWidgetValueSilent("output_method", outMethod.toLowerCase());
+        }
         const rawUploads = Array.isArray(seq.uploadedFiles)
           ? seq.uploadedFiles
           : Array.isArray(seq.uploaded_files)
             ? seq.uploaded_files
             : null;
         if (rawUploads) {
-          node._iseqUploadedFiles = filterVisibleEntries(rawUploads);
+          node._iseqUploadedFiles = sequenceEngine.canonicalUploadedFiles(
+            filterVisibleEntries(rawUploads),
+            seq.directory || "",
+          );
+        }
+        const scope = parseUploadScope(seq.directory || node._iseqUploadedFiles[0] || "");
+        if (scope && scope.loaderUid === readNodeUid(node, "loader")) {
+          node._iseqUploadScopeOwnerUid = scope.workflowUid;
         }
         if (typeof seq.sourceType === "string" && seq.sourceType) {
           node._iseqSourceType = seq.sourceType;
@@ -1370,25 +1514,27 @@ export function registerLoaderLogic(nodeType) {
         const resolvedSubfolders = getIncludeSubfoldersValue(
           typeof incSub === "boolean" ? incSub : true,
         );
+        // A stored list filtered to zero is a path-form mismatch, not an empty
+        // sequence; keep the manifest instead of writing an empty section over it.
+        const effectiveEntries = filteredEntries.length > 0 ? filteredEntries : rawEntries;
         const preservedTotal =
-          filteredEntries.length > 0
-            ? filteredEntries.length
+          effectiveEntries.length > 0
+            ? effectiveEntries.length
             : Number(seq.total) > 0 && rawEntries.length === 0
               ? Math.floor(Number(seq.total))
-              : filteredEntries.length;
+              : 0;
 
         const snap = sequenceEngine.buildSequenceSnapshot({
           dir: typeof seq.directory === "string" ? seq.directory : "",
           total: preservedTotal,
-          rawItems: filteredEntries,
+          rawItems: effectiveEntries,
           sourceType: effectiveSourceType,
         });
 
         node._sequenceSnapshot = snap;
         node._iseqExplicitMismatch =
           typeof seq.resolution_mismatch === "boolean" ? seq.resolution_mismatch : null;
-        node._iseqFolderWarning =
-          filteredEntries.length === 0 && rawEntries.length > 0 ? NO_IMAGES_IN_FOLDER_TEXT : "";
+        node._iseqFolderWarning = "";
         node._iseqSequenceRecord = buildPersistedSequence(snap, {
           directory: snap.directory,
           includeSubfolders: resolvedSubfolders,
@@ -1396,6 +1542,7 @@ export function registerLoaderLogic(nodeType) {
           fileTypes: typeof fTypes === "string" && fTypes ? fTypes : "all",
           sortOrder: typeof sOrder === "string" && sOrder ? sOrder : "natural",
           sourceType: snap.sourceType,
+          outputMethod: typeof outMethod === "string" && outMethod ? outMethod : undefined,
           updatedAt: Number(seq.updatedAt ?? seq.updated_at) || Date.now(),
         });
         syncDiagnostics();
@@ -1436,7 +1583,25 @@ export function registerLoaderLogic(nodeType) {
       const activeSourceType = node._iseqSourceType || "local_path";
       const includeSubfolders = getIncludeSubfoldersValue(true);
 
+      const restoreValidate = extraDetail?.restoreValidate === true;
+      const keepManifest = async (warning = "") => {
+        if (!fallbackSnapshot || getSnapshotEntryCount(fallbackSnapshot) === 0) return false;
+        // Background validation never empty-writes over a restored manifest.
+        applySequenceToNode(fallbackSnapshot);
+        if (warning) node._iseqFolderWarning = warning;
+        syncDiagnostics();
+        pushStatus(
+          loaderStatusEngine.loadedState(
+            node._sequenceSnapshot.directory,
+            node._sequenceSnapshot.total,
+          ),
+          activeOp,
+        );
+        dispatchSequenceChanged(notifyReason, extraDetail);
+        return true;
+      };
       const tryFallback = async () => {
+        if (restoreValidate) return keepManifest();
         if (fallbackSnapshot && getSnapshotEntryCount(fallbackSnapshot) > 0) {
           applySequenceToNode(fallbackSnapshot);
           await commitSnapshotAndNotify(node._sequenceSnapshot, activeOp, notifyReason, extraDetail);
@@ -1458,6 +1623,8 @@ export function registerLoaderLogic(nodeType) {
         return;
       }
 
+      // Manifest-first restore keeps its loaded count during background checks.
+      if (!restoreValidate) pushStatus(loaderStatusEngine.loadingState(), activeOp);
       try {
         const res = await requestListImages({
           dir: rawDir,
@@ -1508,6 +1675,7 @@ export function registerLoaderLogic(nodeType) {
           );
         }
 
+        if (cleanList.length === 0 && restoreValidate && (await keepManifest(NO_IMAGES_IN_FOLDER_TEXT))) return;
         if (cleanList.length === 0 && includeSubfolders && (await tryFallback())) return;
 
         if (!res || res.ok === false) {
@@ -1531,9 +1699,8 @@ export function registerLoaderLogic(nodeType) {
               const base = sequenceEngine.getEntryPath(ent).split("/").pop()?.toLowerCase();
               return Boolean(base && allowedNames.has(base));
             });
-          } else if (!includeSubfolders) {
-            entries = [];
           }
+          // An empty uploaded list never pre-clears a rescan; the scan decides.
         }
 
         entries = filterEntriesByCurrentSubfolderSetting(entries, activeSourceType);
@@ -1554,6 +1721,9 @@ export function registerLoaderLogic(nodeType) {
             )
           : entries;
 
+        if (normalizedEntries.length === 0 && restoreValidate && cleanList.length > 0) {
+          if (await keepManifest()) return;
+        }
         node._iseqExplicitMismatch =
           typeof res.resolution_mismatch === "boolean" ? res.resolution_mismatch : null;
         node._iseqFolderWarning = normalizedEntries.length === 0 ? NO_IMAGES_IN_FOLDER_TEXT : "";
@@ -1725,13 +1895,20 @@ export function registerLoaderLogic(nodeType) {
     };
     node._iseqSyncResolutionMismatchWarning = syncDiagnostics;
 
-    node._iseqRestoreLoaderSequence = async ({
+    const runRestoreLoaderSequence = async ({
       syncAfter = true,
       extraDetail = {},
       notifyReason = "restored",
     } = {}) => {
       const opId = beginOp();
       if (isStale(opId)) return;
+      node._iseqRestoreSettled = false;
+      const settleRestore = () => {
+        node._iseqRestoreSettled = true;
+        syncReloadButtonState();
+        syncDiagnostics({ flushToast: true });
+        publishLoaderTotalState(notifyReason);
+      };
       const restoreMode = getWorkflowRestoreMode(node);
       if (restoreMode === HUB_RESTORE_MODES.FRESH) {
         clearStorageSequenceForNode(node);
@@ -1741,10 +1918,9 @@ export function registerLoaderLogic(nodeType) {
         node._iseqClearedCount = 0;
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: "local_path" });
         node._iseqExplicitMismatch = null;
-        syncReloadButtonState();
-        syncDiagnostics();
         pushStatus(loaderStatusEngine.emptyState(), opId);
         dispatchSequenceChanged(notifyReason, extraDetail);
+        settleRestore();
         return;
       }
       let hubSection = null;
@@ -1770,10 +1946,9 @@ export function registerLoaderLogic(nodeType) {
         node._iseqPendingRecord = pending;
         node._iseqHubPendingClear = pending;
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: "local_path" });
-        syncReloadButtonState();
-        syncDiagnostics();
         pushStatus(loaderStatusEngine.emptyState(), opId);
         dispatchSequenceChanged(notifyReason, extraDetail);
+        settleRestore();
         return;
       }
       captureLegacyLoaderState(node);
@@ -1793,9 +1968,8 @@ export function registerLoaderLogic(nodeType) {
         node._iseqPendingRecord = legacyPending;
         node._iseqHubPendingClear = legacyPending;
         await writeLoaderSnapshotPayload({ sequence: null, pendingClear: legacyPending });
-        syncReloadButtonState();
-        syncDiagnostics();
         dispatchSequenceChanged(notifyReason, extraDetail);
+        settleRestore();
         return;
       }
       if (chosen) {
@@ -1807,17 +1981,47 @@ export function registerLoaderLogic(nodeType) {
             : loaderStatusEngine.emptyState(),
           opId,
         );
-        await writeLoaderSnapshotPayload({ sequence: node._iseqSequenceRecord });
+        // The manifest is authoritative first; Queuer need not wait for a rescan.
+        dispatchSequenceChanged(notifyReason, extraDetail);
+        settleRestore();
+        const manifestSnapshot = node._sequenceSnapshot;
+        const manifestRecord = node._iseqSequenceRecord;
+        void writeLoaderSnapshotPayload({ sequence: manifestRecord });
         const restoredUpload =
-          node._sequenceSnapshot.sourceType === "uploaded" && node._sequenceSnapshot.total > 0;
-        if (syncAfter && !restoredUpload) {
-          await syncDataAndUI(0, 0, null, node._sequenceSnapshot, opId, notifyReason, extraDetail);
-        } else {
-          // Uploaded sequences restore from the snapshot manifest alone; the
-          // scoped folder is plugin state and needs no rescan to be valid.
-          dispatchSequenceChanged(notifyReason, extraDetail);
+          manifestSnapshot.sourceType === "uploaded" && manifestSnapshot.total > 0;
+        if (restoredUpload) {
+          // A lost scoped upload source is named explicitly, never silent-empty.
+          void requestListImages({
+            dir: manifestSnapshot.directory,
+            types: "all",
+            subdirs: true,
+            sort: "natural",
+          }).then((res) => {
+            if (isStale(opId) || node._iseqDisposed) return;
+            const found = Array.isArray(res?.files) ? res.files.length : 0;
+            if (!res || res.ok === false || found === 0) {
+              node._iseqFolderWarning =
+                "Uploaded source is missing; reload the files or folder.";
+              syncDiagnostics();
+            }
+          }).catch(() => {
+            // A failed probe keeps the manifest; execution will surface it.
+          });
         }
-        // Warn last so the rescan above cannot clear it; never move or delete legacy files.
+        if (syncAfter && !restoredUpload) {
+          node._iseqBackgroundValidating = true;
+          void syncDataAndUI(
+            0,
+            0,
+            null,
+            manifestSnapshot,
+            opId,
+            notifyReason,
+            { ...extraDetail, restoreValidate: true },
+          ).finally(() => {
+            node._iseqBackgroundValidating = false;
+          });
+        }
         if (legacyUpload && !isStale(opId)) {
           const warning =
             `Legacy upload folder input/iseq/n${legacyUpload.nodeId} may be shared with ` +
@@ -1825,16 +2029,22 @@ export function registerLoaderLogic(nodeType) {
             "workflow's scoped upload folder; nothing was moved or deleted.";
           console.warn(`[ImageSeqLoader] ${warning}`);
           node._iseqFolderWarning = warning;
+          syncDiagnostics();
         }
       } else if (syncAfter && sequenceEngine.normalizePath(findWidgetValue("directory") ?? "")) {
         // Generic or shared workflows carry no list; rescan the directory widget.
         await syncDataAndUI(0, 0, null, null, opId, notifyReason, extraDetail);
       } else {
-        syncDiagnostics();
         dispatchSequenceChanged(notifyReason, extraDetail);
       }
-      syncReloadButtonState();
-      syncDiagnostics();
+      settleRestore();
+    };
+    node._iseqRestoreLoaderSequence = (options = {}) => {
+      const promise = runRestoreLoaderSequence(options);
+      node._iseqRestorePromise = promise;
+      return promise.finally(() => {
+        if (node._iseqRestorePromise === promise) node._iseqRestorePromise = null;
+      });
     };
 
     node.onBrowseServerClicked = async (customDir = null, { preserveStatus = false } = {}) => {
@@ -1862,6 +2072,9 @@ export function registerLoaderLogic(nodeType) {
         const applyPickedDir = async (pickedDir) => {
           const pickOp = beginOp();
           if (!pickedDir || isStale(pickOp)) return;
+          const gate = await awaitDestructiveGate("server_folder_pick");
+          if (!gate.ok || isStale(pickOp)) return;
+          pushStatus(loaderStatusEngine.loadingState(), pickOp);
           await resetSelectionScope();
           setDirectoryWidgetValue(pickedDir, false);
           await syncDataAndUI(0, 0, "server_browse", null, pickOp, "directory_picked");
@@ -1898,14 +2111,7 @@ export function registerLoaderLogic(nodeType) {
       // Unavailable or failed Native picks always land in the Server drawer.
       const openServerFallback = async (reason) => {
         if (isStale(opId)) return null;
-        pushStatus(
-          {
-            text: `${reason} Opening server folder browser instead.`,
-            tone: "info",
-            title: reason,
-          },
-          opId,
-        );
+        pushStatus({ text: "", tone: "muted", title: reason }, opId);
         node.setBrowserDrawerActive?.(true);
         return node.onBrowseServerClicked(currentDir, { preserveStatus: true });
       };
@@ -1918,14 +2124,7 @@ export function registerLoaderLogic(nodeType) {
 
       node._iseqNativePickBusy = true;
       node.setNativePickBusy?.(true);
-      pushStatus(
-        {
-          text: "Native folder picker open: choose a folder on the server machine.",
-          tone: "info",
-          title: "The system dialog may open behind this window.",
-        },
-        opId,
-      );
+      pushStatus(loaderStatusEngine.pickingState(), opId);
       try {
         let outcome;
         try {
@@ -1936,6 +2135,9 @@ export function registerLoaderLogic(nodeType) {
         if (isStale(opId)) return null;
         if (outcome.action === "load") {
           node.setBrowserDrawerActive?.(false);
+          const gate = await awaitDestructiveGate("native_folder_pick");
+          if (!gate.ok || isStale(opId)) return outcome;
+          pushStatus(loaderStatusEngine.loadingState(), opId);
           await resetSelectionScope();
           setDirectoryWidgetValue(outcome.dir, false);
           await syncDataAndUI(0, 0, "local_path", null, opId, "folder_picked");
@@ -1947,14 +2149,7 @@ export function registerLoaderLogic(nodeType) {
           if (Number(node._sequenceSnapshot?.total) > 0) {
             node._iseqRestoreLoaderStatus?.();
           } else {
-            pushStatus(
-              {
-                text: "Native folder selection cancelled. Nothing loaded.",
-                tone: "muted",
-                title: "Use Select server folder... for the in-node browser.",
-              },
-              opId,
-            );
+            pushStatus(loaderStatusEngine.emptyState(), opId);
           }
           return outcome;
         }
@@ -1969,6 +2164,9 @@ export function registerLoaderLogic(nodeType) {
       const opId = beginOp();
       if (isStale(opId)) return;
       node.setBrowserDrawerActive?.(false);
+      const gate = await awaitDestructiveGate("loader_replace");
+      if (!gate.ok || isStale(opId)) return;
+      pushStatus(loaderStatusEngine.loadingState(), opId);
 
       const includeSubfolders = getIncludeSubfoldersValue(true);
       const allImageEntries = loaderFileEngine
@@ -2121,7 +2319,7 @@ export function registerLoaderLogic(nodeType) {
             : [];
         if (data.truncated || rawUploadedList.length < probedEntries.length) {
           const limitText = data.limit ? ` Server limit: ${data.limit}.` : "";
-          await requestDeleteUploadedFiles(rawUploadedList, uploadScope)
+          await requestDeleteUploadedFiles(rawUploadedList, uploadScope, "upload_incomplete_cleanup")
             .catch((err) => notifyUploadCleanupFailure({ error: err?.message }));
           pushStatus(
             loaderStatusEngine.uploadFailedState(
@@ -2145,6 +2343,7 @@ export function registerLoaderLogic(nodeType) {
         await resetSelectionScope();
         node._iseqUploadedFiles = uniqueUploaded;
         node._iseqSourceType = "uploaded";
+        node._iseqUploadScopeOwnerUid = uploadScope.workflowUid;
 
         const resolvedDir = sequenceEngine.resolveUploadedRootDirectory(
           typeof data.dir === "string" ? data.dir : "",
@@ -2228,11 +2427,14 @@ export function registerLoaderLogic(nodeType) {
             { isFolderSelection, sourceLabel: rootFolderName },
           );
         }
+        // Only this workflow scope may be cleaned; a forked copy keeps the original.
         const staleUploaded = previousUploaded.filter(
-          (path) => !uniqueUploaded.includes(path),
+          (path) =>
+            !uniqueUploaded.includes(path) &&
+            parseUploadScope(path)?.workflowUid === uploadScope.workflowUid,
         );
         if (staleUploaded.length > 0) {
-          await requestDeleteUploadedFiles(staleUploaded, uploadScope)
+          await requestDeleteUploadedFiles(staleUploaded, uploadScope, "upload_replace_stale")
             .catch((err) => notifyUploadCleanupFailure({ error: err?.message }));
         }
       } catch (err) {
@@ -2251,6 +2453,8 @@ export function registerLoaderLogic(nodeType) {
       const opId = beginOp();
       if (isStale(opId)) return;
       node.setBrowserDrawerActive?.(false);
+      const gate = await awaitDestructiveGate("loader_clear");
+      if (!gate.ok || isStale(opId)) return;
       node._iseqReloadingSequence = false;
 
       const currentSeq = collectCurrentSequence(Date.now());
@@ -2263,18 +2467,42 @@ export function registerLoaderLogic(nodeType) {
         (seq.sourceType === "uploaded" || seq.source_kind === "upload" ||
           (Array.isArray(seq.uploadedFiles) && seq.uploadedFiles.length > 0) ||
           directoryInUploadScope(seq.directory, workflowUid, loaderUid));
+      const scopeOwnerUid =
+        parseUploadScope(currentSeq.directory || currentSeq.uploadedFiles?.[0] || "")?.workflowUid ||
+        parseUploadScope(prevMarked?.sequence?.directory || prevMarked?.sequence?.uploadedFiles?.[0] || "")
+          ?.workflowUid ||
+        node._iseqUploadScopeOwnerUid ||
+        "";
+      // Adoption provisional scopes are owned; forked-from scopes are foreign.
+      const adoptedFrom = node.graph?._iseqAdoptedFromWorkflowUid || "";
+      const foreignUploadScope = Boolean(
+        scopeOwnerUid && scopeOwnerUid !== workflowUid && scopeOwnerUid !== adoptedFrom,
+      );
+      const deleteWorkflowUid = foreignUploadScope ? workflowUid : scopeOwnerUid || workflowUid;
       const cleanupPlan = planLoaderClearUploadCleanup({
         hasPayload,
         hasPending: Boolean(prevMarked?.sequence),
         currentIsUpload: sequenceIsUpload(currentSeq),
         pendingIsUpload: sequenceIsUpload(prevMarked?.sequence),
         currentInOwnScope: directoryInUploadScope(currentSeq.directory, workflowUid, loaderUid),
+        foreignUploadScope,
       });
+      if (foreignUploadScope) {
+        console.info(
+          `[ImageSequencer] loader clear keeps foreign upload scope owner=${scopeOwnerUid} reason=foreign_scope_kept`,
+        );
+      }
 
       if (cleanupPlan.clearScope) {
         // Whole-scope deletion needs no file list, so a restored pending
         // sequence with an empty uploaded list still cleans its folder.
-        const result = await clearLoaderUploadScopeEndpoint({ workflowUid, loaderUid });
+        const result = await clearLoaderUploadScopeEndpoint({
+          workflowUid: deleteWorkflowUid,
+          loaderUid,
+          reason: `loader_clear_${cleanupPlan.reason}`,
+          gate,
+          node,
+        });
         if (!result.ok) {
           if (!isStale(opId)) {
             pushStatus(loaderStatusEngine.loadErrorState(uploadCleanupFailureDetail(result)), opId);
@@ -2290,16 +2518,24 @@ export function registerLoaderLogic(nodeType) {
           (currentSeq.uploadedFiles || []).map((f) => String(f).replace(/\\/g, "/")),
         );
         const oldUploaded = (prevMarked.sequence.uploadedFiles || []).filter(
-          (f) => typeof f === "string" && f.trim() && !currentSet.has(f.trim().replace(/\\/g, "/")),
+          (f) =>
+            typeof f === "string" &&
+            f.trim() &&
+            !currentSet.has(f.trim().replace(/\\/g, "/")) &&
+            [workflowUid, adoptedFrom].includes(parseUploadScope(f)?.workflowUid || workflowUid),
         );
-        if (oldUploaded.length > 0) {
+        if (oldUploaded.length > 0 && validateDestructiveGate(node, gate)) {
           try {
-            await requestDeleteUploadedFiles(oldUploaded, {
-              workflowUid,
-              nodeUid: loaderUid,
-              nodeId: node.id,
-              sourceFolder: prevMarked.sequence.source_label || "",
-            });
+            await requestDeleteUploadedFiles(
+              oldUploaded,
+              {
+                workflowUid: deleteWorkflowUid,
+                nodeUid: loaderUid,
+                nodeId: node.id,
+                sourceFolder: prevMarked.sequence.source_label || "",
+              },
+              "loader_clear_superseded_pending",
+            );
           } catch (err) {
             notifyUploadCleanupFailure({ error: err?.message });
             if (!isStale(opId)) {
@@ -2457,7 +2693,12 @@ export function registerLoaderLogic(nodeType) {
       const origOutCb = outMethodW.callback;
       outMethodW.callback = function () {
         origOutCb?.apply(this, arguments);
-        if (!node._iseqDisposed) syncDiagnostics();
+        if (node._iseqDisposed) return;
+        syncDiagnostics();
+        publishLoaderTotalState("output_method_changed");
+        if (node._iseqRestoreSettled && node._iseqSequenceRecord) {
+          void persistSequenceNow(null, node._iseqOpSeq);
+        }
       };
     }
 
@@ -2518,3 +2759,4 @@ export function registerLoaderLogic(nodeType) {
   };
 }
 
+export const registerLoader = registerLoaderLogic;

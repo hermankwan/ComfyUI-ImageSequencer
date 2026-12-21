@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/saver_ui.js
 // View layer for ImageSeqSaver with Image, Status, and History tabs plus a path preview.
 // @layer ui
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Example row re-pins itself across Legacy and Nodes 2.0 hot switches
+// @version v1.0.3.20261220.9 | @date 2026-12-20 | History time always HH:MM:SS
 
 import {
   createNodeUIDOMBox,
@@ -11,24 +12,25 @@ import {
 } from "../core/dombox.js";
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
-const INITIAL_NODE_H = 630;
-const INITIAL_NODE_H_LEGACY = 570;
+// Tab area fits the Image six rows / Status five rows; History scrolls inside.
+const INITIAL_NODE_H = 596;
+const INITIAL_NODE_H_LEGACY = 536;
+export const EMBED_TEXT_ROW_H = 30;
+export const EMBED_TEXT_TOOLTIP =
+  "Embedded Description. Vars: %copyright %year %user %date %time %counter %filename %source_folder %index (%user = OS display name)";
 export const EXAMPLE_PREVIEW_H = 26;
 const UPPER_BG_COLOR = "#2d2d2d";
 // Legacy DOM widget draw insets the element by this margin below its row top.
-const LEGACY_EXAMPLE_TOP_INSET = 10;
+const LEGACY_DOM_TOP_INSET = 10;
 
-// Pure Example offset so only the legacy inset is cancelled and Vue stays untouched.
+// Pure DOM-widget offset so only the legacy inset is cancelled and Vue stays untouched.
+// Legacy positions a DOM element this far below its widget row top; without
+// cancelling it the element spills into the next widget row (the embed
+// editor covered date_override), while the row advance itself stays correct.
 export function examplePreviewMarginTop(renderer) {
-  return renderer === "legacy" ? -LEGACY_EXAMPLE_TOP_INSET : 0;
+  return renderer === "legacy" ? -LEGACY_DOM_TOP_INSET : 0;
 }
-
-// Pure hot-switch decision: a new renderer or a remounted parent row means
-// the margin, wrapper cap, and pin must all be re-applied for that renderer.
-export function examplePreviewSyncNeeded(prev, next) {
-  if (!prev || !next) return true;
-  return prev.renderer !== next.renderer || prev.parent !== next.parent;
-}
+export const embedEditorMarginTop = examplePreviewMarginTop;
 
 // Pins the Example widget to one fixed row in every renderer.
 // Older Vue frontends classify any widget carrying computeLayoutSize as a
@@ -46,7 +48,242 @@ export function pinExamplePreviewWidget(widget) {
     Number.isFinite(width) && width > 0 ? width : INITIAL_NODE_W,
     EXAMPLE_PREVIEW_H,
   ];
+  widget.options = widget.options || {};
+  widget.options.getMinHeight = () => EXAMPLE_PREVIEW_H;
+  widget.options.getMaxHeight = () => EXAMPLE_PREVIEW_H;
+  widget.options.getHeight = () => EXAMPLE_PREVIEW_H;
   return true;
+}
+
+// Pins the embed editor DOM widget to one fixed row in every renderer.
+export function pinEmbedEditorWidget(widget) {
+  if (!widget || typeof widget !== "object") return false;
+  widget.serialize = false;
+  widget.computeLayoutSize = undefined;
+  widget.computeSize = (width) => [
+    Number.isFinite(width) && width > 0 ? width : INITIAL_NODE_W,
+    EMBED_TEXT_ROW_H,
+  ];
+  widget.options = widget.options || {};
+  widget.options.getMinHeight = () => EMBED_TEXT_ROW_H;
+  widget.options.getMaxHeight = () => EMBED_TEXT_ROW_H;
+  widget.options.getHeight = () => EMBED_TEXT_ROW_H;
+  return true;
+}
+
+// The host multiline widget renders inconsistently across renderers
+// (Legacy one line without copy/expand, Vue a tall box with them), so the
+// visible editor is our own DOM widget and the host widget stays hidden
+// as the serialized parameter the backend receives.
+export function hideHostEmbedWidget(widget, tooltip) {
+  if (!widget || typeof widget !== "object") return false;
+  widget.hidden = true;
+  widget.computeLayoutSize = undefined;
+  widget.computeSize = () => [0, -4];
+  widget.options = widget.options || {};
+  if (tooltip) widget.options.tooltip = tooltip;
+  return true;
+}
+
+// Writes editor text into the hidden host widget, the serialized source.
+export function syncEmbedHostValue(hostWidget, value) {
+  const text = String(value ?? "");
+  if (hostWidget && hostWidget.value !== text) {
+    hostWidget.value = text;
+    if (typeof hostWidget.callback === "function") hostWidget.callback(text);
+  }
+  return text;
+}
+
+// Copies text with the async clipboard API, falling back to execCommand.
+export async function copyEmbedText(text, nav, doc) {
+  const value = String(text ?? "");
+  const clipboard = nav?.clipboard;
+  if (clipboard && typeof clipboard.writeText === "function") {
+    try {
+      await clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fall through to the legacy path below.
+    }
+  }
+  if (doc && typeof doc.createElement === "function" && doc.body) {
+    const area = doc.createElement("textarea");
+    area.value = value;
+    area.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+    doc.body.appendChild(area);
+    area.select?.();
+    let ok = false;
+    try {
+      ok = doc.execCommand?.("copy") === true;
+    } catch {
+      ok = false;
+    }
+    area.remove?.();
+    return ok;
+  }
+  return false;
+}
+
+// Places the non-serialized editor just before date_override (after the
+// Example line under filename_template). Only the visible order moves:
+// the hidden host widget keeps its backend position, so saved widget
+// values in old workflows still land on the same parameters.
+export function placeEmbedEditorWidget(node, editorWidget, hostWidget) {
+  const widgets = node?.widgets;
+  if (!Array.isArray(widgets) || !editorWidget || !hostWidget) return false;
+  const from = widgets.indexOf(editorWidget);
+  const anchor = widgets.findIndex((w) => w?.name === "date_override");
+  if (from < 0 || anchor < 0 || !widgets.includes(hostWidget)) return false;
+  if (from === anchor - 1) return true;
+  widgets.splice(from, 1);
+  const insertAt = widgets.findIndex((w) => w?.name === "date_override");
+  widgets.splice(insertAt, 0, editorWidget);
+  return true;
+}
+
+function embedEl(tag, cssText, text) {
+  const el = document.createElement(tag);
+  if (cssText) el.style.cssText = cssText;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+// One-line embed editor with copy and expand buttons, identical in both
+// renderers; long text scrolls inside and the modal edits it in full.
+export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
+  const root = embedEl("div", `
+    display:flex; align-items:center; gap:6px; width:100%; min-width:0;
+    height:${EMBED_TEXT_ROW_H}px; max-height:${EMBED_TEXT_ROW_H}px;
+    box-sizing:border-box; padding:2px 6px 2px 10px; border-radius:6px;
+    background:#1c1c1c; color:#c8c8c8; font-size:11px; overflow:hidden;
+  `);
+  root.className = "iseq-embed-editor";
+  root.title = tooltip || "";
+  const label = embedEl("span", "flex:0 0 auto; color:#9a9a9a;", "embed_text");
+  const area = embedEl("textarea", `
+    flex:1 1 auto; min-width:0; height:22px; max-height:22px; resize:none;
+    overflow-y:auto; border:none; outline:none; background:transparent;
+    color:#e8e8e8; font:inherit; line-height:1.35; padding:2px 0;
+  `);
+  area.rows = 1;
+  area.title = tooltip || "";
+  area.value = String(hostWidget?.value ?? "");
+  const count = embedEl("span", "flex:0 0 auto; color:#8a8a8a; font-size:10px;");
+  const updateCount = () => {
+    count.textContent = `${area.value.length} chars`;
+  };
+  updateCount();
+  const makeButton = (glyph, title, handler) => {
+    const btn = embedEl("button", `
+      flex:0 0 auto; width:22px; height:22px; padding:0; border:none;
+      border-radius:4px; background:transparent; color:#bdbdbd;
+      font-size:12px; line-height:1; cursor:pointer;
+    `, glyph);
+    btn.type = "button";
+    btn.title = title;
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handler();
+    });
+    return btn;
+  };
+  let modal = null;
+  const closeModal = () => {
+    modal?.remove?.();
+    modal = null;
+  };
+  const commit = (value) => {
+    area.value = String(value ?? "");
+    updateCount();
+    syncEmbedHostValue(hostWidget, area.value);
+    onChange?.(area.value);
+  };
+  const openExpand = () => {
+    closeModal();
+    modal = embedEl("div", `
+      position:fixed; inset:0; z-index:10000; display:flex;
+      align-items:center; justify-content:center;
+      background:rgba(0,0,0,0.55);
+    `);
+    modal.className = "iseq-embed-modal";
+    const box = embedEl("div", `
+      display:flex; flex-direction:column; gap:8px; width:min(640px,90vw);
+      padding:14px; border-radius:8px; background:#2a2a2a; color:#e8e8e8;
+      box-shadow:0 12px 40px rgba(0,0,0,0.5); font-size:12px;
+    `);
+    const heading = embedEl("div", "font-weight:600;", "embed_text");
+    const hint = embedEl("div", "color:#9a9a9a; font-size:11px;", tooltip || "");
+    const big = embedEl("textarea", `
+      width:100%; height:240px; box-sizing:border-box; resize:vertical;
+      border:1px solid #444; border-radius:6px; background:#1c1c1c;
+      color:#e8e8e8; font:inherit; line-height:1.45; padding:8px;
+    `);
+    big.value = area.value;
+    const row = embedEl("div", "display:flex; justify-content:flex-end; gap:8px;");
+    const modalBtnCss = `
+      padding:5px 16px; background:#333; border:1px solid #555;
+      color:#ccc; border-radius:4px; cursor:pointer; font:inherit;
+      font-size:11px; line-height:1.2;
+    `;
+    const cancel = embedEl("button", modalBtnCss, "Cancel");
+    cancel.type = "button";
+    cancel.addEventListener("click", closeModal);
+    const done = embedEl("button", modalBtnCss, "Done");
+    for (const btn of [cancel, done]) {
+      btn.addEventListener("mouseenter", () => { btn.style.background = "#444"; });
+      btn.addEventListener("mouseleave", () => { btn.style.background = "#333"; });
+    }
+    done.type = "button";
+    done.addEventListener("click", () => {
+      commit(big.value);
+      closeModal();
+    });
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal();
+    });
+    modal.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeModal();
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        commit(big.value);
+        closeModal();
+      }
+    });
+    row.append(cancel, done);
+    box.append(heading, hint, big, row);
+    modal.append(box);
+    document.body.appendChild(modal);
+    big.focus?.();
+  };
+  const copyBtn = makeButton("⧉", "Copy to clipboard", async () => {
+    const ok = await copyEmbedText(area.value, globalThis.navigator, document);
+    copyBtn.textContent = ok ? "✓" : "✕";
+    setTimeout(() => { copyBtn.textContent = "⧉"; }, 1200);
+  });
+  const expandBtn = makeButton("⤢", "Expand editor", openExpand);
+  area.addEventListener("input", () => commit(area.value));
+  for (const el of [root, area]) {
+    el.addEventListener("pointerdown", (e) => e.stopPropagation());
+  }
+  root.append(label, area, count, copyBtn, expandBtn);
+  return {
+    element: root,
+    textarea: area,
+    // Picks up values restored by configure after creation.
+    syncFromHost() {
+      const hostValue = String(hostWidget?.value ?? "");
+      if (hostValue !== area.value && document.activeElement !== area) {
+        area.value = hostValue;
+        updateCount();
+      }
+    },
+    openExpand,
+    destroy() {
+      closeModal();
+      root.remove?.();
+    },
+  };
 }
 
 // Moves the non-serialized Example widget between filename_template and date_override.
@@ -56,10 +293,24 @@ export function placeExamplePreviewWidget(node, previewWidget) {
   const from = widgets.indexOf(previewWidget);
   const anchor = widgets.findIndex((w) => w?.name === "filename_template");
   if (from < 0 || anchor < 0) return false;
+  if (from === anchor + 1) return true;
   widgets.splice(from, 1);
   const insertAt = widgets.findIndex((w) => w?.name === "filename_template") + 1;
   widgets.splice(insertAt, 0, previewWidget);
   return true;
+}
+
+// Restores the visible widget order after a renderer hot switch remounts
+// DOM widgets (they can land at the end of the list): Example hugs
+// filename_template, the embed editor sits before date_override, and the
+// hidden host widget keeps its backend position for serialization.
+export function reorderSaverWidgets(node, previewWidget, editorWidget, hostWidget) {
+  let ok = true;
+  if (previewWidget) ok = placeExamplePreviewWidget(node, previewWidget) && ok;
+  if (editorWidget && hostWidget) {
+    ok = placeEmbedEditorWidget(node, editorWidget, hostWidget) && ok;
+  }
+  return ok;
 }
 
 export const SAVER_IMAGE_FIELD_OPTIONS = Object.freeze([
@@ -411,13 +662,16 @@ function createFieldPopupMenu(node, getCurrentFields, onToggleField, onBulkActio
 const HISTORY_ROW_H = 22;
 
 function historyTimeText(entry) {
-  const ms = Number(entry?.savedAt ?? entry?.saved_at) || 0;
+  // One format for every row: HH:MM:SS from epoch ms, parsing legacy
+  // locale date strings instead of showing them verbatim.
+  let ms = Number(entry?.savedAt ?? entry?.saved_at) || 0;
+  if (!(ms > 0)) ms = Date.parse(String(entry?.saved_at || entry?.created || "")) || 0;
   if (ms > 0) {
     const d = new Date(ms);
     const pad = (n) => String(n).padStart(2, "0");
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
-  return String(entry?.created || "").trim();
+  return "";
 }
 
 // Only the visible window of history rows exists in the DOM.
@@ -457,10 +711,9 @@ function createHistoryView(node) {
     for (let i = start; i < end; i += 1) {
       const entry = entries[i];
       const missing = entry.missing === true;
-      const skipped = entry.status === "skipped";
       const row = document.createElement("div");
       row.className = "iseq-saver-history-row";
-      row.title = `${entry.fullPath || entry.path || entry.fileName || ""}${missing ? " (missing)" : ""}\nClick: view details. Right-click: open folder.`;
+      row.title = `${entry.fullPath || entry.path || entry.fileName || ""}${missing ? " (missing)" : ""}\nClick name: open image. Right-click: open folder.`;
       row.style.cssText = `
         position: absolute;
         left: 0; right: 0;
@@ -478,27 +731,22 @@ function createHistoryView(node) {
         white-space: nowrap;
         overflow: hidden;
       `;
-      const step = document.createElement("span");
-      step.style.cssText = "flex: 0 0 auto; color: #8fb8dd; min-width: 34px;";
-      step.textContent = entry.sub > 0 ? `#${entry.step}.${entry.sub}` : `#${entry.step}`;
-      const name = document.createElement("span");
-      name.style.cssText = `flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; ${missing ? "text-decoration: line-through;" : ""}`;
+      const seq = document.createElement("span");
+      seq.style.cssText = "flex: 0 0 auto; color: #8fb8dd; min-width: 34px;";
+      seq.textContent = `#${entry.seq || entry.step || i + 1}`;
+      const name = document.createElement("a");
+      name.href = "#";
+      name.style.cssText = `flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: ${missing ? "#666666" : "#9cc7f0"}; text-decoration: ${missing ? "line-through" : "underline"}; text-underline-offset: 2px;`;
       name.textContent = entry.fileName || entry.filename || "";
-      const badge = document.createElement("span");
-      badge.style.cssText = `flex: 0 0 auto; font-size: 9.5px; padding: 1px 5px; border-radius: 7px; color: ${missing ? "#999999" : skipped ? "#e8c476" : "#8fd49a"}; border: 1px solid ${missing ? "#555555" : skipped ? "#8a6d2f" : "#3f6b47"};`;
-      badge.textContent = missing ? "missing" : skipped ? "skipped" : "saved";
+      name.title = missing ? "Missing file" : "Open image";
+      name.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!missing) node.onSaverHistoryOpenFile?.(entry);
+      });
       const time = document.createElement("span");
       time.style.cssText = "flex: 0 0 auto; color: #8f8f8f; font-size: 10px;";
       time.textContent = historyTimeText(entry);
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.textContent = "Open";
-      openBtn.title = "Open containing folder";
-      openBtn.style.cssText = "flex: 0 0 auto; padding: 1px 6px; font-size: 9.5px; color: #9cc7f0; background: transparent; border: 1px solid #3a4a5c; border-radius: 4px; cursor: pointer;";
-      openBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        node.onSaverHistoryOpenFolder?.(entry);
-      });
       row.addEventListener("click", (e) => {
         e.stopPropagation();
         node.onSaverHistorySelect?.(entry);
@@ -508,7 +756,7 @@ function createHistoryView(node) {
         e.stopPropagation();
         node.onSaverHistoryOpenFolder?.(entry);
       });
-      row.append(step, name, badge, time, openBtn);
+      row.append(seq, name, time);
       rows.push(row);
     }
     spacer.replaceChildren(...rows);
@@ -519,7 +767,7 @@ function createHistoryView(node) {
     panel,
     render(history) {
       const list = Array.isArray(history) ? [...history].reverse() : [];
-      const nextSignature = `${list.length}|${list[0]?.step || 0}:${list[0]?.sub || 0}:${list[0]?.savedAt || 0}|${list.filter((e) => e.missing).length}|${list[list.length - 1]?.savedAt || 0}`;
+      const nextSignature = `${list.length}|${list[0]?.seq || 0}:${list[0]?.savedAt || 0}|${list.filter((e) => e.missing).length}|${list[list.length - 1]?.savedAt || 0}`;
       entries = list;
       if (nextSignature !== signature) {
         signature = nextSignature;
@@ -535,6 +783,14 @@ function createHistoryView(node) {
 export function setupSaverUI(nodeType) {
   const origNodeCreated = nodeType.prototype.onNodeCreated;
   const origOnRemoved = nodeType.prototype.onRemoved;
+  const origOnConfigure = nodeType.prototype.onConfigure;
+
+  nodeType.prototype.onConfigure = function () {
+    const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    // Restored widget values land after creation; mirror them in the editor.
+    this._iseqSaverEmbedEditor?.syncFromHost?.();
+    return ret;
+  };
 
   nodeType.prototype.onNodeCreated = function () {
     const ret = origNodeCreated ? origNodeCreated.apply(this, arguments) : undefined;
@@ -573,61 +829,88 @@ export function setupSaverUI(nodeType) {
       "flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;";
     previewLine.append(previewLabel, previewPath);
     let appliedPreviewMarginTop = null;
+    let appliedEmbedMarginTop = null;
     let cappedPreviewWrapper = null;
-    let lastPreviewSync = null;
-    let previewSetupDone = false;
-    let previewResyncTimers = [];
-    // A hot switch remounts the line asynchronously, so re-apply a few times
-    // until the new renderer row exists and any reattached pin is removed.
-    const schedulePreviewResync = () => {
-      for (const id of previewResyncTimers) clearTimeout(id);
-      previewResyncTimers = [80, 300].map((ms) =>
-        setTimeout(() => {
-          if (!node._iseqSaverUiDisposed) applyPreviewOffset();
-        }, ms),
-      );
-      if (typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(() => {
-          if (!node._iseqSaverUiDisposed) applyPreviewOffset();
-        });
+    let lastRenderer = null;
+    let previewWidget = null;
+    let embedEditorWidget = null;
+    const layoutTimers = [];
+    const embedWidget = Array.isArray(node.widgets)
+      ? node.widgets.find((w) => w?.name === "embed_text")
+      : null;
+    if (embedWidget) hideHostEmbedWidget(embedWidget, EMBED_TEXT_TOOLTIP);
+    const embedEditor = embedWidget
+      ? createEmbedTextEditor({
+          hostWidget: embedWidget,
+          tooltip: EMBED_TEXT_TOOLTIP,
+          onChange: () => node.setDirtyCanvas?.(true, true),
+        })
+      : null;
+    node._iseqSaverEmbedEditor = embedEditor;
+    // A pin counts as lost when the host reattached a growable declaration
+    // or replaced computeSize with a different row height after creation.
+    const pinLost = (widget, rowH) =>
+      typeof widget.computeLayoutSize === "function" ||
+      widget.computeSize?.(INITIAL_NODE_W)?.[1] !== rowH;
+    // Re-applied on draw/render: configure restores the host value after
+    // creation and a renderer hot switch remounts DOM widgets.
+    const applyEmbedSync = (renderer) => {
+      if (!embedWidget || node._iseqSaverUiDisposed) return;
+      if (!embedWidget.hidden) hideHostEmbedWidget(embedWidget, EMBED_TEXT_TOOLTIP);
+      embedEditor?.syncFromHost();
+      if (embedEditorWidget && pinLost(embedEditorWidget, EMBED_TEXT_ROW_H)) {
+        pinEmbedEditorWidget(embedEditorWidget);
+      }
+      // Cancel the legacy DOM top inset or the editor covers date_override.
+      if (embedEditor?.element && renderer) {
+        const marginTop = `${embedEditorMarginTop(renderer)}px`;
+        if (appliedEmbedMarginTop !== marginTop) {
+          appliedEmbedMarginTop = marginTop;
+          embedEditor.element.style.marginTop = marginTop;
+        }
       }
     };
-    // Re-checked on draw, render, remount, and renderer change so a hot
-    // switch in either direction re-hugs the line without a page refresh.
-    const applyPreviewOffset = () => {
+    // Re-checked on draw/render and on renderer change so a hot switch
+    // re-hugs the Example line and restores widget order without a refresh.
+    const applyPreviewOffset = (force = false) => {
+      if (node._iseqSaverUiDisposed) return;
       const renderer = detectRenderer({
         liteGraph: globalThis.LiteGraph,
         app: globalThis.app ?? globalThis.window?.app,
         hostEl: previewLine,
       });
-      const parent = previewLine.parentElement || null;
-      const syncState = { renderer, parent };
-      const switched = previewSetupDone && examplePreviewSyncNeeded(lastPreviewSync, syncState);
-      lastPreviewSync = syncState;
+      const rendererChanged = lastRenderer !== null && renderer !== lastRenderer;
+      if (rendererChanged || force || lastRenderer === null) {
+        lastRenderer = renderer;
+        // Stale margins from the other renderer never survive a switch:
+        // the legacy -10px inset cancel pulled Example under
+        // filename_template after switching to Nodes 2.0.
+        appliedPreviewMarginTop = null;
+        appliedEmbedMarginTop = null;
+        reorderSaverWidgets(node, previewWidget, embedEditorWidget, embedWidget);
+        if (previewWidget) pinExamplePreviewWidget(previewWidget);
+        if (embedEditorWidget) pinEmbedEditorWidget(embedEditorWidget);
+        node.setDirtyCanvas?.(true, true);
+        if (rendererChanged) {
+          // Vue remounts DOM widgets asynchronously; reapply once the new
+          // rows exist so order, pins, and margins land on the real DOM.
+          for (const delay of [50, 250]) {
+            layoutTimers.push(setTimeout(() => applyPreviewOffset(true), delay));
+          }
+        }
+      }
       const marginTop = `${examplePreviewMarginTop(renderer)}px`;
       if (appliedPreviewMarginTop !== marginTop) {
         appliedPreviewMarginTop = marginTop;
         previewLine.style.marginTop = marginTop;
       }
       // Re-pin if the frontend reattached a growable sizing declaration.
-      if (
-        previewWidget &&
-        (typeof previewWidget.computeLayoutSize === "function" ||
-          typeof previewWidget.computeSize !== "function")
-      ) {
+      if (previewWidget && pinLost(previewWidget, EXAMPLE_PREVIEW_H)) {
         pinExamplePreviewWidget(previewWidget);
-      }
-      // A remount may also drift the widget order away from its anchor.
-      if (previewWidget && Array.isArray(node.widgets)) {
-        const at = node.widgets.indexOf(previewWidget);
-        const anchor = node.widgets.findIndex((w) => w?.name === "filename_template");
-        if (at >= 0 && anchor >= 0 && at !== anchor + 1) {
-          placeExamplePreviewWidget(node, previewWidget);
-        }
       }
       // Belt and braces: also cap the per-widget row wrapper itself.
       // The track classification above is what actually stops the blank.
-      const wrapper = renderer === "vue" ? parent : null;
+      const wrapper = renderer === "vue" ? previewLine.parentElement : null;
       const nodeEl = wrapper?.closest?.(".lg-node, [data-node-id]");
       const rowWrapper = wrapper && nodeEl && wrapper !== nodeEl ? wrapper : null;
       if (cappedPreviewWrapper && cappedPreviewWrapper !== rowWrapper) {
@@ -636,26 +919,15 @@ export function setupSaverUI(nodeType) {
         }
         cappedPreviewWrapper = null;
       }
+      applyEmbedSync(renderer);
       if (rowWrapper) {
         cappedPreviewWrapper = rowWrapper;
-        const caps = [
-          ["flex", "0 0 auto"],
-          ["min-height", "0px"],
-          ["max-height", `${EXAMPLE_PREVIEW_H}px`],
-          ["overflow", "hidden"],
-        ];
-        for (const [prop, value] of caps) {
-          if (rowWrapper.style.getPropertyValue(prop) !== value) {
-            rowWrapper.style.setProperty(prop, value);
-          }
-        }
-      }
-      if (switched) {
-        node.graph?.setDirtyCanvas?.(true, true);
-        schedulePreviewResync();
+        rowWrapper.style.setProperty("flex", "0 0 auto");
+        rowWrapper.style.setProperty("min-height", "0px");
+        rowWrapper.style.setProperty("max-height", `${EXAMPLE_PREVIEW_H}px`);
+        rowWrapper.style.setProperty("overflow", "hidden");
       }
     };
-    let previewWidget = null;
     if (typeof node.addDOMWidget === "function") {
       previewWidget = node.addDOMWidget("iseq_saver_preview", "iseq_saver_preview", previewLine, {
         serialize: false,
@@ -679,6 +951,34 @@ export function setupSaverUI(nodeType) {
         placeExamplePreviewWidget(node, previewWidget);
       }
     }
+    if (embedEditor && typeof node.addDOMWidget === "function") {
+      embedEditorWidget = node.addDOMWidget(
+        "iseq_embed_text_editor",
+        "iseq_embed_text_editor",
+        embedEditor.element,
+        {
+          serialize: false,
+          hideOnZoom: false,
+          getValue() {
+            return String(embedWidget?.value ?? "");
+          },
+          setValue(value) {
+            syncEmbedHostValue(embedWidget, value);
+            embedEditor.syncFromHost();
+          },
+          getMinHeight: () => EMBED_TEXT_ROW_H,
+          getMaxHeight: () => EMBED_TEXT_ROW_H,
+          getHeight: () => EMBED_TEXT_ROW_H,
+          onDraw() {
+            applyPreviewOffset();
+          },
+        },
+      );
+      if (embedEditorWidget) {
+        pinEmbedEditorWidget(embedEditorWidget);
+        placeEmbedEditorWidget(node, embedEditorWidget, embedWidget);
+      }
+    }
     applyPreviewOffset();
 
     const dombox = createNodeUIDOMBox(node, {
@@ -693,11 +993,8 @@ export function setupSaverUI(nodeType) {
       flushUpper: true,
       // Tab bar stays visible while each panel scrolls below this floor.
       minHeight: 130,
-      // The Example line lives outside the dombox, so it re-pins on switch.
-      onRendererChange: () => {
-        applyPreviewOffset();
-        schedulePreviewResync();
-      },
+      // Hot switch: reorder/repin Example and embed rows for the new renderer.
+      onRendererChange: () => applyPreviewOffset(true),
     });
 
     const { upperDOM, lowerDOM } = dombox;
@@ -733,14 +1030,10 @@ export function setupSaverUI(nodeType) {
     tabBar.append(imageTab, statusTab, historyTab);
     upperDOM.append(tabBar);
 
-    const workflowNote = document.createElement("div");
-    workflowNote.style.cssText =
-      "flex: 0 0 auto; color: #c9a959; font-size: 10.5px; line-height: 1.3; display: none;";
-
     const imagePanel = makePanel("iseq-saver-panel-image");
     const statusPanel = makePanel("iseq-saver-panel-status");
     const historyView = createHistoryView(node);
-    lowerDOM.append(workflowNote, imagePanel, statusPanel, historyView.panel);
+    lowerDOM.append(imagePanel, statusPanel, historyView.panel);
 
     let activeTab = "image";
     const applyTabState = (tabKey) => {
@@ -806,32 +1099,15 @@ export function setupSaverUI(nodeType) {
     const unbindImgPanelCtx = bindContextMenu(imagePanel, "image");
     const unbindStatusPanelCtx = bindContextMenu(statusPanel, "status");
 
-    // Remounting reparents the line; that parent change is the hot-switch
-    // signal Vue gives us, since widget onDraw only fires on the legacy canvas.
-    let previewMutationObserver = null;
-    let previewResizeObserver = null;
-    if (typeof MutationObserver !== "undefined" && document.body) {
-      previewMutationObserver = new MutationObserver(() => {
-        if (node._iseqSaverUiDisposed) return;
-        if ((previewLine.parentElement || null) !== lastPreviewSync?.parent) {
-          applyPreviewOffset();
-        }
-      });
-      previewMutationObserver.observe(document.body, { childList: true, subtree: true });
-    }
-    if (typeof ResizeObserver !== "undefined") {
-      previewResizeObserver = new ResizeObserver(() => {
-        if (!node._iseqSaverUiDisposed) applyPreviewOffset();
-      });
-      previewResizeObserver.observe(previewLine);
-    }
-
     node._iseqSaverUiCleanup = () => {
-      previewMutationObserver?.disconnect();
-      previewResizeObserver?.disconnect();
-      for (const id of previewResyncTimers) clearTimeout(id);
-      previewResyncTimers = [];
       node._iseqSaverUiDisposed = true;
+      for (const timer of layoutTimers.splice(0)) clearTimeout(timer);
+      embedEditor?.destroy?.();
+      node._iseqSaverEmbedEditor = null;
+      if (embedEditorWidget && Array.isArray(node.widgets)) {
+        const idx = node.widgets.indexOf(embedEditorWidget);
+        if (idx >= 0) node.widgets.splice(idx, 1);
+      }
       if (previewWidget && Array.isArray(node.widgets)) {
         const idx = node.widgets.indexOf(previewWidget);
         if (idx >= 0) node.widgets.splice(idx, 1);
@@ -859,16 +1135,11 @@ export function setupSaverUI(nodeType) {
       historyView.render(vm.history);
       previewPath.textContent = textOrFallback(vm.previewPath, fallback);
       previewLine.title = `${previewPath.textContent}\n${vm.previewTooltip || ""}`;
-      const note = String(vm.workflowNote || "").trim();
-      workflowNote.textContent = note;
-      workflowNote.style.display = note ? "block" : "none";
       void activeTab;
     };
 
     applyTabState("image");
     node.renderSaverUI({});
-    previewSetupDone = true;
-    applyPreviewOffset();
     return ret;
   };
 

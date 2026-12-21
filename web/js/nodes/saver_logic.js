@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/saver_logic.js
 // State merge, widget sync, field config, and member snapshot restore for ImageSeqSaver.
 // @layer engine+controller
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused register alias; Tooltip separators use pipe
+// @version v1.0.3.20261220.9 | @date 2026-12-20 | Claim step authority; history merge on restore; no phantom backfill
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -20,7 +21,10 @@ import {
   getWorkflowRestoreMode,
   loadCheckpointSnapshot,
   loadNodeCheckpointState,
+  markExecutedConsumed,
   promptBelongsToNode,
+  takeBufferedExecuted,
+  promptClaims,
   unwrapEnvelope,
   readSnapshotSectionState,
   resolveWorkflowIdentity,
@@ -29,11 +33,18 @@ import {
   writeReloadTransientState,
   writeSaverSectionState,
 } from "../core/hub.js";
-import { readNodeUid } from "../core/identity.js";
+import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { isMemberNode } from "../core/membership.js";
-import { promptIdFromEvent } from "../core/envelope.js";
-import { saverExists, saverInfofields, saverOpenFolder } from "../core/api.js";
-import { setupSaverUI } from "./saver_ui.js";
+import {
+  lookupPromptEntryFast,
+  promptEntryBelongsToNode,
+  promptIdFromEvent,
+} from "../core/envelope.js";
+import { apiPost, comfyGetJson, saverExists, saverInfofields, saverOpenFolder } from "../core/api.js";
+import {
+  EMBED_TEXT_TOOLTIP,
+  setupSaverUI,
+} from "./saver_ui.js";
 
 // --- Constants & Field Definitions ---
 
@@ -42,8 +53,6 @@ const SAVER_RESTART_FALLBACK_PREFIX = "iseq_saver_restart_v1:";
 const DEFAULT_UNSAVED_WORKFLOW_NAME = "Unsaved Workflow";
 const HISTORY_LIMIT = 300;
 const DEFAULT_PREFIX = "images/%date/%source_folder";
-const LEGACY_DEFAULT_PREFIX = "images/%date";
-const PREFIX_MIGRATED_PROPERTY = "iseq_saver_prefix_migrated";
 const SOURCE_LABEL_PROPERTY = "iseq_source_label";
 const HOLD_PROPERTY = "iseq_saver_hold";
 
@@ -86,15 +95,15 @@ const DEFAULT_ENABLED_MAP = {
   status_text: true,
   saved_count: true,
   skipped_count: true,
-  completed_count: true,
-  index: true,
-  counter: true,
+  completed_count: false,
   completed_text: true,
-  total_text: true,
-  overwrite_mode: true,
+  index: false,
+  counter: true,
+  total_text: false,
+  overwrite_mode: false,
   format: false,
-  quality: true,
-  save_workflow: true,
+  quality: false,
+  save_workflow: false,
   extra_info: false,
 };
 
@@ -131,8 +140,12 @@ function normalizeHistoryEntry(raw, fallbackStep = 1) {
   const sub = Math.max(0, Math.floor(Number(raw.sub ?? raw.sub_index ?? raw.subIndex ?? 0) || 0));
   const location = normalizePathText(raw.location || raw.dir || raw.output_dir || "")
     || (fullPath.includes("/") ? fullPath.slice(0, fullPath.lastIndexOf("/")) : "");
-  const savedAt = Math.max(0, Math.floor(Number(raw.savedAt ?? raw.saved_at ?? raw.timestamp ?? raw.time_ms ?? 0) || 0));
+  const savedAtRaw = Number(raw.savedAt ?? raw.saved_at ?? raw.timestamp ?? raw.time_ms ?? 0) || 0;
+  const savedAt = savedAtRaw > 0
+    ? Math.floor(savedAtRaw)
+    : Math.max(0, Date.parse(String(raw.saved_at || raw.created || "")) || 0);
   return {
+    seq: Math.max(0, Math.floor(Number(raw.seq) || 0)),
     step,
     sub,
     fileName,
@@ -159,9 +172,20 @@ function normalizeHistoryList(raw) {
       : [];
   const byKey = new Map();
   for (const entry of list.filter(Boolean)) byKey.set(historyEntryKey(entry), entry);
-  return [...byKey.values()]
-    .sort((a, b) => a.step - b.step || a.sub - b.sub)
-    .slice(-HISTORY_LIMIT);
+  const sorted = [...byKey.values()].sort((a, b) => a.step - b.step || a.sub - b.sub);
+  // Legacy entries take their position; stored seq values stay authoritative
+  // unless a merge produced duplicates, which renumber in step order.
+  const seqs = sorted.map((entry) => entry.seq).filter(Boolean);
+  if (new Set(seqs).size !== seqs.length) {
+    sorted.forEach((entry, i) => { entry.seq = i + 1; });
+  } else {
+    let nextSeq = 1;
+    for (const entry of sorted) {
+      if (!entry.seq) entry.seq = nextSeq;
+      nextSeq = Math.max(nextSeq, entry.seq + 1);
+    }
+  }
+  return sorted.slice(-HISTORY_LIMIT);
 }
 
 // The legacy per-step map keeps the last sub-frame of each step for checkpoint collectors.
@@ -180,19 +204,6 @@ const PREVIEW_TOOLTIP = [
 ].join("\n");
 
 function pad2(n) { return String(n).padStart(2, "0"); }
-
-// Backend metadata markers become an explicit user-facing embedding note.
-function workflowStatusNote(status) {
-  const text = String(status || "").trim();
-  if (!text || text === "disabled") return "";
-  if (text.startsWith("embedded:png")) return "Workflow: embedded in PNG (prompt and workflow).";
-  if (text.startsWith("embedded:jpeg")) return "Workflow: embedded in JPG EXIF.";
-  if (text.startsWith("embedded:webp")) return "Workflow: embedded in WebP EXIF and XMP.";
-  if (text.startsWith("failed:jpeg_exif_too_large")) return "Workflow: JPG EXIF too large, workflow was not embedded; use PNG.";
-  if (text.startsWith("unavailable")) return "Workflow: embedding unavailable for this save; use PNG to embed it.";
-  if (text.startsWith("failed")) return "Workflow: embedding failed for this save; use PNG to embed it.";
-  return "";
-}
 
 // The preview mirrors backend template rules with placeholders for unknown source values.
 function buildPathPreview(widgets = {}, state = {}) {
@@ -237,21 +248,6 @@ function buildPathPreview(widgets = {}, state = {}) {
     tooltip: PREVIEW_TOOLTIP,
     ext,
   };
-}
-
-// JPG and WebP workflow embedding is only claimed when the backend marks it supported.
-function workflowEmbedNote(widgets = {}, state = {}, previewExt = "") {
-  const enabled = widgets.save_workflow === true || state.saveWorkflow === "Enabled";
-  if (!enabled) return "";
-  const ext = String(previewExt || "").toLowerCase();
-  if (ext === "png") return "Workflow: PNG embeds the full workflow and prompt.";
-  const caps = state.workflowCapabilities || {};
-  if (caps[ext] === false) {
-    return `Workflow: ${ext.toUpperCase()} embedding is not supported by the backend; use PNG to embed it.`;
-  }
-  if (ext === "jpg" || ext === "jpeg") return "Workflow: JPG embeds prompt and workflow in EXIF (about 64KB limit).";
-  if (ext === "webp") return "Workflow: WebP embeds prompt and workflow in EXIF and XMP.";
-  return `Workflow: ${ext.toUpperCase() || "this format"} embedding support is unknown; PNG embeds the full workflow.`;
 }
 
 function formatFileCountOrNA(count, naText = "n/a") {
@@ -588,7 +584,6 @@ export class SaverStateEngine {
         sourceLabel: "",
         outputRoot: "",
         holdActive: false,
-        workflowNote: "",
         totalText: naText,
         overwriteMode: "unique",
         format: naText,
@@ -646,6 +641,7 @@ export class SaverStateEngine {
     const history = normalizeHistoryList(
       Array.isArray(s.history) && s.history.length ? s.history : s.historyByIndex,
     ).map((entry) => ({
+      seq: entry.seq,
       step: entry.step,
       sub: entry.sub,
       filename: entry.fileName,
@@ -778,11 +774,18 @@ export class SaverStateEngine {
       targetIndex;
     const completedCount = clampCompleted(rawCompleted, totalBatchCount);
 
-    // A snapshot history replaces live history so frozen checkpoint values stay authoritative.
+    // Snapshot entries win per step key (frozen checkpoint values stay
+    // authoritative), but live-only entries survive a restore race instead
+    // of being silently dropped.
     const rawHistory = Array.isArray(unwrapped.history)
       ? unwrapped.history
       : unwrapped.historyByIndex || unwrapped.history_by_index || unwrapped.history || null;
-    let history = rawHistory ? normalizeHistoryList(rawHistory) : normalizeHistoryList(base.history);
+    let history = rawHistory
+      ? normalizeHistoryList([
+          ...normalizeHistoryList(base.history),
+          ...normalizeHistoryList(rawHistory),
+        ])
+      : normalizeHistoryList(base.history);
     const fullPath = normalizePathText(
       lastImg.fullPath ||
         lastImg.full_path ||
@@ -833,7 +836,10 @@ export class SaverStateEngine {
         "",
     ).trim();
 
-    if ((rawName || fullPath) && !history.some((entry) => entry.step === Math.max(1, targetIndex))) {
+    // Legacy snapshots without any history synthesize one entry from
+    // last_image; a non-empty history missing the target step means that
+    // step simply was not saved here, never fabricate a duplicate record.
+    if ((rawName || fullPath) && history.length === 0) {
       const lastEntry = normalizeHistoryEntry({
         step: Math.max(1, targetIndex), fileName: rawName, fileType: rawType,
         location: rawLoc, fullPath, resolution: rawRes, fileSize: rawSize,
@@ -1117,9 +1123,15 @@ export class SaverStateEngine {
     const totalBatchCount = incomingTotal > 0 ? incomingTotal : Math.max(0, Math.floor(Number(base.totalBatchCount || 0)));
     const savedDelta = this.readCount(src, "delta_saved", this.readCount(src, "saved_delta", this.readCount(src, "saved_count", -1)));
     const skippedDelta = this.readCount(src, "delta_skipped", this.readCount(src, "skipped_delta", this.readCount(src, "skipped_count", 0)));
-    const step = member || hold
-      ? Math.max(1, rawIndex || base.index || 1)
-      : Math.max(1, Math.floor(Number(base.completedCount) || 0) + 1);
+    // The prompt claim carries the dispatched Queuer step; tick tracking in
+    // base.index is only a fallback, so a missed tick or a mid-run state
+    // restore can never collapse distinct frames onto one history key.
+    const claimStep = Math.floor(Number(context.step) || 0);
+    const step = claimStep >= 1
+      ? claimStep
+      : member || hold
+        ? Math.max(1, rawIndex || base.index || 1)
+        : Math.max(1, Math.floor(Number(base.completedCount) || 0) + 1);
     const now = Date.now();
     const nestedItems = Array.isArray(src.history_items) && Array.isArray(src.history_items[0])
       ? src.history_items[0]
@@ -1128,7 +1140,7 @@ export class SaverStateEngine {
       .filter((f) => f && typeof f === "object");
     let entries = rawFiles.map((file, sub) => normalizeHistoryEntry({
       ...file,
-      step: file.step ?? step,
+      step: claimStep >= 1 ? claimStep : (Number(file.step) > 0 ? file.step : step),
       sub: file.sub ?? file.sub_index ?? sub,
       savedAt: file.saved_at ?? file.savedAt ?? now,
       created: file.created || this.readText(src, "created"),
@@ -1157,9 +1169,12 @@ export class SaverStateEngine {
     const historyByKey = new Map(normalizeHistoryList(base.history).map((e) => [historyEntryKey(e), e]));
     let savedCount = Math.max(0, Math.floor(Number(base.savedCount) || 0));
     let skippedCount = Math.max(0, Math.floor(Number(base.skippedCount) || 0));
+    // Global sequence numbers continue across runs; replacements keep theirs.
+    let maxSeq = Math.max(0, ...[...historyByKey.values()].map((e) => e.seq || 0));
     for (const entry of entries) {
       const key = historyEntryKey(entry);
       const previous = historyByKey.get(key);
+      entry.seq = previous?.seq || (maxSeq += 1);
       if (previous) {
         if (previous.status !== entry.status) {
           if (entry.status === "skipped") { savedCount = Math.max(0, savedCount - 1); skippedCount += 1; }
@@ -1225,8 +1240,6 @@ export class SaverStateEngine {
       format: this.readText(src, "format") || base.format || naText,
       quality: this.readCount(src, "quality", base.quality ?? 95),
       saveWorkflow: this.readText(src, "save_workflow") || base.saveWorkflow || "Disabled",
-      workflowNote: workflowStatusNote(this.readText(src, "save_workflow_status") || this.readText(src, "metadata_embedded"))
-        || this.readText(src, "save_workflow_note") || base.workflowNote || "",
       extraInfo: this.readText(src, "extra_info") || base.extraInfo || "",
       updatedAt: now,
     }, fieldCfg);
@@ -1488,13 +1501,7 @@ export function registerSaverLogic(nodeType) {
   const widgetValues = (node) => Object.fromEntries(
     (node?.widgets || []).filter((w) => w?.name).map((w) => [w.name, w.value]),
   );
-  const setWidgetValue = (node, name, value) => {
-    const widget = widgetOf(node, name);
-    if (!widget || widget.value === value) return false;
-    widget.value = value;
-    node.setDirtyCanvas?.(true, true);
-    return true;
-  };
+  // Parameter widgets are user property; program code never rewrites them.
   const widgetLinked = (node, name) => widgetOf(node, name)?.link != null
     || (node?.inputs || []).some((input) => input?.name === name && input.link != null);
 
@@ -1516,6 +1523,13 @@ export function registerSaverLogic(nodeType) {
     return label;
   };
 
+  // An uninitialized internal counter falls back to the seed, never the reverse.
+  const internalCounterNext = (node) => {
+    const next = Math.max(0, Math.floor(Number(node._saverState?.counter) || 0));
+    if (next > 0) return next;
+    return Math.max(0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0));
+  };
+
   // Backend rendering reads per-node config from properties and the state_json widget.
   const syncBackendProperties = (node) => {
     if (!node || node._iseqSaverDisposed) return;
@@ -1528,6 +1542,22 @@ export function registerSaverLogic(nodeType) {
       na_text: node._iseqSaverFieldCfg?.na_text || "n/a",
       resolution_unit: node._iseqSaverFieldCfg?.resolution_unit || "pixels",
       total: Math.max(0, Math.floor(Number(state.totalBatchCount) || 0)),
+      // Internal counter next and Hold overwrite travel here, never in widgets.
+      counter_next: widgetLinked(node, "counter")
+        ? null
+        : node._iseqSaverHoldActive && node._iseqSaverHoldCounter > 0
+          ? node._iseqSaverHoldCounter
+          : internalCounterNext(node),
+      overwrite_mode_override: node._iseqSaverHoldActive ? "overwrite" : "",
+      history: normalizeHistoryList(state.history).map((entry) => ({
+        seq: entry.seq,
+        step: entry.step,
+        sub: entry.sub,
+        filename: entry.fileName,
+        path: entry.fullPath,
+        status: entry.status,
+        timestamp: entry.savedAt,
+      })),
       base: {
         saved: Math.max(0, Math.floor(Number(state.savedCount) || 0)),
         skipped: Math.max(0, Math.floor(Number(state.skippedCount) || 0)),
@@ -1560,37 +1590,16 @@ export function registerSaverLogic(nodeType) {
       const usedCounter = Math.max(0, Math.floor(Number(node._saverState?.counterUsed) || 0));
       node._iseqSaverHoldCounter = usedCounter > 0 && heldStep === node._saverState?.index
         ? usedCounter
-        : Math.max(0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0));
-      if (!widgetLinked(node, "counter") && node._iseqSaverHoldCounter > 0) {
-        setWidgetValue(node, "counter", node._iseqSaverHoldCounter);
-      }
-      setWidgetValue(node, "overwrite_mode", "overwrite");
+        : Math.max(0, Math.floor(Number(node._saverState?.counter) || 0));
     } else if (!active && wasActive) {
-      if (node._iseqSaverUserOverwriteMode) {
-        setWidgetValue(node, "overwrite_mode", node._iseqSaverUserOverwriteMode);
-      }
       node._iseqSaverUserOverwriteMode = "";
       if (node._iseqSaverHoldRan && !widgetLinked(node, "counter")
-        && node._iseqSaverHoldCounter > 0) {
-        setWidgetValue(node, "counter", node._iseqSaverHoldCounter + 1);
-        if (node._saverState) node._saverState.counter = node._iseqSaverHoldCounter + 1;
+        && node._iseqSaverHoldCounter > 0 && node._saverState) {
+        node._saverState.counter = node._iseqSaverHoldCounter + 1;
       }
       node._iseqSaverHoldRan = false;
     }
-  };
-
-  // Legacy prefixes gain %source_folder once; the marker stops later user deletions re-adding it.
-  const migrateLegacyPrefix = (node) => {
-    node.properties = node.properties || {};
-    if (node.properties[PREFIX_MIGRATED_PROPERTY] === true) return;
-    const widget = widgetOf(node, "prefix");
-    if (!widget) return;
-    const current = String(widget.value ?? "").trim();
-    if (!current.includes("%source_folder")) {
-      widget.value = current ? `${current.replace(/\/+$/, "")}/%source_folder` : "%source_folder";
-      node.setDirtyCanvas?.(true, true);
-    }
-    node.properties[PREFIX_MIGRATED_PROPERTY] = true;
+    syncBackendProperties(node);
   };
 
   // Existence checks are lightweight, per-node debounced, and never delete history records.
@@ -1626,6 +1635,15 @@ export function registerSaverLogic(nodeType) {
     };
     if (immediate) run();
     else node._iseqSaverExistsTimer = setTimeout(run, 250);
+  };
+
+  const openHistoryFile = async (node, entry) => {
+    const path = normalizePathText(entry?.fullPath || entry?.path || "");
+    if (!path || entry?.missing) return;
+    const data = await apiPost("/saver/open_file", { path }, { soft: true }).catch(() => null);
+    if (data?.ok) return;
+    // Remote or gated failures fall back to copying the path for the user.
+    try { await navigator.clipboard?.writeText(path); } catch (_) {}
   };
 
   const openHistoryFolder = async (node, entry) => {
@@ -1670,8 +1688,10 @@ export function registerSaverLogic(nodeType) {
   const renderNodeState = (node, { activeTab = "" } = {}) => {
     if (!node || node._iseqSaverDisposed || !node._saverState) return;
     const values = widgetValues(node);
-    if (node._iseqSaverHoldActive && node._iseqSaverUserOverwriteMode) {
-      values.overwrite_mode = node._iseqSaverUserOverwriteMode;
+    if (!widgetLinked(node, "counter")) {
+      values.counter = node._iseqSaverHoldActive && node._iseqSaverHoldCounter > 0
+        ? node._iseqSaverHoldCounter
+        : internalCounterNext(node);
     }
     syncBackendProperties(node);
     const preview = buildPathPreview(values, node._saverState);
@@ -1680,8 +1700,6 @@ export function registerSaverLogic(nodeType) {
       history: normalizeHistoryList(node._saverState.history),
       previewPath: preview.path,
       previewTooltip: preview.tooltip,
-      workflowNote: node._saverState.workflowNote
-        || workflowEmbedNote(values, node._saverState, preview.ext),
       holdActive: node._iseqSaverHoldActive === true,
       ...(activeTab ? { activeTab } : {}),
       isCheckpointResume: Boolean(node._saverState.isCheckpointResume),
@@ -1820,9 +1838,11 @@ export function registerSaverLogic(nodeType) {
       node.properties = node.properties || {};
       node.properties[SOURCE_LABEL_PROPERTY] = node._saverState.sourceLabel;
     }
-    if (!widgetLinked(node, "counter") && node._saverState.counter > 0) {
-      setWidgetValue(node, "counter", node._saverState.counter);
-    }
+    // Snapshot restore sets the internal next counter only; the seed widget
+    // and its tracker stay exactly as the user saved them.
+    node._iseqSaverCounterSeed = Math.max(
+      0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0),
+    );
     renderNodeState(node);
     checkHistoryExistence(node);
     return true;
@@ -1929,10 +1949,10 @@ export function registerSaverLogic(nodeType) {
       ? "Enabled"
       : "Disabled";
 
-    // During Hold the widget is forced to overwrite; state keeps the user mode.
-    const nextOverwriteMode = node._iseqSaverHoldActive && node._iseqSaverUserOverwriteMode
-      ? node._iseqSaverUserOverwriteMode
-      : String(getWidgetVal("overwrite_mode", node._saverState.overwriteMode || "unique"));
+    // State keeps the user mode; Hold overwrite travels in state_json only.
+    const nextOverwriteMode = String(
+      getWidgetVal("overwrite_mode", node._saverState.overwriteMode || "unique"),
+    );
 
     const indexWidget = getWidget("index");
     const indexLinked = Boolean(indexWidget?.link != null);
@@ -1945,13 +1965,14 @@ export function registerSaverLogic(nodeType) {
           ? Math.floor(rawWidgetIndex)
           : stateIndex;
 
-    // A linked counter is owned by the upstream node and wins over auto-increment.
-    const rawCounter = Number(getWidgetVal("counter", node._saverState.counter ?? 0));
-    const nextCounter = widgetLinked(node, "counter")
-      ? (node._saverState.counter ?? 0)
-      : Number.isFinite(rawCounter) && rawCounter >= 0
-        ? Math.floor(rawCounter)
-        : (node._saverState.counter ?? 0);
+    // The counter widget is a seed: only a user seed edit resets the
+    // internal next value; a linked counter is owned by the upstream node.
+    const seed = Math.max(0, Math.floor(Number(getWidgetVal("counter", 0)) || 0));
+    let nextCounter = Math.max(0, Math.floor(Number(node._saverState.counter) || 0));
+    if (!widgetLinked(node, "counter") && node._iseqSaverCounterSeed !== seed) {
+      node._iseqSaverCounterSeed = seed;
+      nextCounter = seed;
+    }
 
     const rawFmt = String(getWidgetVal("format", "")).trim().toLowerCase();
     const nextFormat =
@@ -1968,7 +1989,6 @@ export function registerSaverLogic(nodeType) {
         index: nextIndex,
         counter: nextCounter,
         format: nextFormat,
-        workflowNote: "",
       },
       node._iseqSaverFieldCfg,
     );
@@ -1978,7 +1998,8 @@ export function registerSaverLogic(nodeType) {
   const WIDGET_TOOLTIPS = {
     prefix: "Subfolder under output/. %source_folder %date %time %index %counter",
     filename_template: "File name. %filename %suffix %index %counter %counter<N> %date %time",
-    counter: "Auto counter: >0 advances per save | 0 = off | linked input wins",
+    counter: "Counter seed: edit to reset next | 0 = off | linked input wins",
+    embed_text: EMBED_TEXT_TOOLTIP,
     save_workflow: "PNG: full workflow | JPG/WebP: backend-dependent",
     overwrite_mode: "unique: _1/_2 | overwrite: replace | skip: keep | Hold: overwrite",
   };
@@ -1996,14 +2017,8 @@ export function registerSaverLogic(nodeType) {
       const origCb = w.callback;
       w.callback = function () {
         const res = origCb ? origCb.apply(this, arguments) : undefined;
-        // A user prefix edit ends migration so later deletions are respected.
-        if (w.name === "prefix") {
-          node.properties = node.properties || {};
-          node.properties[PREFIX_MIGRATED_PROPERTY] = true;
-        }
         if (w.name === "overwrite_mode" && node._iseqSaverHoldActive) {
           node._iseqSaverUserOverwriteMode = String(w.value || "unique");
-          setWidgetValue(node, "overwrite_mode", "overwrite");
         }
         syncFromWidgets(node);
         return res;
@@ -2059,6 +2074,7 @@ export function registerSaverLogic(nodeType) {
       if (node._iseqSaverDisposed) return;
       setHoldActive(node, false);
       const counter = Math.max(0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0));
+      node._iseqSaverCounterSeed = counter;
       node._saverState = saverEngine.initialState(node._iseqSaverFieldCfg);
       node._saverState.counter = counter;
       syncFromWidgets(node, { preserveIndex: false });
@@ -2084,6 +2100,7 @@ export function registerSaverLogic(nodeType) {
     };
 
     node.onSaverHistoryOpenFolder = (entry) => openHistoryFolder(node, entry);
+    node.onSaverHistoryOpenFile = (entry) => openHistoryFile(node, entry);
 
     node.onSaverFieldToggle = (fieldKey, checked) => {
       if (!fieldKey || node._iseqSaverDisposed) return;
@@ -2470,7 +2487,7 @@ export function registerSaverLogic(nodeType) {
           node._saverState.fileName !== (node._saverState.naText || "n/a")
         ) {
           const targetIdx = Math.max(1, resolvedResumeIdx);
-          if (!normalizeHistoryList(node._saverState.history).some((entry) => entry.step === targetIdx)) {
+          if (normalizeHistoryList(node._saverState.history).length === 0) {
             const entry = normalizeHistoryEntry({
               step: targetIdx,
               fileName: node._saverState.fileName,
@@ -2587,6 +2604,33 @@ export function registerSaverLogic(nodeType) {
         if (!detail || node._iseqSaverDisposed) return;
         if (detail.kind === "hold") setHoldActive(node, true, detail.index);
         else if (detail.kind === "queue_all") setHoldActive(node, false);
+        // Saves executed while switched away are buffered by the hub;
+        // replay them when the Queuer commits that prompt.
+        if (detail.phase === "finished" && detail.promptId) {
+          const entries = takeBufferedExecuted({
+            promptId: String(detail.promptId),
+            nodeId: node.id,
+            nodeUid: readNodeUid(node, "saver"),
+            workflowUid: readWorkflowUid(node.graph),
+          });
+          for (const entry of entries) {
+            node._saverState = saverEngine.reduceExecutedState(
+              node._saverState,
+              entry.output,
+              node._iseqSaverFieldCfg,
+              {
+                member: isMemberNode(node),
+                step: promptClaims.claimOf(detail.promptId)?.index,
+                hold: detail.kind === "hold",
+                userOverwriteMode: node._iseqSaverUserOverwriteMode || "",
+              },
+            );
+          }
+          if (entries.length > 0) {
+            renderNodeState(node);
+            updateLocalSaverCache(node, { immediateRemote: true });
+          }
+        }
       };
 
       const onBeforeUnload = () => {
@@ -2605,7 +2649,13 @@ export function registerSaverLogic(nodeType) {
         if (String(detail.node) !== String(node.id) || !detail.output) return;
         const promptId = promptIdFromEvent(e);
         const owned = promptId
-          ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqSaver" })
+          ? promptClaims.claimOf(promptId)
+            ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqSaver" })
+            : promptEntryBelongsToNode(
+                await lookupPromptEntryFast(promptId, comfyGetJson),
+                node,
+                { classType: "ImageSeqSaver" },
+              )
           : app?.graph === node.graph;
         if (!owned || node._iseqSaverDisposed) return;
         const hold = node._iseqSaverHoldActive === true;
@@ -2616,16 +2666,13 @@ export function registerSaverLogic(nodeType) {
           node._iseqSaverFieldCfg,
           {
             member: isMemberNode(node),
+            step: promptId ? promptClaims.claimOf(promptId)?.index : null,
             hold,
             userOverwriteMode: node._iseqSaverUserOverwriteMode || "",
           },
         );
-        // Auto counter advances in the widget unless linked or held for a rerun.
-        if (!widgetLinked(node, "counter")) {
-          setWidgetValue(node, "counter", hold
-            ? (node._iseqSaverHoldCounter ?? node._saverState.counter)
-            : node._saverState.counter);
-        }
+        if (promptId) markExecutedConsumed(promptId, node.id);
+        // The internal next counter advanced in state; the seed widget is untouched.
         renderNodeState(node);
         updateLocalSaverCache(node, { immediateRemote: true });
       };
@@ -2669,12 +2716,6 @@ export function registerSaverLogic(nodeType) {
     queueMicrotask(() => {
       if (node._iseqSaverDisposed || initEpoch !== node._iseqSaverEpoch) return;
       bindWidgetAutoSync(node);
-      // A brand-new node gets the explicit %source_folder default prefix.
-      if (!node._iseqSaverConfigured
-        && String(widgetOf(node, "prefix")?.value || "").trim() === LEGACY_DEFAULT_PREFIX) {
-        setWidgetValue(node, "prefix", DEFAULT_PREFIX);
-        syncFromWidgets(node, { preserveIndex: true });
-      }
       restoreSaverStateByMode(node, "", initEpoch);
     });
 
@@ -2711,7 +2752,6 @@ export function registerSaverLogic(nodeType) {
       delete this.properties.saverStateKey;
     }
     this._iseqSaverConfigured = true;
-    migrateLegacyPrefix(this);
     this._iseqSaverEpoch = (this._iseqSaverEpoch || 0) + 1;
     const cfgEpoch = this._iseqSaverEpoch;
     bindWidgetAutoSync(this);
@@ -2739,9 +2779,6 @@ export function registerSaverLogic(nodeType) {
       delete this.properties.iseq_saver_snapshot;
       delete this.properties[HOLD_PROPERTY];
     }
-    if (this._iseqSaverHoldActive && this._iseqSaverUserOverwriteMode) {
-      setWidgetValue(this, "overwrite_mode", this._iseqSaverUserOverwriteMode);
-    }
     this._iseqSaverCleanup?.();
     this._iseqSaverCleanup = null;
     this._iseqSaverUiCleanup?.();
@@ -2755,3 +2792,4 @@ export function registerSaverLogic(nodeType) {
   };
 }
 
+export const registerSaver = registerSaverLogic;

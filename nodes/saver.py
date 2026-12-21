@@ -1,10 +1,12 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # nodes/saver.py
 # Batch image saver node with template naming, overwrite modes, and IMAGE / IMAGE_PATH pass-through outputs.
 # @layer backend
-# @version v1.0.2.20261218.12 | @date 2026-12-18 | Extra text separators use pipe
+# @version v1.0.3.20261220.1 | @date 2026-12-20 | %user prefers the OS display name, account name as fallback
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 from pathlib import Path
@@ -43,12 +45,14 @@ ALL_IMAGE_FIELD_DEFS: list[tuple[str, str]] = [
 ]
 
 ALL_STATUS_FIELD_DEFS: list[tuple[str, str]] = [
-    ("status_text", "Saved"),
+    ("status_text", "Last"),
+    ("saved_count", "Saved"),
+    ("skipped_count", "Skipped"),
+    ("completed_count", "Completed"),
+    ("completed_text", "Progress"),
     ("index", "Index"),
     ("counter", "Counter"),
-    ("completed_text", "Completed"),
     ("total_text", "Total"),
-    ("skipped_count", "Skipped"),
     ("overwrite_mode", "Mode"),
     ("format", "Format"),
     ("quality", "Quality"),
@@ -68,12 +72,10 @@ DEFAULT_ENABLED_KEYS: set[str] = {
     "file_size",
     "created",
     "status_text",
-    "index",
+    "saved_count",
+    "skipped_count",
     "completed_text",
-    "total_text",
-    "overwrite_mode",
-    "quality",
-    "save_workflow",
+    "counter",
 }
 
 # --- Info Fields Config Helpers ---
@@ -447,59 +449,203 @@ def _state_base_counts(state: dict[str, Any]) -> dict[str, int | None]:
     return out
 
 
+def _os_display_name() -> str:
+    """Return the OS user display (full) name, or "" when unavailable."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            size = ctypes.c_ulong(0)
+            secur32 = ctypes.windll.secur32  # type: ignore[attr-defined]
+            # NameDisplay = 3; first call sizes the buffer.
+            secur32.GetUserNameExW(3, None, ctypes.byref(size))
+            if size.value > 1:
+                buf = ctypes.create_unicode_buffer(size.value)
+                if secur32.GetUserNameExW(3, buf, ctypes.byref(size)):
+                    return buf.value.strip()
+            return ""
+        import pwd
+
+        gecos = pwd.getpwuid(os.getuid()).pw_gecos or ""
+        return gecos.split(",")[0].strip()
+    except Exception:
+        return ""
+
+
+def os_user_name() -> str:
+    """Display name first, account name as fallback; never raises."""
+    name = _os_display_name()
+    if name:
+        return name
+    try:
+        return getpass.getuser()
+    except Exception:
+        return ""
+
+
+def expand_embed_text(
+    template: Any,
+    *,
+    date_str: str = "",
+    time_str: str = "",
+    counter_value: int = 0,
+    filename: str = "",
+    index: int = 0,
+    source_folder: str = "",
+    user: str | None = None,
+    year: int | None = None,
+) -> str:
+    """Expand embed_text variables for one saved file; empty text stays empty."""
+    text = str(template or "")
+    if not text.strip():
+        return ""
+    if user is None:
+        user = os_user_name()
+    if year is None:
+        year = time.localtime().tm_year
+
+    def replace_counter(match: re.Match[str]) -> str:
+        if counter_value <= 0:
+            return ""
+        pad = match.group(1)
+        value = str(counter_value)
+        return value.zfill(int(pad)) if pad else value
+
+    expanded = (
+        text.replace("%copyright", "\u00a9")
+        .replace("%year", str(year))
+        .replace("%user", str(user or ""))
+        .replace("%date", date_str)
+        .replace("%time", time_str)
+        .replace("%filename", filename)
+        .replace("%index", str(index))
+        .replace("%source_folder", source_folder)
+    )
+    return _COUNTER_RE.sub(replace_counter, expanded)
+
+
+def _xmp_description(description: str) -> bytes:
+    """Build XMP whose dc:description carries exactly the user text."""
+    xmp = (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+        'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f"<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{_xml_escape(description)}"
+        "</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    return xmp.encode("utf-8")
+
+
 def _metadata_save_kwargs(
-    out_ext: str, save_workflow: bool, prompt: Any, extra_pnginfo: Any
-) -> tuple[dict[str, Any], str]:
-    """Build PIL save kwargs embedding prompt plus workflow, with an explicit status marker."""
-    if not save_workflow:
-        return {}, "disabled"
+    out_ext: str,
+    save_workflow: bool,
+    prompt: Any,
+    extra_pnginfo: Any,
+    description: str = "",
+) -> tuple[dict[str, Any], str, str]:
+    """Build PIL kwargs for workflow metadata plus an optional Description.
+
+    Returns save kwargs, the workflow status marker, and the embed status.
+    Description is the only user-text field: PNG iTXt, JPEG EXIF plus XMP,
+    and WebP XMP. Workflow embedding keeps its existing carriers.
+    """
+    description = str(description or "")
+    embed_status = "disabled" if not description.strip() else ""
     extra = extra_pnginfo if isinstance(extra_pnginfo, dict) else {}
     workflow = extra.get("workflow")
-    if prompt is None:
-        try:
-            import nodes as comfy_nodes
-
-            prompt = getattr(comfy_nodes, "PROMPT", None)
-        except Exception:
-            prompt = None
     payload: dict[str, Any] = {}
-    if prompt is not None:
-        payload["prompt"] = prompt
-    if workflow is not None:
-        payload["workflow"] = workflow
-    if not payload:
-        return {}, "unavailable:no_prompt_or_workflow"
-    if out_ext == ".png":
-        metadata = PngInfo()
+    if save_workflow:
+        if prompt is None:
+            try:
+                import nodes as comfy_nodes
+
+                prompt = getattr(comfy_nodes, "PROMPT", None)
+            except Exception:
+                prompt = None
         if prompt is not None:
-            metadata.add_text("prompt", json.dumps(prompt))
-        for key, value in extra.items():
-            metadata.add_text(str(key), json.dumps(value))
-        if workflow is not None and "workflow" not in extra:
-            metadata.add_text("workflow", json.dumps(workflow))
-        return {"pnginfo": metadata}, "embedded:png:prompt+workflow"
-    text = json.dumps(payload, ensure_ascii=False)
-    exif = Image.Exif()
-    exif[0x9286] = b"ASCII\x00\x00\x00" + text.encode("utf-8", errors="replace")
-    exif_bytes = exif.tobytes()
-    if out_ext in (".jpg", ".jpeg"):
-        # A JPEG APP1 segment cannot exceed about 64KB, so oversized metadata is reported, not dropped silently.
-        if len(exif_bytes) > 65000:
-            return {}, "failed:jpeg_exif_too_large"
-        return {"exif": exif_bytes}, "embedded:jpeg:exif-user-comment"
-    if out_ext == ".webp":
-        xmp = (
-            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
-            'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
-            '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">'
-            f"<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{_xml_escape(text)}"
-            "</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"
-        )
-        return (
-            {"exif": exif_bytes, "xmp": xmp.encode("utf-8")},
-            "embedded:webp:exif+xmp",
-        )
-    return {}, f"unavailable:format{out_ext}"
+            payload["prompt"] = prompt
+        if workflow is not None:
+            payload["workflow"] = workflow
+    workflow_status = "disabled" if not save_workflow else ""
+    if save_workflow and not payload:
+        workflow_status = "unavailable:no_prompt_or_workflow"
+
+    if out_ext == ".png":
+        if not payload and not description.strip():
+            return {}, workflow_status, embed_status
+        metadata = PngInfo()
+        if payload:
+            if prompt is not None:
+                metadata.add_text("prompt", json.dumps(prompt))
+            for key, value in extra.items():
+                metadata.add_text(str(key), json.dumps(value))
+            if workflow is not None and "workflow" not in extra:
+                metadata.add_text("workflow", json.dumps(workflow))
+            workflow_status = "embedded:png:prompt+workflow"
+        if description.strip():
+            metadata.add_itxt("Description", description, lang="", tkey="")
+            embed_status = "embedded:png:itxt-description"
+        return {"pnginfo": metadata}, workflow_status, embed_status
+
+    if out_ext in (".jpg", ".jpeg", ".webp"):
+        if not payload and not description.strip():
+            return {}, workflow_status, embed_status
+        exif = Image.Exif()
+        kwargs: dict[str, Any] = {}
+        if payload:
+            text = json.dumps(payload, ensure_ascii=False)
+            exif[0x9286] = b"ASCII\x00\x00\x00" + text.encode("utf-8", errors="replace")
+        if description.strip():
+            if payload:
+                # UserComment already carries the workflow; ImageDescription
+                # is the EXIF Description carrier beside the XMP copy.
+                exif[0x010E] = description.encode("utf-8", errors="replace")
+            else:
+                exif[0x9286] = b"UNICODE\x00" + description.encode("utf-16-le", errors="replace")
+            kwargs["xmp"] = _xmp_description(description)
+            embed_status = (
+                "embedded:jpeg:exif+xmp-description"
+                if out_ext in (".jpg", ".jpeg")
+                else "embedded:webp:xmp-description"
+            )
+        elif out_ext == ".webp" and payload:
+            # Workflow-only WebP keeps the legacy XMP description carrier.
+            kwargs["xmp"] = _xmp_description(json.dumps(payload, ensure_ascii=False))
+        exif_bytes = exif.tobytes() if len(exif) else b""
+        if exif_bytes:
+            kwargs["exif"] = exif_bytes
+        # JPEG APP1 segments cap near 64KB; oversized metadata is reported.
+        if out_ext in (".jpg", ".jpeg") and (
+            len(exif_bytes) > 65000 or len(kwargs.get("xmp", b"")) > 65000
+        ):
+            return {}, "failed:jpeg_exif_too_large", "failed:jpeg_metadata_too_large"
+        if payload:
+            workflow_status = (
+                "embedded:jpeg:exif-user-comment"
+                if out_ext in (".jpg", ".jpeg")
+                else "embedded:webp:exif+xmp"
+            )
+        return kwargs, workflow_status, embed_status
+
+    return {}, workflow_status or f"unavailable:format{out_ext}", embed_status or f"unavailable:format{out_ext}"
+
+
+def _insert_jpeg_xmp(path: str, xmp: bytes) -> None:
+    """Insert one XMP APP1 segment; Pillow silently drops JPEG xmp kwargs."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return
+    identifier = b"http://ns.adobe.com/xap/1.0/\x00"
+    segment = b"\xff\xe1" + (len(identifier) + len(xmp) + 2).to_bytes(2, "big") + identifier + xmp
+    insert_at = 2
+    # Keep a leading JFIF APP0 segment first when present.
+    if data[2:4] == b"\xff\xe0" and len(data) >= 6:
+        app0_len = int.from_bytes(data[4:6], "big")
+        if 2 + 2 + app0_len <= len(data):
+            insert_at = 2 + 2 + app0_len
+    with open(path, "wb") as f:
+        f.write(data[:insert_at] + segment + data[insert_at:])
 
 
 def _write_image_atomic(
@@ -512,8 +658,12 @@ def _write_image_atomic(
     """Write via a temp file; unique and skip claim the target atomically with a hard link."""
     stem, ext = os.path.splitext(base_filename)
     tmp_path = os.path.join(final_dir, f".iseq_tmp_{uuid.uuid4().hex}{ext}")
+    kwargs = dict(save_kwargs)
+    jpeg_xmp = kwargs.pop("xmp", b"") if ext.lower() in (".jpg", ".jpeg") else b""
     try:
-        pil_img.save(tmp_path, **save_kwargs)
+        pil_img.save(tmp_path, **kwargs)
+        if jpeg_xmp:
+            _insert_jpeg_xmp(tmp_path, jpeg_xmp)
         if mode_choice == "overwrite":
             target = os.path.join(final_dir, base_filename)
             os.replace(tmp_path, target)
@@ -622,6 +772,98 @@ def _format_created_timestamp(ts: float) -> str:
     return f"{lt.tm_mon}/{lt.tm_mday}/{lt.tm_year}, {hour12}:{lt.tm_min:02d} {ampm}"
 
 
+def _merge_report_history(
+    state_history: Any, history_items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge frontend cumulative history with this run, keeping global seq numbers."""
+    merged: list[dict[str, Any]] = []
+    if isinstance(state_history, list):
+        for raw in state_history:
+            if not isinstance(raw, dict):
+                continue
+            path = str(raw.get("path") or raw.get("fullPath") or raw.get("full_path") or "")
+            filename = str(raw.get("filename") or raw.get("fileName") or raw.get("file_name") or "")
+            if not filename and path:
+                filename = os.path.basename(path.replace("\\", "/"))
+            if not filename and not path:
+                continue
+            try:
+                seq = int(raw.get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            merged.append(
+                {
+                    "seq": seq,
+                    "step": int(raw.get("step") or 0) if str(raw.get("step") or "").isdigit() else 0,
+                    "sub": int(raw.get("sub") or 0) if str(raw.get("sub") or "").isdigit() else 0,
+                    "filename": filename,
+                    "path": path.replace("\\", "/"),
+                    "status": "skipped" if str(raw.get("status") or "").lower() == "skipped" else "saved",
+                    "timestamp": int(raw.get("timestamp") or raw.get("savedAt") or raw.get("saved_at") or 0),
+                }
+            )
+    # Legacy entries without seq take their chronological position.
+    next_seq = 1
+    for entry in merged:
+        if entry["seq"] <= 0:
+            entry["seq"] = next_seq
+        next_seq = max(next_seq, entry["seq"] + 1)
+    for item in history_items:
+        path = str(item.get("path") or "").replace("\\", "/")
+        step = int(item.get("step") or 0)
+        sub = int(item.get("sub") or 0)
+        existing = None
+        for entry in merged:
+            if path and entry["path"] == path:
+                existing = entry
+                break
+            if step > 0 and entry["step"] == step and entry["sub"] == sub:
+                existing = entry
+                break
+        record = {
+            "seq": existing["seq"] if existing else next_seq,
+            "step": step,
+            "sub": sub,
+            "filename": str(item.get("filename") or os.path.basename(path)),
+            "path": path,
+            "status": str(item.get("status") or "saved"),
+            "timestamp": int(item.get("timestamp") or 0),
+        }
+        if existing:
+            existing.update(record)
+        else:
+            merged.append(record)
+            next_seq += 1
+    return sorted(merged, key=lambda entry: entry["seq"])
+
+
+def build_saver_report(
+    all_values: dict[str, str], history: list[dict[str, Any]]
+) -> str:
+    """Plain-text report with every Image and Status field, ignoring display toggles."""
+    lines = ["ImageSeq Saver Report", "", "[Image]"]
+    for key, label in ALL_IMAGE_FIELD_DEFS:
+        lines.append(f"{label}: {all_values.get(key, DEFAULT_NA_TEXT)}")
+    lines.extend(["", "[Status]"])
+    for key, label in ALL_STATUS_FIELD_DEFS:
+        lines.append(f"{label}: {all_values.get(key, DEFAULT_NA_TEXT)}")
+    lines.extend(["", "[History]"])
+    if not history:
+        lines.append("(none)")
+    for entry in history:
+        stamp = int(entry.get("timestamp") or 0)
+        when = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000))
+            if stamp > 0
+            else "-"
+        )
+        lines.append(
+            f"#{entry.get('seq', 0)} {entry.get('filename', '')} {when} "
+            f"{entry.get('path', '')} {entry.get('status', 'saved')}"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _build_display_payload(
     *,
     cfg: dict[str, Any],
@@ -647,6 +889,8 @@ def _build_display_payload(
     safe_index: int,
     safe_counter: int,
     mode_choice: str,
+    report_history: list[dict[str, Any]] | None = None,
+    embed_status: str = "disabled",
 ) -> dict[str, Any]:
     """Build the UI payload; delta_* is this run, cumulative_* adds the supplied base counts."""
     na_text = cfg.get("na_text", DEFAULT_NA_TEXT)
@@ -694,6 +938,8 @@ def _build_display_payload(
         "created": created_text,
         "color_mode": last_color_mode if primary_path else na_text,
         "status_text": status_msg,
+        "saved_count": str(cumulative_saved),
+        "completed_count": str(cumulative_completed),
         "index": str(safe_index),
         "counter": str(safe_counter),
         "completed_text": completed_text,
@@ -760,6 +1006,9 @@ def _build_display_payload(
         "total_text": [all_values["total_text"]],
         "na_text": [na_text],
         "display_schema": [json.dumps({"image": image_items, "status": status_items})],
+        "report_text": [build_saver_report(all_values, report_history or [])],
+        "embed_text_status": [embed_status],
+        "counter_used": [safe_counter],
     }
 
 
@@ -771,8 +1020,8 @@ class ImageSeqSaver:
 
     CATEGORY = "image/sequencer"
     FUNCTION = "save"
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("IMAGE", "IMAGE_PATH")
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("IMAGE", "IMAGE_PATH", "REPORT")
     OUTPUT_NODE = True
 
     @classmethod
@@ -793,6 +1042,19 @@ class ImageSeqSaver:
                 "overwrite_mode": (
                     ["unique", "overwrite", "skip"],
                     {"default": "unique"},
+                ),
+                # Appended last so saved widget order stays stable.
+                "embed_text": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": (
+                            "Embedded Description. Vars: %copyright %year %user "
+                            "%date %time %counter %filename %source_folder %index "
+                            "(%user = OS display name)"
+                        ),
+                    },
                 ),
             },
             "optional": {
@@ -820,6 +1082,7 @@ class ImageSeqSaver:
         quality: int,
         save_workflow: bool,
         overwrite_mode: str = "unique",
+        embed_text: str = "",
         state_json: str = "",
         prompt: Any = None,
         extra_pnginfo: Any = None,
@@ -877,7 +1140,12 @@ class ImageSeqSaver:
             clean_suffix = f"_{clean_suffix}"
 
         safe_index = max(0, int(index))
+        # The counter widget is a seed; the frontend internal next value
+        # travels in state_json and is never written back to the widget.
         safe_counter = max(0, int(counter))
+        raw_next = state.get("counter_next")
+        if isinstance(raw_next, (int, float)) and not isinstance(raw_next, bool) and raw_next >= 0:
+            safe_counter = int(raw_next)
         template_str = str(filename_template or "%filename%suffix").strip() or "%filename%suffix"
         has_counter_token = bool(_COUNTER_RE.search(template_str))
 
@@ -914,6 +1182,10 @@ class ImageSeqSaver:
         mode_choice = str(overwrite_mode or "unique").lower()
         if mode_choice not in ("unique", "overwrite", "skip"):
             mode_choice = "unique"
+        # Hold forces overwrite through state, never by rewriting the widget.
+        override = str(state.get("overwrite_mode_override") or "").lower()
+        if override in ("unique", "overwrite", "skip"):
+            mode_choice = override
 
         if hasattr(images, "shape") and len(getattr(images, "shape")) == 4:
             batch_len = int(images.shape[0])
@@ -922,9 +1194,8 @@ class ImageSeqSaver:
         else:
             batch_len = 1
 
-        metadata_kwargs, metadata_status = _metadata_save_kwargs(
-            out_ext, bool(save_workflow), prompt, extra_pnginfo
-        )
+        metadata_status = "disabled"
+        embed_status = "disabled"
         history_items: list[dict[str, Any]] = []
         last_w = last_h = last_size_bytes = 0
         last_color_mode = ""
@@ -949,6 +1220,18 @@ class ImageSeqSaver:
             batch_suffix = f"_{sub}" if batch_len > 1 and counter_value <= 0 else ""
             base_filename = f"{stem}{batch_suffix}{out_ext}"
 
+            description = expand_embed_text(
+                embed_text,
+                date_str=effective_date,
+                time_str=time_str,
+                counter_value=counter_value,
+                filename=base_filename,
+                index=safe_index,
+                source_folder=source_folder,
+            )
+            metadata_kwargs, metadata_status, embed_status = _metadata_save_kwargs(
+                out_ext, bool(save_workflow), prompt, extra_pnginfo, description
+            )
             save_kwargs: dict[str, Any] = dict(metadata_kwargs)
             if out_ext in (".jpg", ".jpeg"):
                 if pil_img.mode not in ("RGB", "L"):
@@ -981,6 +1264,7 @@ class ImageSeqSaver:
                     "height": last_h,
                     "format": out_ext.lstrip("."),
                     "metadata_embedded": metadata_status if status == "saved" else "skipped",
+                    "embed_text_status": embed_status if status == "saved" else "skipped",
                     "timestamp": int(last_mtime * 1000),
                 }
             )
@@ -1028,9 +1312,12 @@ class ImageSeqSaver:
             safe_index=safe_index,
             safe_counter=safe_counter,
             mode_choice=mode_choice,
+            report_history=_merge_report_history(state.get("history"), history_items),
+            embed_status=embed_status,
         )
         primary_path = history_items[-1]["path"] if history_items else ""
-        return {"ui": ui_payload, "result": (images, primary_path)}
+        report = ui_payload["report_text"][0]
+        return {"ui": ui_payload, "result": (images, primary_path, report)}
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqSaver": ImageSeqSaver}

@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/hub.js
 // Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
 // @layer core
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused checkpointHub facade and computeChecksum; Exact scoped upload cleanup with explicit failure toast
+// @version v1.0.3.20261220.8 | @date 2026-12-20 | Per-tab writer token sent with snapshot writes
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -14,6 +15,7 @@ import {
   identityRegistry,
   planAdoptedNodeUids,
   captureIdentityContext,
+  decideIdentitySettlement,
   clearNodeStateProperties,
   readNodeOwnerWorkflowUid,
   stampNodeOwnerWorkflow,
@@ -43,6 +45,7 @@ import {
   promptContainsNode,
   promptIdFromEvent,
   promptWorkflowUid,
+  queuerRunSessions,
   unwrapEnvelope,
 } from "./envelope.js";
 import {
@@ -124,19 +127,29 @@ let _reloadDetectedThisLoad = null;
 let _pageUnloadingFlag = false;
 const _inFlightSnapshotLoads = new Map();
 const _forkChecksInFlight = new WeakMap();
+const _boundChecksInFlight = new WeakMap();
 const _reconcileScheduled = new WeakSet();
 const _snapshotWriteQueue = new WriteQueue();
 const _snapshotVersions = new Map();
 const _deletedSnapshotGuard = new DeletedSnapshotGuard();
 let _versionConflictNotifiedAt = 0;
+// One writer token per page load: the server merges this tab's own section
+// writes even on a stale expected version, and only another tab conflicts.
+const _snapshotWriterId =
+  `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 
 function snapshotVersionKey(id) {
   return id?.workflow_uid && id?.queuer_id ? `${id.workflow_uid}:${id.queuer_id}` : "";
 }
 
-function rememberSnapshotVersion(id, version) {
+function rememberSnapshotVersion(id, version, { force = false } = {}) {
   const key = snapshotVersionKey(id);
-  if (key && Number.isFinite(Number(version))) _snapshotVersions.set(key, Number(version));
+  if (!key || !Number.isFinite(Number(version))) return;
+  // The baseline only moves forward: a cached or in-flight stale read must
+  // never regress it, or the next write conflicts with our own last write.
+  const next = Number(version);
+  const known = _snapshotVersions.get(key);
+  if (force || known == null || next > known) _snapshotVersions.set(key, next);
 }
 
 function expectedSnapshotVersion(id) {
@@ -240,8 +253,91 @@ export function subscribeHubEvents(handlers = {}) {
 export const promptClaims = new PromptClaimRegistry();
 
 export function registerPromptClaim(promptId, runId, meta = {}) {
+  ensureGlobalExecutionBuffer();
   return promptClaims.register(promptId, runId, meta);
 }
+
+// --- Global Execution Buffer (workflow-switch survival) ---
+// Node listeners die with their node on a workflow switch. This hub-level
+// listener never does: terminal outcomes land in the Queuer run session and
+// claimed executed outputs are buffered for Viewer/Saver replay on return.
+
+const _executedBuffer = new Map();
+const EXECUTED_BUFFER_MAX = 64;
+const EXECUTED_BUFFER_TTL_MS = 30 * 60 * 1000;
+let _globalExecutionBufferReady = false;
+
+function executedBufferKey(promptId, nodeId) {
+  return `${String(promptId || "")}:${String(nodeId ?? "")}`;
+}
+
+function pruneExecutedBuffer(now = Date.now()) {
+  for (const [key, entry] of _executedBuffer) {
+    if (now - entry.at > EXECUTED_BUFFER_TTL_MS) _executedBuffer.delete(key);
+  }
+  while (_executedBuffer.size > EXECUTED_BUFFER_MAX) {
+    _executedBuffer.delete(_executedBuffer.keys().next().value);
+  }
+}
+
+export function markExecutedConsumed(promptId, nodeId) {
+  const entry = _executedBuffer.get(executedBufferKey(promptId, nodeId));
+  if (entry) entry.consumed = true;
+  return Boolean(entry);
+}
+
+// Unconsumed claimed outputs addressed to this node, oldest first.
+export function takeBufferedExecuted({ promptId = "", nodeId = "", nodeUid = "", workflowUid = "" } = {}) {
+  pruneExecutedBuffer();
+  const out = [];
+  for (const entry of _executedBuffer.values()) {
+    if (entry.consumed) continue;
+    if (promptId && entry.promptId !== String(promptId)) continue;
+    if (String(entry.nodeId) !== String(nodeId)) continue;
+    if (workflowUid && entry.workflowUid && entry.workflowUid !== workflowUid) continue;
+    if (nodeUid && entry.memberNodeUids.size > 0 && !entry.memberNodeUids.has(nodeUid)) continue;
+    entry.consumed = true;
+    out.push(entry);
+  }
+  return out;
+}
+
+function ensureGlobalExecutionBuffer() {
+  if (_globalExecutionBufferReady) return;
+  const bus = getEventBus();
+  if (!bus?.addEventListener) return;
+  _globalExecutionBufferReady = true;
+  bus.addEventListener("execution_start", (e) => {
+    const promptId = promptIdFromEvent(e);
+    if (promptId) queuerRunSessions.noteStarted(promptId);
+  });
+  for (const type of ["execution_success", "execution_error", "execution_interrupted"]) {
+    bus.addEventListener(type, (e) => {
+      const promptId = promptIdFromEvent(e);
+      if (promptId) queuerRunSessions.noteTerminal(promptId, type);
+    });
+  }
+  bus.addEventListener("executed", (e) => {
+    const detail = e?.detail || {};
+    const promptId = promptIdFromEvent(e);
+    if (!promptId || detail.node == null || !detail.output) return;
+    const claim = promptClaims.claimOf(promptId);
+    if (!claim) return;
+    pruneExecutedBuffer();
+    _executedBuffer.set(executedBufferKey(promptId, detail.node), {
+      promptId,
+      nodeId: String(detail.node),
+      output: detail.output,
+      workflowUid: claim.workflowUid || "",
+      memberNodeUids: new Set(claim.memberNodeUids || []),
+      consumed: false,
+      at: Date.now(),
+    });
+    pruneExecutedBuffer();
+  });
+}
+
+ensureGlobalExecutionBuffer();
 
 registerComfyFetchApi(
   typeof api?.fetchApi === "function" ? api.fetchApi.bind(api) : null,
@@ -548,6 +644,9 @@ export function computeWorkflowNameCode(workflowName = "") {
   return computeNameCode(workflowName);
 }
 
+export function computeChecksum(input) {
+  return computeWorkflowNameCode(input);
+}
 
 export function ensureQueuerId(queuerNode) {
   if (!queuerNode) return "";
@@ -600,18 +699,12 @@ function workflowObjectForGraph(graph) {
 export function inspectSavedWorkflowInfo(node = null) {
   const graph = node?.graph || null;
   if (!graph) {
-    return { is_saved: false, workflow_name: "", workflow_path: "", invalid_location: false };
+    return { is_saved: false, workflow_name: "", workflow_path: "", bound_path: "", invalid_location: false };
   }
   const wf = workflowObjectForGraph(graph);
   const existingUid = readWorkflowUid(graph);
-  const pathCandidates = [
-    wf?.path,
-    wf?.fullFilename,
-    wf?.filename,
-    graph.extra?.[BOUND_PATH_KEY],
-    graph.extra?.workflow_path,
-    graph.extra?.ds?.filename,
-  ];
+  // The stored bound path never proves the current path; only the host does.
+  const pathCandidates = [wf?.path, wf?.fullFilename, wf?.filename, graph.extra?.ds?.filename];
   const rawPath = String(
     pathCandidates.find((c) => {
       const text = String(c || "").trim();
@@ -632,11 +725,16 @@ export function inspectSavedWorkflowInfo(node = null) {
     is_saved: Boolean(rawPath),
     workflow_name: workflowName,
     workflow_path: normalizeBoundPath(rawPath),
+    bound_path: normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || ""),
     invalid_location: false,
   };
 }
 
 function notifyWorkflowFork(decision, graph = null) {
+  if (graph) {
+    graph._iseqForkedFromWorkflowUid = decision.oldUid || "";
+    graph._iseqAdoptedFromWorkflowUid = "";
+  }
   const message =
     "ImageSequencer: this workflow shares an identity with another copy, " +
     "so it was given a new identity and will not inherit the other checkpoint.";
@@ -668,10 +766,104 @@ async function checkBoundPathExists(boundPath) {
   return identityPathExists(boundPath);
 }
 
+function storedBoundPath(graph) {
+  return normalizeBoundPath(
+    graph?.extra?.[BOUND_PATH_KEY] || peekGraphSession(graph)?.boundPath || "",
+  );
+}
+
+// A missing graph bound path is checked against the snapshot document itself,
+// so a stripped copy cannot silently claim the original identity on first save.
+async function lookupSnapshotBoundPath(graph) {
+  const queuerNode = findActiveQueuerNode({ graph });
+  const workflowUid = readWorkflowUid(graph);
+  if (!queuerNode || !workflowUid) return { verified: true, boundPath: "" };
+  const queuerId = readNodeUid(queuerNode, "queuer");
+  if (!queuerId) return { verified: true, boundPath: "" };
+  const info = inspectSavedWorkflowInfo({ graph });
+  const nameCode = computeWorkflowNameCode(info.workflow_name || "");
+  const result = await postSnapshot(HUB_CKPT_ENDPOINT, {
+    action: "get",
+    workflow_uid: workflowUid,
+    queuer_id: queuerId,
+    workflow_name: info.workflow_name || "",
+    checksum: nameCode,
+    name_code: nameCode,
+    file_path: formatSnapshotRelativePath(workflowUid, queuerId, nameCode),
+    bound_path: "",
+  }).catch(() => null);
+  if (!result?.ok || !result.data?.doc) return { verified: false, boundPath: "" };
+  return {
+    verified: true,
+    boundPath: normalizeBoundPath(result.data.doc.bound_path || ""),
+  };
+}
+
+function ensureBoundPathChecked(graph, currentPath) {
+  const prior = _boundChecksInFlight.get(graph);
+  if (prior) return prior;
+  const session = sessionFor(graph);
+  if (session?.boundCheckFailedAt && Date.now() - session.boundCheckFailedAt < 5000) {
+    return Promise.resolve({ action: "pending", reason: "bound_unverified" });
+  }
+  if (session) session.identityPending = true;
+  const task = (async () => {
+    const lookup = await lookupSnapshotBoundPath(graph);
+    if (!lookup.verified) {
+      if (session) {
+        session.identityPending = true;
+        session.boundUnverified = true;
+        session.boundCheckFailedAt = Date.now();
+      }
+      console.warn(
+        "ImageSequencer: snapshot bound path could not be verified; destructive actions stay blocked.",
+      );
+      return { action: "pending", reason: "bound_unverified" };
+    }
+    if (session) {
+      session.boundUnverified = false;
+      session.boundCheckFailedAt = 0;
+    }
+    const snapshotBound = lookup.boundPath;
+    let pathExists = null;
+    if (snapshotBound && snapshotBound !== currentPath) {
+      pathExists = await checkBoundPathExists(snapshotBound);
+      if (pathExists === null) {
+        if (session) session.identityPending = true;
+        return { action: "pending", reason: "bound_path_unchecked" };
+      }
+    }
+    const decision = registerGraphIdentity(graph, {
+      boundPath: currentPath,
+      snapshotBoundPath: snapshotBound,
+      pathExists,
+      onFork: (d) => notifyWorkflowFork(d, graph),
+    });
+    if (decision.action !== "pending") ensureSnapshotAdoption(graph);
+    return decision;
+  })().finally(() => _boundChecksInFlight.delete(graph));
+  _boundChecksInFlight.set(graph, task);
+  return task;
+}
+
 function registerGraphWithForkCheck(graph, boundPath) {
+  const currentPath = normalizeBoundPath(boundPath);
+  const session = peekGraphSession(graph);
+  // Bound-empty saved workflows verify against the snapshot before binding,
+  // unless this session was seen unsaved first, which proves a first save.
+  if (
+    currentPath &&
+    !storedBoundPath(graph) &&
+    !session?.seenUnsaved &&
+    !session?.forked &&
+    !identityRegistry.hasOtherLiveWorkflow(graph, readWorkflowUid(graph))
+  ) {
+    ensureBoundPathChecked(graph, currentPath);
+    return { action: "pending", reason: "bound_check" };
+  }
   const decision = registerGraphIdentity(graph, {
     boundPath,
-    onFork: (decision) => notifyWorkflowFork(decision, graph),
+    onFork: (d) => notifyWorkflowFork(d, graph),
   });
   if (decision.action !== "pending" || _forkChecksInFlight.has(graph)) return decision;
   const task = checkBoundPathExists(decision.boundPath)
@@ -683,7 +875,7 @@ function registerGraphWithForkCheck(graph, boundPath) {
       const resolved = registerGraphIdentity(graph, {
         boundPath,
         pathExists: exists,
-        onFork: (decision) => notifyWorkflowFork(decision, graph),
+        onFork: (d) => notifyWorkflowFork(d, graph),
       });
       // Identity settled after the fork check, so adoption may proceed now.
       ensureSnapshotAdoption(graph);
@@ -692,6 +884,43 @@ function registerGraphWithForkCheck(graph, boundPath) {
     .finally(() => _forkChecksInFlight.delete(graph));
   _forkChecksInFlight.set(graph, task);
   return decision;
+}
+
+// Save As changes only the host path, so a light poll watches for that change;
+// destructive gates re-check synchronously and never rely on the poll alone.
+const _watchedGraphs = new Set();
+let _pathWatchTimer = null;
+function watchWorkflowPath(graph) {
+  if (!graph || typeof setInterval !== "function") return;
+  for (const entry of _watchedGraphs) {
+    if (entry.ref?.deref() === graph) return;
+  }
+  _watchedGraphs.add({
+    ref: typeof WeakRef === "function" ? new WeakRef(graph) : { deref: () => graph },
+    lastPath: inspectSavedWorkflowInfo({ graph }).workflow_path,
+  });
+  if (_pathWatchTimer) return;
+  _pathWatchTimer = setInterval(() => {
+    for (const entry of [..._watchedGraphs]) {
+      const watched = entry.ref?.deref();
+      if (!watched) {
+        _watchedGraphs.delete(entry);
+        continue;
+      }
+      const nodes = Array.isArray(watched._nodes) ? watched._nodes : [];
+      if (!nodes.some((n) => n && isImageSeqNode(n))) continue;
+      const currentPath = inspectSavedWorkflowInfo({ graph: watched }).workflow_path;
+      if (currentPath !== entry.lastPath) {
+        entry.lastPath = currentPath;
+        reconcileGraphIdentity(watched);
+      }
+    }
+    if (_watchedGraphs.size === 0 && _pathWatchTimer) {
+      clearInterval(_pathWatchTimer);
+      _pathWatchTimer = null;
+    }
+  }, 750);
+  _pathWatchTimer?.unref?.();
 }
 
 
@@ -709,6 +938,8 @@ function notifyAdoption(title, detail) {
 // Apply an adopted identity to the graph and its current member nodes in place.
 function applyAdoptedIdentity(graph, queuerNode, candidate, boundPath) {
   const oldWorkflowUid = readWorkflowUid(graph);
+  graph._iseqAdoptedFromWorkflowUid = oldWorkflowUid;
+  graph._iseqForkedFromWorkflowUid = "";
   graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
   graph.extra[WORKFLOW_UID_KEY] = candidate.workflow_uid;
   graph.extra[BOUND_PATH_KEY] = boundPath;
@@ -765,8 +996,14 @@ export function ensureSnapshotAdoption(node = null) {
   if (!queuerNode) return Promise.resolve({ action: "none", reason: "no_queuer" });
   const session = peekGraphSession(graph);
   if (session?.forked) return Promise.resolve({ action: "none", reason: "forked" });
-  if (session?.identityPending) return Promise.resolve({ action: "pending", reason: "fork_check" });
+  if (session?.identityPending || _boundChecksInFlight.has(graph)) {
+    return Promise.resolve({ action: "pending", reason: "fork_check" });
+  }
   const boundPath = inspectSavedWorkflowInfo({ graph }).workflow_path;
+  if (boundPath && !storedBoundPath(graph) && !session?.seenUnsaved) {
+    registerGraphWithForkCheck(graph, boundPath);
+    return Promise.resolve({ action: "pending", reason: "bound_check" });
+  }
   if (!boundPath) return Promise.resolve({ action: "none", reason: "no_bound_path" });
   const prior = _adoptionByGraph.get(graph);
   if (prior && prior.boundPath === boundPath) return prior.promise;
@@ -830,12 +1067,22 @@ export async function waitForSnapshotIdentity(node = null) {
   const graph = node?.graph || (node && Array.isArray(node._nodes) ? node : null);
   if (!graph) return { action: "none", reason: "no_graph" };
   let result = { action: "none", reason: "settled" };
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    // A Save As path change is detected here even if the poll has not run yet.
+    const currentPath = inspectSavedWorkflowInfo({ graph }).workflow_path;
+    const bound = storedBoundPath(graph);
+    if (currentPath && bound && currentPath !== bound) {
+      registerGraphWithForkCheck(graph, currentPath);
+    } else if (currentPath && !bound && !peekGraphSession(graph)?.seenUnsaved) {
+      registerGraphWithForkCheck(graph, currentPath);
+    }
+    const boundCheck = _boundChecksInFlight.get(graph);
+    if (boundCheck) await boundCheck.catch(() => null);
     const forkCheck = _forkChecksInFlight.get(graph);
     if (forkCheck) await forkCheck.catch(() => null);
     result = await ensureSnapshotAdoption(node);
     if (!peekGraphSession(graph)?.identityPending) break;
-    if (!_forkChecksInFlight.has(graph)) break;
+    if (!_forkChecksInFlight.has(graph) && !_boundChecksInFlight.has(graph)) break;
   }
   return result;
 }
@@ -854,6 +1101,7 @@ export function reconcileGraphIdentity(graph) {
   sessionFor(graph);
   if (result.renewed.length > 0) bumpGraphEpoch(graph);
   const info = inspectSavedWorkflowInfo({ graph });
+  watchWorkflowPath(graph);
   registerGraphWithForkCheck(graph, info.workflow_path);
   // Adoption settles identity before member restores read their sections.
   ensureSnapshotAdoption(graph);
@@ -1209,6 +1457,15 @@ function identityPending(node = null) {
 // --- Snapshot Document Access (schema v2) ---
 
 const _fullSnapshotMemoryCache = new Map();
+const _fullSnapshotCacheAt = new Map();
+// Restore bursts share one document read; local writes invalidate it at once.
+const FULL_SNAPSHOT_CACHE_TTL_MS = 1500;
+function invalidateSnapshotDocCache(id) {
+  const key = snapshotVersionKey(id);
+  if (!key) return;
+  _fullSnapshotMemoryCache.delete(key);
+  _fullSnapshotCacheAt.delete(key);
+}
 
 function identityMeta(id) {
   return {
@@ -1219,6 +1476,7 @@ function identityMeta(id) {
     name_code: id.name_code || id.checksum || "",
     file_path: id.file_path || "",
     bound_path: id.workflow_path || "",
+    writer_id: _snapshotWriterId,
   };
 }
 
@@ -1228,11 +1486,16 @@ async function postSnapshot(endpoint, body) {
 
 function handleWriteResult(id, result) {
   if (result.status === 409 || result.data?.error === "version_conflict") {
+    // Adopt the server baseline so one conflict cannot repeat forever;
+    // the refused write itself is never silently retried over newer state.
+    rememberSnapshotVersion(id, result.data?.version, { force: true });
+    invalidateSnapshotDocCache(id);
     notifyVersionConflict();
     return false;
   }
   if (!result.ok) return false;
   rememberSnapshotVersion(id, result.data?.version);
+  invalidateSnapshotDocCache(id);
   return true;
 }
 
@@ -1324,15 +1587,20 @@ function buildV2Checkpoint(snapshot, queuerNode) {
   return normalizeCheckpoint(raw, readNodeUid(queuerNode, "queuer"));
 }
 
-export async function fetchFullSnapshotDocument(node = null, explicitUid = "") {
-  if (!node?.graph || identityPending(node)) return null;
-  await ensureSnapshotAdoption(node);
+export async function fetchFullSnapshotDocument(node = null, explicitUid = "", { force = false } = {}) {
+  if (!node?.graph) return null;
+  await waitForSnapshotIdentity(node);
+  if (identityPending(node)) return null;
   const id = resolveWorkflowIdentity(node, { createIfMissing: false });
   const explicit = sanitizeUidSegment(explicitUid || "", "");
   if (explicit && explicit !== id.workflow_uid) return null;
   if (!id.workflow_uid || !id.queuer_id) return null;
   const inflightKey = `${id.workflow_uid}:${id.queuer_id}`;
   if (_inFlightSnapshotLoads.has(inflightKey)) return _inFlightSnapshotLoads.get(inflightKey);
+  const cached = _fullSnapshotMemoryCache.get(inflightKey);
+  if (!force && cached && Date.now() - (_fullSnapshotCacheAt.get(inflightKey) || 0) < FULL_SNAPSHOT_CACHE_TTL_MS) {
+    return cached;
+  }
   const context = captureIdentityContext(node.graph, node);
   const task = (async () => {
     const result = await postSnapshot(HUB_CKPT_ENDPOINT, { action: "get", ...identityMeta(id) });
@@ -1353,11 +1621,31 @@ export async function fetchFullSnapshotDocument(node = null, explicitUid = "") {
       queuer_id: id.queuer_id,
       checkpoint: checkpointCompatView(doc.checkpoint),
     };
-    _fullSnapshotMemoryCache.set(inflightKey, view);
+    const cachedView = _fullSnapshotMemoryCache.get(inflightKey);
+    if (!cachedView || Number(view.version || 0) >= Number(cachedView.version || 0)) {
+      _fullSnapshotMemoryCache.set(inflightKey, view);
+      _fullSnapshotCacheAt.set(inflightKey, Date.now());
+    }
     return view;
   })().finally(() => _inFlightSnapshotLoads.delete(inflightKey));
   _inFlightSnapshotLoads.set(inflightKey, task);
   return task;
+}
+
+// Writes fail closed while a Save As fork or bound check is still settling.
+function identityWriteBlocked(graph) {
+  if (!graph) return true;
+  const currentPath = inspectSavedWorkflowInfo({ graph }).workflow_path;
+  const bound = storedBoundPath(graph);
+  if (currentPath && bound && currentPath !== bound) {
+    registerGraphWithForkCheck(graph, currentPath);
+    return true;
+  }
+  if (currentPath && !bound && !peekGraphSession(graph)?.seenUnsaved) {
+    registerGraphWithForkCheck(graph, currentPath);
+    return Boolean(peekGraphSession(graph)?.identityPending || _boundChecksInFlight.has(graph));
+  }
+  return Boolean(peekGraphSession(graph)?.identityPending);
 }
 
 // --- Checkpoint & Snapshot Section Persistence ---
@@ -1443,11 +1731,14 @@ export async function loadCheckpointSnapshot({ node = null, explicitUid = "" } =
   if (explicit && explicit !== id.workflow_uid) return null;
   if (!id.workflow_uid || !id.queuer_id) return null;
   const context = captureIdentityContext(node.graph, node);
-  const ckpt = await requestCheckpointStore("get", null, identityMeta(id));
+  // The shared document read serves every member restore in the same burst.
+  const doc = await fetchFullSnapshotDocument(node, explicitUid);
   if (!validateIdentityContext(node.graph, context, node)) return null;
+  const ckpt = doc?.checkpoint || null;
   if (!ckpt || !String(ckpt.checkpoint_id || "").trim()) return null;
   return {
     ...ckpt,
+    sections: doc.sections || {},
     workflow_uid: id.workflow_uid,
     queuer_id: id.queuer_id,
     queuer_uid: id.queuer_id,
@@ -1464,10 +1755,10 @@ export async function loadCheckpointSnapshot({ node = null, explicitUid = "" } =
 export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
   if (!snapshot || typeof snapshot !== "object") return null;
   if (!canQueuerWriteSnapshot(queuerNode) || isWorkflowGraphSwitching(queuerNode)) return null;
-  await ensureSnapshotAdoption(queuerNode);
+  await waitForSnapshotIdentity(queuerNode);
   if (computeMembers(queuerNode.graph, queuerNode).memberNodeUids.size === 0) return null;
   const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: true });
-  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return null;
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return null;
   const prevSnapPath = peekPreviousSnapshotPath(queuerNode, id);
   const checkpoint = buildV2Checkpoint(snapshot, queuerNode);
   if (!checkpoint) return null;
@@ -1503,9 +1794,9 @@ export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
 export async function clearCheckpointSnapshot(queuerNode = null, { explicit = true } = {}) {
   if (!explicit || !canQueuerWriteSnapshot(queuerNode)) return false;
   if (isWorkflowGraphSwitching(queuerNode)) return false;
-  await ensureSnapshotAdoption(queuerNode);
+  await waitForSnapshotIdentity(queuerNode);
   const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
-  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return false;
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return false;
   // Clearing an already deleted file would recreate it, so it is a no-op success.
   if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return true;
   const result = await requestCheckpointStore("clear", null, {
@@ -1529,9 +1820,9 @@ export async function deleteWorkflowSnapshotFile(queuerNode = null, { force = fa
   if (!force && (_pageUnloadingFlag || queuerNode._iseqPageUnloading || isWorkflowGraphSwitching(queuerNode))) {
     return false;
   }
-  await ensureSnapshotAdoption(queuerNode);
+  await waitForSnapshotIdentity(queuerNode);
   const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
-  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode)) return false;
+  if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return false;
   return _snapshotWriteQueue.enqueue(async () => {
     const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
       action: "delete_file",
@@ -1575,9 +1866,23 @@ export async function clearLoaderUploadScopeEndpoint({
   workflowUid = "",
   loaderUid = "",
   summary = "ImageSeq Loader uploads",
+  reason = "clear_scope",
+  gate = null,
+  node = null,
 } = {}) {
   const workflow = String(workflowUid || "").trim();
   const loader = String(loaderUid || "").trim();
+  // Identity is revalidated at deletion time, not only when the click began.
+  if (gate && node && !validateDestructiveGate(node, gate)) {
+    const result = {
+      ok: false,
+      deleted: 0,
+      failed: [],
+      error: "Workflow identity changed before deletion; nothing was deleted.",
+    };
+    notifyUploadCleanupFailure(result, summary);
+    return result;
+  }
   if (!workflow || !loader) {
     const result = {
       ok: false,
@@ -1588,14 +1893,90 @@ export async function clearLoaderUploadScopeEndpoint({
     notifyUploadCleanupFailure(result, summary);
     return result;
   }
-  const data = await deleteUploadScope({ workflow_uid: workflow, node_uid: loader });
+  const data = await deleteUploadScope({ workflow_uid: workflow, node_uid: loader, reason });
   const result = {
     ...data,
     ok: Boolean(data?.ok) && !(Array.isArray(data?.failed) && data.failed.length > 0),
     deleted: Number(data?.deleted || 0),
+    reason,
   };
+  console.info(
+    `[ImageSequencer] delete upload scope reason=${reason} workflow=${workflow} loader=${loader} deleted=${result.deleted} ok=${result.ok}`,
+  );
   if (!result.ok) notifyUploadCleanupFailure(result, summary);
   return result;
+}
+
+// --- Destructive Action Gate ---
+
+// Clear, Reset, and upload replacement settle identity first or delete nothing.
+export async function ensureDestructiveIdentitySettled(
+  node = null,
+  { reason = "destructive", timeoutMs = 10000, allowDisposed = false } = {},
+) {
+  const graph = node?.graph || null;
+  const fail = (failReason, detail) => {
+    const message =
+      detail ||
+      "Workflow identity or restore has not settled yet, so nothing was deleted. " +
+        "Wait a moment and try again.";
+    console.warn(`[ImageSequencer] destructive gate blocked reason=${reason} cause=${failReason}`);
+    try {
+      app?.extensionManager?.toast?.add?.({
+        severity: "warn",
+        summary: "ImageSequencer",
+        detail: message,
+        life: 6000,
+      });
+    } catch (_) {}
+    return { ok: false, reason: failReason, detail: message, graph, node };
+  };
+  if (!graph) return fail("no_graph");
+  if (!allowDisposed && node?._iseqDisposed) return fail("disposed");
+  reconcileGraphIdentity(graph);
+  let adoption = { action: "none", reason: "settled" };
+  try {
+    adoption = await Promise.race([
+      waitForSnapshotIdentity(node),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("identity_settle_timeout")), timeoutMs),
+      ),
+    ]);
+  } catch (_) {
+    return fail("timeout");
+  }
+  const session = peekGraphSession(graph);
+  const decision = decideIdentitySettlement({
+    identityPending: Boolean(session?.identityPending),
+    adoptionAction: adoption?.action || "",
+    boundVerified: !session?.boundUnverified && !_boundChecksInFlight.has(graph),
+    hasGraph: true,
+  });
+  if (!decision.ok) return fail(decision.reason);
+  if (identityWriteBlocked(graph)) return fail("path_changed");
+  const workflowUid = readWorkflowUid(graph);
+  if (!workflowUid) return fail("no_workflow_uid");
+  return {
+    ok: true,
+    reason,
+    graph,
+    node,
+    workflowUid,
+    nodeUid: readNodeUid(node),
+    boundPath: inspectSavedWorkflowInfo({ graph }).workflow_path,
+    context: captureIdentityContext(graph, node),
+  };
+}
+
+export function validateDestructiveGate(node = null, gate = null) {
+  if (!gate?.ok || !node?.graph || node.graph !== gate.graph) return false;
+  if (peekGraphSession(node.graph)?.identityPending) return false;
+  if (readWorkflowUid(node.graph) !== gate.workflowUid) return false;
+  if (gate.nodeUid && readNodeUid(node) !== gate.nodeUid) return false;
+  if (inspectSavedWorkflowInfo({ graph: node.graph }).workflow_path !== gate.boundPath) {
+    return false;
+  }
+  return validateIdentityContext(node.graph, gate.context, node);
 }
 
 export async function getViewerCacheStats() {
@@ -1631,16 +2012,11 @@ export async function readSnapshotSectionState(node, section, nodeKey = "", _opt
   const uid = readNodeUid(node, sec) || normalizeSectionStateKey(sec, nodeKey);
   if (!uid) return null;
   const context = captureIdentityContext(node.graph, node);
-  const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
-    action: "get",
-    section: sec,
-    node_key: uid,
-    ...identityMeta(id),
-  });
+  const doc = await fetchFullSnapshotDocument(node);
   if (!validateIdentityContext(node.graph, context, node)) return null;
-  if (!result.ok) return null;
-  rememberSnapshotVersion(id, result.data?.version ?? 0);
-  const state = result.data?.state;
+  if (!doc) return null;
+  rememberSnapshotVersion(id, doc.version ?? 0);
+  const state = doc.sections?.[sec]?.[uid];
   return state && typeof state === "object" ? { ...state, node_uid: uid } : null;
 }
 
@@ -1665,12 +2041,12 @@ export async function writeSnapshotSectionState(
       : findActiveQueuerNode(targetNode || queuerNode);
   if (!canQueuerWriteSnapshot(activeQueuer)) return false;
   if (isWorkflowGraphSwitching(activeQueuer || targetNode)) return false;
-  await ensureSnapshotAdoption(activeQueuer);
+  await waitForSnapshotIdentity(activeQueuer);
   const sec = String(section || "").trim().toLowerCase();
   const effectiveTarget = targetNode || activeQueuer;
   if (!snapshotWriteAllowed(activeQueuer, sec, effectiveTarget)) return false;
   const id = resolveWorkflowIdentity(activeQueuer, { createIfMissing: true });
-  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer)) return false;
+  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer) || identityWriteBlocked(activeQueuer.graph)) return false;
   // The target node's current UID wins over a pre-adoption key.
   const uid = readNodeUid(effectiveTarget, sec) || normalizeSectionStateKey(sec, nodeKey);
   if (!uid) return false;
@@ -1695,8 +2071,11 @@ export async function writeSnapshotSectionState(
       members: membersPayload(activeQueuer),
       state,
     });
-    if (!validateIdentityContext(activeQueuer.graph, context, activeQueuer)) return false;
+    // Record the response version first: the server already applied this
+    // write, so skipping it on a context change makes the next queued
+    // section write conflict with our own bump during a run.
     if (!handleWriteResult(id, result)) return false;
+    if (!validateIdentityContext(activeQueuer.graph, context, activeQueuer)) return false;
     // Meaningful content recreates the file on purpose, so the guard lifts.
     _deletedSnapshotGuard.clear(snapshotVersionKey(id));
     commitSnapshotPath(activeQueuer, id);
@@ -1768,10 +2147,10 @@ export async function clearSnapshotSectionState(
       : findActiveQueuerNode(queuerNode);
   if (!canQueuerWriteSnapshot(activeQueuer)) return false;
   if (isWorkflowGraphSwitching(activeQueuer)) return false;
-  await ensureSnapshotAdoption(activeQueuer);
+  await waitForSnapshotIdentity(activeQueuer);
   const sec = String(section || "").trim().toLowerCase();
   const id = resolveWorkflowIdentity(activeQueuer, { createIfMissing: false });
-  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer)) return false;
+  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer) || identityWriteBlocked(activeQueuer.graph)) return false;
   if (!clearAll && nodeKey) {
     // Clearing one member writes its empty section so the clear lands on disk.
     let uid = normalizeSectionStateKey(sec, nodeKey);
@@ -1871,3 +2250,100 @@ export async function loadNodeCheckpointState(node, sectionName, explicitUid = "
   };
 }
 
+// --- Exported Hub Facade ---
+
+export const checkpointHub = Object.freeze({
+  sections: HUB_SECTIONS,
+  events: HUB_EVENTS,
+  restoreModes: HUB_RESTORE_MODES,
+
+  dispatch: dispatchHubEvent,
+  dispatchToMembers,
+  unwrap: unwrapEnvelope,
+  subscribe: subscribeHubEvents,
+  promptClaims,
+  registerPromptClaim,
+  lookupPromptEntry,
+  promptBelongsToNode,
+  computeMembers,
+  isReloadSession: isPageReloadSession,
+  getRestoreMode: getWorkflowRestoreMode,
+  markExplicitResume: markExplicitCheckpointResume,
+  hasExplicitResume: hasExplicitCheckpointResume,
+  consumeExplicitResume: consumeExplicitCheckpointResume,
+  writeReloadState: writeReloadTransientState,
+  readReloadState: readReloadTransientState,
+  clearReloadState: clearReloadTransientState,
+  clearReloadStateByWorkflow,
+  captureSavedView: captureSavedWorkflowViewState,
+  restoreSavedView: restoreSavedWorkflowViewState,
+  clearSavedView: clearSavedWorkflowViewState,
+
+  isQueuerNode: isQueuerNodeInstance,
+  hasQueuerNode: hasActiveQueuerNode,
+  findQueuerNode: findActiveQueuerNode,
+  enforceSingleQueuer: enforceSingleQueuerConstraint,
+  canQueuerWrite: canQueuerWriteSnapshot,
+  canReadSnapshot: canReadSnapshotForNode,
+  canCoordinate: canCoordinateSnapshot,
+  hasImageSeqNodes: hasImageSeqWorkflowNodes,
+
+  inspectWorkflow: inspectSavedWorkflowInfo,
+  resolveWorkflow: resolveWorkflowIdentity,
+  resolveSaverWorkflowMeta: resolveWorkflowMetaForSaver,
+  clearUnsavedWorkflow: clearUnsavedWorkflowIdentity,
+  ensureNodeUid: ensureNodeInstanceUid,
+  ensureCanonicalNodeUid: ensureNodeUid,
+  readNodeUid,
+  readWorkflowUid,
+  reconcileGraph: reconcileGraphIdentity,
+  scheduleReconcile: scheduleGraphIdentityReconcile,
+  captureContext: captureIdentityContext,
+  validateContext: validateIdentityContext,
+  ensureQueuerId,
+  clearNodeIdentity: clearNodeIdentityMetadata,
+  computeNameCode: computeWorkflowNameCode,
+  buildBoundFileName: buildBoundSnapshotFileName,
+  formatFileName: formatSnapshotFileName,
+  formatFilePath: formatSnapshotRelativePath,
+  getScopeName: getWorkflowScopeName,
+  normalizeKey: normalizeSectionStateKey,
+  buildNodeKey: buildNodeStateKey,
+
+  normalizeSection: normalizeSectionPayload,
+  requestStore: requestCheckpointStore,
+  loadCheckpoint: loadCheckpointSnapshot,
+  loadNodeCheckpoint: loadNodeCheckpointState,
+  saveCheckpoint: saveCheckpointSnapshot,
+  clearCheckpoint: clearCheckpointSnapshot,
+  deleteSnapshotFile: deleteWorkflowSnapshotFile,
+  clearViewerCache: clearViewerCacheEndpoint,
+  clearLoaderUploadScope: clearLoaderUploadScopeEndpoint,
+  notifyUploadCleanupFailure,
+  clearAllViewerCache: clearAllViewerCacheEndpoint,
+  getViewerCacheStats,
+  syncViewerCacheRefs,
+  fetchFullSnapshot: fetchFullSnapshotDocument,
+  ensureAdoption: ensureSnapshotAdoption,
+  waitIdentity: waitForSnapshotIdentity,
+  ensureDestructiveSettled: ensureDestructiveIdentitySettled,
+  validateDestructiveGate,
+
+  readSection: readSnapshotSectionState,
+  writeSection: writeSnapshotSectionState,
+  readLoaderSection: readLoaderSectionState,
+  writeLoaderSection: writeLoaderSectionState,
+  readQueuerSection: readQueuerSectionState,
+  writeQueuerSection: writeQueuerSectionState,
+  readTimerSection: readTimerSectionState,
+  writeTimerSection: writeTimerSectionState,
+  readViewerSection: readViewerSectionState,
+  writeViewerSection: writeViewerSectionState,
+  readSaverSection: readSaverSectionState,
+  writeSaverSection: writeSaverSectionState,
+
+  clearSection: clearSnapshotSectionState,
+  clearNodeKeys: clearNodeSnapshotKeys,
+  cleanupRemovedNode: cleanupRemovedNodeSnapshot,
+  extractSection: extractNodeSectionFromCheckpoint,
+});

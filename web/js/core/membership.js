@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/membership.js
 // Pure topology membership: connected nodes are Queuer members, others are generic.
 // @layer core
-// @version v1.0.2.20261218.12 | @date 2026-12-18 | Topology slot lookup and mutual-exclusion grey state
+// @version v1.0.3.20261220.8 | @date 2026-12-20 | Loader membership follows passthrough chains into Queuer slots
 
 import { nodeRole, readNodeUid, readWorkflowUid } from "./identity.js";
 
@@ -53,9 +54,13 @@ function linkTargetId(link) {
 
 function slotLinks(slot) {
   if (!slot) return [];
-  const raw = slot.links ?? slot.link;
-  if (raw == null) return [];
-  return (Array.isArray(raw) ? raw : [raw]).filter((v) => v != null);
+  // Host slots may carry both shapes at once (an empty links array beside
+  // the singular input link); union them so a wired slot never reads empty.
+  const raw = [
+    ...(Array.isArray(slot.links) ? slot.links : slot.links != null ? [slot.links] : []),
+    ...(slot.link != null ? [slot.link] : []),
+  ];
+  return [...new Set(raw.filter((v) => v != null))];
 }
 
 function isDisposed(node) {
@@ -67,8 +72,20 @@ function isReroute(node) {
   return /reroute/i.test(cls);
 }
 
-// Resolve the node feeding one input slot, following reroutes only.
-function upstreamThroughReroutes(graph, node, inputName) {
+// A passthrough node forwards its passthrough input unchanged, so a Loader
+// wired through one (e.g. Universal Timer) still feeds the Queuer slot.
+function passthroughInputName(node, link) {
+  const outSlot = (node?.outputs || [])[linkOriginSlot(link)];
+  if (String(outSlot?.name || "").toUpperCase() !== "PASSTHROUGH") return "";
+  const input = (node.inputs || []).find(
+    (s) => String(s?.name || "").toLowerCase() === "passthrough",
+  );
+  return input?.name || "";
+}
+
+// Resolve the node feeding one input slot, following reroutes and
+// passthrough chains.
+export function upstreamThroughReroutes(graph, node, inputName) {
   const seen = new Set();
   let current = node;
   let slotName = inputName;
@@ -81,7 +98,13 @@ function upstreamThroughReroutes(graph, node, inputName) {
     if (!link) return null;
     const origin = nodeById(graph, linkOriginId(link));
     if (!origin || origin.graph && origin.graph !== graph) return null;
-    if (!isReroute(origin)) return { node: origin, link };
+    if (!isReroute(origin)) {
+      const passInput = passthroughInputName(origin, link);
+      if (!passInput) return { node: origin, link };
+      current = origin;
+      slotName = passInput;
+      continue;
+    }
     current = origin;
     slotName = (origin.inputs || [])[0]?.name;
     if (!slotName) return null;
@@ -203,7 +226,22 @@ export function findQueuerNode(graph) {
 export function membersForNode(node) {
   const graph = node?.graph || null;
   if (!graph) return emptyMembers(null, null);
-  return computeMembers(graph, findQueuerNode(graph));
+  // Membership is relative to the Queuer a node is wired to, matching
+  // dispatchToMembers; the first Queuer in the graph is not authoritative
+  // when another Queuer drives this node.
+  const queuers = graphNodes(graph).filter(
+    (n) => n && !isDisposed(n) && !n._iseqRejectedDuplicate && nodeRole(n) === "queuer",
+  );
+  let fallback = null;
+  for (const queuer of queuers) {
+    const members = computeMembers(graph, queuer);
+    if (!fallback) fallback = members;
+    const uid = readNodeUid(node);
+    if (uid && members.memberNodeUids.has(uid) && members.byUid.get(uid)?.node === node) {
+      return members;
+    }
+  }
+  return fallback || emptyMembers(graph, null);
 }
 
 export function isMemberNode(node, members = null) {

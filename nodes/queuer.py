@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # nodes/queuer.py
 # Multi-slot sequence and image queue controller node for ImageSequencer.
 # @layer backend
-# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 slot wrap, max_total cap, missing-file errors, no backend delay sleep
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Cursor index stays separate from completed progress
 
 from __future__ import annotations
 

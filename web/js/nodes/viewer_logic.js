@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/viewer_logic.js
 // Engine and controller layer for ImageSeqViewer: playlist, A/B compare, member restore.
 // @layer engine+controller
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused register alias; Reset deletes empty snapshot and empty writes stay deleted
+// @version v1.0.3.20261220.5 | @date 2026-12-20 | Buffered executed replay after workflow switch
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -17,12 +18,15 @@ import {
   consumeExplicitCheckpointResume,
   extractNodeSectionFromCheckpoint,
   promptBelongsToNode,
+  promptClaims,
   unwrapEnvelope,
   findActiveQueuerNode,
   getViewerCacheStats,
   getWorkflowRestoreMode,
   loadNodeCheckpointState,
+  markExecutedConsumed,
   readReloadTransientState,
+  takeBufferedExecuted,
   readViewerSectionState,
   restoreSavedWorkflowViewState,
   scheduleGraphIdentityReconcile,
@@ -32,8 +36,12 @@ import {
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { isMemberNode } from "../core/membership.js";
-import { promptIdFromEvent } from "../core/envelope.js";
-import { imageUrl, probeUrlBytes, thumbUrl } from "../core/api.js";
+import {
+  lookupPromptEntryFast,
+  promptEntryBelongsToNode,
+  promptIdFromEvent,
+} from "../core/envelope.js";
+import { comfyGetJson, imageUrl, probeUrlBytes, thumbUrl } from "../core/api.js";
 import { setupViewerUI } from "./viewer_ui.js";
 import {
   hasBothABInputsConnected,
@@ -378,12 +386,13 @@ export class ViewerPlaylistEngine {
       displayFilename: restoredNameA,
       comparePath: sourceKeyB,
       compareDisplayFilename: restoredNameB,
-      width: rawItem.width ?? null,
-      height: rawItem.height ?? null,
-      compareWidth: rawItem.compareWidth ?? rawItem.compare_width ?? null,
-      compareHeight: rawItem.compareHeight ?? rawItem.compare_height ?? null,
-      sizeBytes: rawItem.sizeBytes ?? rawItem.size_bytes ?? null,
-      compareSizeBytes: rawItem.compareSizeBytes ?? rawItem.compare_size_bytes ?? null,
+      width: rawItem.orig_width ?? rawItem.origWidth ?? rawItem.width ?? null,
+      height: rawItem.orig_height ?? rawItem.origHeight ?? rawItem.height ?? null,
+      compareWidth: rawItem.compare_orig_width ?? rawItem.compareWidth ?? rawItem.compare_width ?? null,
+      compareHeight: rawItem.compare_orig_height ?? rawItem.compareHeight ?? rawItem.compare_height ?? null,
+      // Cached frames stored display-copy bytes; only source frames keep a size.
+      sizeBytes: aSource ? rawItem.sizeBytes ?? rawItem.size_bytes ?? null : null,
+      compareSizeBytes: bSource ? rawItem.compareSizeBytes ?? rawItem.compare_size_bytes ?? null : null,
       flag: FLAG_CYCLE.includes(rawItem.flag) ? rawItem.flag : "none",
       aCache: evicted ? null : aCache,
       aCacheRel: evicted ? null : aCacheRel || null,
@@ -965,8 +974,10 @@ export class ViewerPlaylistEngine {
         height: entryNum(a, ["orig_height", "height"]),
         compareWidth: entryNum(b, ["orig_width", "width"]),
         compareHeight: entryNum(b, ["orig_height", "height"]),
-        sizeBytes: entryNum(a, ["size_bytes", "sizeBytes"]),
-        compareSizeBytes: entryNum(b, ["size_bytes", "sizeBytes"]),
+        sizeBytes: entryNum(a, ["orig_size_bytes"]) ??
+          (a?.source_path || a?.type === "source" ? entryNum(a, ["size_bytes", "sizeBytes"]) : null),
+        compareSizeBytes: entryNum(b, ["orig_size_bytes"]) ??
+          (b?.source_path || b?.type === "source" ? entryNum(b, ["size_bytes", "sizeBytes"]) : null),
         displayFilename: a?.display_name || a?.source_filename || "",
         compareDisplayFilename: b?.display_name || b?.source_filename || "",
       });
@@ -1033,12 +1044,23 @@ export class ViewerPlaylistEngine {
     meta.compareHeight =
       pickNum(message.image_b_height ?? message.compare_height) ??
       pickNum(compareObj?.orig_height);
-    meta.sizeBytes = pickNum(
-      message.image_a_size_bytes ?? message.size_bytes ?? message.file_size ?? message.size,
-    );
-    meta.compareSizeBytes = pickNum(
-      message.image_b_size_bytes ?? message.compare_size_bytes ?? message.image_b_file_size,
-    );
+    // Scalar sizes are source sizes only; a cached preview has no file size.
+    meta.sizeBytes = previewObj
+      ? pickNum(previewObj.orig_size_bytes) ??
+        (previewObj.source_path || previewObj.type === "source"
+          ? pickNum(message.image_a_size_bytes ?? message.size_bytes)
+          : null)
+      : pickNum(
+          message.image_a_size_bytes ?? message.size_bytes ?? message.file_size ?? message.size,
+        );
+    meta.compareSizeBytes = compareObj
+      ? pickNum(compareObj.orig_size_bytes) ??
+        (compareObj.source_path || compareObj.type === "source"
+          ? pickNum(message.image_b_size_bytes ?? message.compare_size_bytes)
+          : null)
+      : pickNum(
+          message.image_b_size_bytes ?? message.compare_size_bytes ?? message.image_b_file_size,
+        );
     meta.comparePath = this.extractPathB(message);
 
     const directDir = pickStr(
@@ -1767,14 +1789,15 @@ export function registerViewerLogic(nodeType) {
       const target = node._viewerState?.images?.[idx];
       if (!target) return;
 
-      const probeA = target.url || target.fallbackUrl || target.thumbUrl;
+      // Only a source file has a real size; display copies are never probed.
+      const probeA = target.aSource ? target.url || target.fallbackUrl : "";
       const needsA =
         probeA &&
         !(typeof target.sizeBytes === "number" && target.sizeBytes > 0) &&
         !probedUrls.has(probeA);
       if (needsA) probedUrls.add(probeA);
 
-      const probeB = target.compareUrl || target.compareFallbackUrl || target.compareThumbUrl;
+      const probeB = target.bSource ? target.compareUrl || target.compareFallbackUrl : "";
       const needsB =
         probeB &&
         !(typeof target.compareSizeBytes === "number" && target.compareSizeBytes > 0) &&
@@ -1930,15 +1953,16 @@ export function registerViewerLogic(nodeType) {
       const existing = node._viewerState?.images?.[idx];
       if (!existing) return;
 
+      // Loaded pixels are the display copy; they only fill unknown dimensions.
       const meta =
         side === "B"
           ? {
-              compareWidth: width > 0 ? width : existing.compareWidth ?? null,
-              compareHeight: height > 0 ? height : existing.compareHeight ?? null,
+              compareWidth: existing.compareWidth ?? (width > 0 ? width : null),
+              compareHeight: existing.compareHeight ?? (height > 0 ? height : null),
             }
           : {
-              width: width > 0 ? width : existing.width ?? null,
-              height: height > 0 ? height : existing.height ?? null,
+              width: existing.width ?? (width > 0 ? width : null),
+              height: existing.height ?? (height > 0 ? height : null),
             };
 
       const updated = viewerEngine.applyImageMeta({
@@ -2303,8 +2327,8 @@ export function registerViewerLogic(nodeType) {
           height: frame.height ?? meta.height ?? null,
           compareWidth: frame.compareWidth ?? meta.compareWidth ?? null,
           compareHeight: frame.compareHeight ?? meta.compareHeight ?? null,
-          sizeBytes: frame.sizeBytes ?? meta.sizeBytes ?? null,
-          compareSizeBytes: frame.compareSizeBytes ?? meta.compareSizeBytes ?? null,
+          sizeBytes: frame.sizeBytes ?? (frame.aSource ? meta.sizeBytes : null) ?? null,
+          compareSizeBytes: frame.compareSizeBytes ?? (frame.bSource ? meta.compareSizeBytes : null) ?? null,
           comparePath: frame.pathB || "",
           aCache: frame.aCache || null,
           aCacheRel: frame.aCacheRel || null,
@@ -2744,11 +2768,36 @@ export function registerViewerLogic(nodeType) {
         if (String(detail.node) !== String(node.id)) return;
         const promptId = promptIdFromEvent(e);
         const owned = promptId
-          ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqViewer" })
+          ? promptClaims.claimOf(promptId)
+            ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqViewer" })
+            : promptEntryBelongsToNode(
+                await lookupPromptEntryFast(promptId, comfyGetJson),
+                node,
+                { classType: "ImageSeqViewer" },
+              )
           : app?.graph === node.graph;
         if (!owned || node._iseqViewerDisposed) return;
         if (detail.output && typeof node._iseqApplyExecuted === "function") {
           node._iseqApplyExecuted(detail.output, promptId || "");
+          if (promptId) markExecutedConsumed(promptId, node.id);
+        }
+      };
+
+      // Frames executed while this workflow was switched away are buffered
+      // by the hub; replay them when the Queuer commits that prompt.
+      const onPromptClaimed = (e) => {
+        const detail = unwrapEnvelope(e, node);
+        if (!detail || node._iseqViewerDisposed || detail.phase !== "finished") return;
+        const promptId = String(detail.promptId || "");
+        if (!promptId) return;
+        const entries = takeBufferedExecuted({
+          promptId,
+          nodeId: node.id,
+          nodeUid: readNodeUid(node, "viewer"),
+          workflowUid: readWorkflowUid(node.graph),
+        });
+        for (const entry of entries) {
+          node._iseqApplyExecuted?.(entry.output, promptId);
         }
       };
 
@@ -2768,6 +2817,7 @@ export function registerViewerLogic(nodeType) {
       eventBus.addEventListener(HUB_EVENTS.CHECKPOINT_RESUME, onCheckpointResume);
       eventBus.addEventListener(HUB_EVENTS.RESTORE_SNAPSHOT_STATE, onCheckpointResume);
       eventBus.addEventListener(HUB_EVENTS.CHECKPOINT_CLEAR, onCheckpointClear);
+      eventBus.addEventListener(HUB_EVENTS.PROMPT_CLAIMED, onPromptClaimed);
       eventBus.addEventListener("executed", onGlobalExecuted);
 
       node._iseqViewerCleanup = () => {
@@ -2787,6 +2837,7 @@ export function registerViewerLogic(nodeType) {
         eventBus.removeEventListener(HUB_EVENTS.CHECKPOINT_RESUME, onCheckpointResume);
         eventBus.removeEventListener(HUB_EVENTS.RESTORE_SNAPSHOT_STATE, onCheckpointResume);
         eventBus.removeEventListener(HUB_EVENTS.CHECKPOINT_CLEAR, onCheckpointClear);
+        eventBus.removeEventListener(HUB_EVENTS.PROMPT_CLAIMED, onPromptClaimed);
         eventBus.removeEventListener("executed", onGlobalExecuted);
       };
     }
@@ -2892,3 +2943,4 @@ export function registerViewerLogic(nodeType) {
   };
 }
 
+export const registerViewer = registerViewerLogic;

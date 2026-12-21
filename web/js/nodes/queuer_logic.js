@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused register alias; Member slot sync, greyed pair slots refuse links, pipe separators
+// @version v1.0.3.20261220.8 | @date 2026-12-20 | Reset resyncs slot counts authoritatively through passthrough chains
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -21,6 +22,8 @@ import {
   clearViewerCacheEndpoint,
   deleteWorkflowSnapshotFile,
   dispatchToMembers,
+  ensureDestructiveIdentitySettled,
+  validateDestructiveGate,
   generateCompactUid,
   lookupPromptEntry,
   promptClaims,
@@ -52,12 +55,15 @@ import {
   checkpointLoaderEntry,
   decideResetSnapshotAction,
   gradedMatch,
+  directoryInUploadScope,
   loaderPresence,
   loaderSectionHasSequence,
   normalizeLoaderSection,
   planCheckpointLoaderRestore,
   planResetUploadCleanup,
+  queuerProgressIsNonEmpty,
   queuerRestorePlan,
+  queuerRestoreWouldRegress,
   resumeStartIndex,
 } from "../core/snapshot.js";
 import {
@@ -66,16 +72,24 @@ import {
   describeMembers,
   queuerSlotDisabledState,
   staleQueuerSlotToDisconnect,
+  upstreamThroughReroutes,
 } from "../core/membership.js";
 import {
   extractPromptId,
+  planRunSessionAdoption,
   promptContainsNode,
   promptIdFromEvent,
   promptNodeInput,
   promptWorkflowUid,
+  queuerRunSessionKey,
+  queuerRunSessions,
 } from "../core/envelope.js";
 import { setupQueuerUI } from "./queuer_ui.js";
-import { formatQueuerTotalText } from "./queuer_total.js";
+import {
+  formatQueuerSlotSummary,
+  formatQueuerTotalText,
+  preserveUnresolvedSlotCounts,
+} from "./queuer_total.js";
 
 const STEP_DELAY_MS = 150;
 const SAVE_FLASH_MS = 800;
@@ -90,13 +104,21 @@ function markGraphSwitching(graph, durationMs = 2500) {
   const g = graph || null;
   if (!g) return;
   g._iseqSwitchingWorkflow = true;
-  if (g._iseqSwitchTimer) {
-    clearTimeout(g._iseqSwitchTimer);
-  }
-  g._iseqSwitchTimer = setTimeout(() => {
+  if (g._iseqSwitchTimer) clearTimeout(g._iseqSwitchTimer);
+  const startedAt = Date.now();
+  const releaseWhenSettled = () => {
+    // The guard follows restore settlement, not a fixed switch duration.
+    const pending = (Array.isArray(g._nodes) ? g._nodes : []).some(
+      (n) => n && !n._iseqDisposed && n._iseqRestoreSettled === false,
+    );
+    if (pending && Date.now() - startedAt < 60000) {
+      g._iseqSwitchTimer = setTimeout(releaseWhenSettled, 500);
+      return;
+    }
     g._iseqSwitchingWorkflow = false;
     g._iseqSwitchTimer = null;
-  }, durationMs);
+  };
+  g._iseqSwitchTimer = setTimeout(releaseWhenSettled, durationMs);
 }
 
 function hookGraphClearForSwitchGuard(graph) {
@@ -367,7 +389,17 @@ export class QueueSequenceLogic {
     return { valid: true, level: worst.level, needsConfirm: false, reason: "" };
   }
 
-  computeDisplayStep({ index, completedCount, total, isFinished }) {
+  computeDisplayStep({
+    index,
+    completedCount,
+    total,
+    isFinished,
+    mode = MODE.IDLE,
+    hold = false,
+    manualStepped = false,
+    checkpointLoaded = false,
+    promptInFlight = false,
+  }) {
     const safeTotal = Math.max(0, Math.floor(Number(total) || 0));
     if (safeTotal <= 0) return 0;
     const safeIdx = this.clampIndex(index, safeTotal, { allowZero: true });
@@ -375,33 +407,40 @@ export class QueueSequenceLogic {
       0,
       Math.min(safeTotal, Math.floor(Number(completedCount) || 0)),
     );
-
-    if (isFinished && safeCompleted >= safeTotal) {
-      return safeTotal;
-    }
-    return safeIdx > 0 ? Math.max(1, Math.min(safeTotal, safeIdx)) : 0;
-  }
-
-  computeProgressStep({ mode, index, completedCount, total, isFinished }) {
-    const safeTotal = Math.max(0, Math.floor(Number(total) || 0));
-    if (safeTotal <= 0) return 0;
-    const safeIdx = this.clampIndex(index, safeTotal, { allowZero: true });
-    const safeCompleted = Math.max(
-      0,
-      Math.min(safeTotal, Math.floor(Number(completedCount) || 0)),
-    );
-    if (isFinished && safeCompleted >= safeTotal) {
-      return safeTotal;
-    }
-    if (
+    if (isFinished && safeCompleted >= safeTotal) return safeTotal;
+    // Cursor and completed are separate facts; idle progress is completed only.
+    const cursorVisible =
       mode === MODE.AUTO_RUNNING ||
       mode === MODE.STOPPING ||
-      safeCompleted > 0 ||
-      safeIdx > 0
-    ) {
-      return Math.max(1, Math.min(safeTotal, Math.max(safeCompleted, safeIdx)));
-    }
-    return 0;
+      promptInFlight ||
+      hold ||
+      manualStepped ||
+      checkpointLoaded;
+    return cursorVisible ? Math.max(safeCompleted, safeIdx) : safeCompleted;
+  }
+
+  computeProgressStep({
+    mode,
+    index,
+    completedCount,
+    total,
+    isFinished,
+    hold = false,
+    manualStepped = false,
+    checkpointLoaded = false,
+    promptInFlight = false,
+  }) {
+    return this.computeDisplayStep({
+      index,
+      completedCount,
+      total,
+      isFinished,
+      mode,
+      hold,
+      manualStepped,
+      checkpointLoaded,
+      promptInFlight,
+    });
   }
 
   buildViewModel({
@@ -426,6 +465,7 @@ export class QueueSequenceLogic {
     manualStepped = false,
     blockedDuplicate = false,
     truncated = false,
+    restoring = false,
   }) {
     if (blockedDuplicate) {
       return {
@@ -455,7 +495,7 @@ export class QueueSequenceLogic {
         totalCapped: false,
         rescanDisabled: true,
         resetDisabled: true,
-        summaryText: "• Slot: i1/s1=0 | i2/s2=0 | i3/s3=0 -> Total: 0 (auto)\n• Index: 0",
+        summaryText: `• ${formatQueuerSlotSummary()}\n• Index: 0`,
       };
     }
 
@@ -473,34 +513,18 @@ export class QueueSequenceLogic {
     const isSequenceDone =
       safeTotal > 0 && (Boolean(isFinished) || safeCompleted >= safeTotal);
 
-    const progressStep = this.computeProgressStep({
+    const displayArgs = {
       mode: activeMode,
-      index: safeIdx,
+      index: isHeld ? heldIndex : safeIdx,
       completedCount: safeCompleted,
       total: safeTotal,
       isFinished: isSequenceDone,
-    });
-
-    const hasStepData =
-      safeTotal > 0 &&
-      !mismatchMessage &&
-      (activeMode === MODE.AUTO_RUNNING ||
-        activeMode === MODE.STOPPING ||
-        isHeld ||
-        safeCompleted > 0 ||
-        Boolean(checkpointLoaded) ||
-        isSequenceDone ||
-        Boolean(filename) ||
-        safeIdx > 0);
-
-    const currentStep = hasStepData
-      ? this.computeDisplayStep({
-          index: safeIdx,
-          completedCount: safeCompleted,
-          total: safeTotal,
-          isFinished: isSequenceDone,
-        })
-      : 0;
+      hold: isHeld,
+      manualStepped: Boolean(manualStepped),
+      checkpointLoaded: Boolean(checkpointLoaded),
+      promptInFlight: Boolean(promptInFlight),
+    };
+    const currentStep = mismatchMessage ? 0 : this.computeDisplayStep(displayArgs);
 
     const progressPct = safeTotal > 0 ? (currentStep / safeTotal) * 100 : 0;
 
@@ -516,16 +540,18 @@ export class QueueSequenceLogic {
 
     const longestForLabel = this.longestSlot(slotCounts);
     const capForLabel = Math.max(0, Math.floor(Number(maxTotalLimit) || 0));
-    const labelParts = [
+    const labelParts = restoring
+      ? ["Restoring..."]
+      : [
       truncated === true ||
       (capForLabel > 0 && longestForLabel > capForLabel && safeTotal === capForLabel)
         ? `[ ${currentStep} / ${safeTotal} max ]`
         : `[ ${currentStep} / ${safeTotal} ]`,
-    ];
-    if (saveJustSaved) {
+        ];
+    if (saveJustSaved && !restoring) {
       labelParts.push("Saved");
     }
-    if (filename && !mismatchMessage && safeTotal > 0) {
+    if (filename && !mismatchMessage && safeTotal > 0 && currentStep > 0 && !restoring) {
       labelParts.push(filename);
     }
 
@@ -544,12 +570,12 @@ export class QueueSequenceLogic {
     const cap = Math.max(0, Math.floor(Number(maxTotalLimit) || 0));
     const totalCapped =
       truncated === true || (cap > 0 && longest > cap && safeTotal === cap);
-    const totalText = formatQueuerTotalText({
-      total: safeTotal,
-      connected: Boolean(maxTotalConnected),
-    });
     const summaryText = [
-      `• Slot: i1/s1=${c1} | i2/s2=${c2} | i3/s3=${c3} -> ${totalText}`,
+      `• ${formatQueuerSlotSummary({
+        slotCounts: [c1, c2, c3],
+        total: safeTotal,
+        connected: Boolean(maxTotalConnected),
+      })}`,
       `• Index: ${safeIdx}${isHeld ? ` (held)` : ""}`,
     ].join("\n");
 
@@ -586,17 +612,20 @@ export class QueueSequenceLogic {
       ckptAction: hasSavedCheckpoint ? "restore" : "save",
       ckptIcon: hasSavedCheckpoint ? "🚩" : "💾",
       ckptTitle,
-      ckptDisabled: hasSavedCheckpoint
-        ? isRunning || isStopping || isHeld || Boolean(promptInFlight)
-        : !saveGate.ok,
+      ckptDisabled: restoring
+        ? true
+        : hasSavedCheckpoint
+          ? isRunning || isStopping || isHeld || Boolean(promptInFlight)
+          : !saveGate.ok,
       saveJustSaved: Boolean(saveJustSaved),
       checkpointMismatch: Boolean(mismatchMessage),
       mismatchMessage: mismatchMessage || "",
       queueBtnLabel: isRunning ? "Stop" : isStopping ? "Stopping..." : "Queue all",
-      queueBtnDisabled: isStopping || isHeld || (!isRunning && safeTotal <= 0),
+      queueBtnDisabled: restoring || isStopping || isHeld || (!isRunning && safeTotal <= 0),
       prevDisabled:
-        isRunning || isStopping || Boolean(promptInFlight) || safeTotal <= 0 || safeIdx <= 1,
+        restoring || isRunning || isStopping || Boolean(promptInFlight) || safeTotal <= 0 || safeIdx <= 1,
       nextDisabled:
+        restoring ||
         isRunning ||
         isStopping ||
         Boolean(promptInFlight) ||
@@ -605,9 +634,10 @@ export class QueueSequenceLogic {
         safeIdx >= safeTotal,
       holdLabel,
       holdActive: isHeld,
-      holdDisabled,
-      rescanDisabled: isBusy,
-      resetDisabled: isStopping || Boolean(promptInFlight),
+      holdDisabled: restoring || holdDisabled,
+      rescanDisabled: restoring || isBusy,
+      resetDisabled: restoring || isStopping || Boolean(promptInFlight),
+      restoring: Boolean(restoring),
       summaryText,
     };
   }
@@ -617,17 +647,10 @@ const queueLogic = new QueueSequenceLogic();
 
 function getOriginNodeFromInput(queuerNode, inputName) {
   const graph = queuerNode?.graph || null;
-  const inputs = Array.isArray(queuerNode?.inputs) ? queuerNode.inputs : [];
-  const slot = inputs.find((i) => i && i.name === inputName);
-  if (!slot || slot.link == null || !graph) return null;
-  const link =
-    typeof graph.links?.get === "function"
-      ? graph.links.get(slot.link)
-      : graph.links?.[slot.link];
-  if (!link || link.origin_id == null) return null;
-  return typeof graph.getNodeById === "function"
-    ? graph.getNodeById(link.origin_id)
-    : (graph._nodes || []).find((n) => n && n.id === link.origin_id) || null;
+  if (!graph) return null;
+  // Follow reroutes and passthrough chains so a Loader wired through a
+  // timer passthrough still resolves as the slot source.
+  return upstreamThroughReroutes(graph, queuerNode, inputName)?.node || null;
 }
 
 function isOwnSeqLoader(node) {
@@ -745,9 +768,23 @@ function inspectLoaderKeepSnapshotState(queuerNode) {
       typeof loader.getSequenceSnapshot === "function"
         ? loader.getSequenceSnapshot()
         : null;
+    const directoryWidget = (loader.widgets || []).find((w) => w?.name === "directory");
+    const directory = String(directoryWidget?.value || snap?.directory || ckptState?.directory || "");
+    const workflowUid = readWorkflowUid(queuerNode.graph);
+    const loaderUid = readNodeUid(loader, "loader");
+    const checkpointLoaders = queuerNode._iseqCheckpoint?.members?.loaders || [];
     return loaderPresence({
       checkpointState: ckptState,
       snapshot: snap,
+      directory,
+      uploadedCount: Array.isArray(loader._iseqUploadedFiles)
+        ? loader._iseqUploadedFiles.length
+        : 0,
+      inUploadScope: directoryInUploadScope(directory, workflowUid, loaderUid),
+      checkpointReferenced: checkpointLoaders.some(
+        (entry) => String(entry?.node_uid || entry?.nodeUid || entry || "") === loaderUid,
+      ),
+      restoreSettled: loader._iseqRestoreSettled !== false,
       clearedPermanently: Boolean(
         loader._iseqClearedPermanently || loader._iseqLoaderState?.isClearedPermanently,
       ),
@@ -774,16 +811,15 @@ function inspectLoaderKeepSnapshotState(queuerNode) {
 
 // The saved member Loader section is checked before deletion in case restore has not hydrated it.
 async function decideResetSnapshot(queuerNode, loaderCheck) {
-  if (loaderCheck.hasSequenceOrPending || loaderCheck.loaderNodes.length === 0) {
+  if (loaderCheck.hasSequenceOrPending) {
     return { ...decideResetSnapshotAction(loaderCheck.presences), presences: loaderCheck.presences };
   }
-  const doc = await fetchFullSnapshotDocument(queuerNode).catch(() => null);
+  const doc = await fetchFullSnapshotDocument(queuerNode, "", { force: true }).catch(() => null);
   // An unreadable snapshot fails closed; only a proven empty section may be deleted.
   if (!doc) {
-    const presences = loaderCheck.presences.map((presence) => ({
-      ...presence,
-      sectionHasSequence: true,
-    }));
+    const presences = loaderCheck.presences.length
+      ? loaderCheck.presences.map((presence) => ({ ...presence, sectionHasSequence: true }))
+      : [{ loaded: false, pending: false, sectionHasSequence: true }];
     return { ...decideResetSnapshotAction(presences), presences };
   }
   const loaderSections = doc.sections?.[HUB_SECTIONS.LOADER] || {};
@@ -793,6 +829,14 @@ async function decideResetSnapshot(queuerNode, loaderCheck) {
       loaderSections[readNodeUid(loader, "loader")],
     ),
   }));
+  // A disconnected Loader section with a sequence is not proven empty either.
+  const memberUids = new Set(loaderCheck.loaderNodes.map((l) => readNodeUid(l, "loader")));
+  const orphanHasSequence = Object.entries(loaderSections).some(
+    ([uid, section]) => !memberUids.has(uid) && loaderSectionHasSequence(section),
+  );
+  if (orphanHasSequence) {
+    presences.push({ loaded: false, pending: false, sectionHasSequence: true });
+  }
   return { ...decideResetSnapshotAction(presences), presences };
 }
 
@@ -1263,6 +1307,8 @@ export function registerQueuerLogic(nodeType) {
     node._iseqHoldPromptId = "";
     node._iseqManualPromptId = "";
     node._iseqRecentExecEvents = [];
+    node._iseqRunSessionKey = "";
+    node._iseqParkedDispatchTimer = null;
 
     if (node._iseqRejectedDuplicate) {
       notifySingleQueuerBlocked();
@@ -1286,6 +1332,49 @@ export function registerQueuerLogic(nodeType) {
 
     const getWidget = (name) =>
       Array.isArray(node.widgets) ? node.widgets.find((w) => w && w.name === name) : null;
+
+    // The live run also lives in the module-level session registry, so a
+    // workflow switch that destroys this node cannot stall Queue All: the
+    // recreated Queuer adopts the session and keeps dispatching.
+    const runSessionKey = () =>
+      node._iseqRunSessionKey ||
+      queuerRunSessionKey(readWorkflowUid(node.graph), readNodeUid(node, "queuer"));
+    const sessionPatch = (patch = {}) => ({
+      mode: node._iseqMode,
+      total: node._iseqTotal,
+      slotCounts: [...node._iseqSlotCounts],
+      index: node._getIndex(),
+      completed: node._iseqCompletedCount,
+      checkpoint: node._iseqCheckpoint,
+      snapshotMarkerStep: node._iseqSnapshotMarkerStep,
+      ...patch,
+    });
+    const syncRunSession = (patch = {}) => {
+      const key = runSessionKey();
+      if (!key) return null;
+      node._iseqRunSessionKey = key;
+      return queuerRunSessions.update(key, sessionPatch(patch));
+    };
+    const beginRunSession = () => {
+      const workflowUid = readWorkflowUid(node.graph);
+      const queuerUid = readNodeUid(node, "queuer");
+      const key = queuerRunSessionKey(workflowUid, queuerUid);
+      if (!key) return null;
+      node._iseqRunSessionKey = key;
+      return queuerRunSessions.begin({
+        workflowUid,
+        queuerUid,
+        runId: node._iseqRunId,
+        ...sessionPatch(),
+      });
+    };
+    const endRunSession = () => {
+      const key = runSessionKey();
+      if (key) queuerRunSessions.end(key);
+    };
+    // app.queuePrompt queues the active graph only; dispatching while this
+    // workflow is switched away would queue the wrong workflow.
+    const isGraphActive = () => !app?.graph || !node.graph || app.graph === node.graph;
 
     const syncUniformDependents = () => {
       const uniformW = getWidget("uniform_max_side");
@@ -1459,6 +1548,7 @@ export function registerQueuerLogic(nodeType) {
           blockedDuplicate: Boolean(node._iseqRejectedDuplicate),
         interrupted: Boolean(node._iseqInterrupted),
         manualStepped: Boolean(node._iseqManualStepped),
+        restoring: !node._iseqRestoreSettled,
         }),
       );
       captureTransientAndSavedView();
@@ -1491,6 +1581,7 @@ export function registerQueuerLogic(nodeType) {
 
     const resetToFreshInitialState = () => {
       stopTimers();
+      endRunSession();
       node._iseqPromptInFlight = false;
       node._iseqSawExecuting = false;
       node._iseqMode = MODE.IDLE;
@@ -1512,12 +1603,13 @@ export function registerQueuerLogic(nodeType) {
 
     const applyRestoredSnapshotState = (ckpt, total, { loaded = true, keepArmEpoch = false } = {}) => {
       const safeTotal = total > 0 ? total : Math.max(1, Number(ckpt.total) || 1);
-      const restoredIdx = queueLogic.clampIndex(ckpt.index, safeTotal, { allowZero: false });
+      // A restored index of zero stays zero; it is not progress.
+      const restoredIdx = queueLogic.clampIndex(ckpt.index, safeTotal, { allowZero: true });
       const rawCompleted = Number(ckpt.completed_count ?? ckpt.completedCount ?? 0);
       const restoredCompleted = Math.max(0, Math.min(safeTotal, rawCompleted));
       const rawStep = Number(ckpt.snapshot_step ?? ckpt.snapshotStep ?? 0);
       const restoredStep = Math.max(
-        1,
+        0,
         Math.min(safeTotal, rawStep > 0 ? rawStep : restoredIdx),
       );
 
@@ -1546,7 +1638,7 @@ export function registerQueuerLogic(nodeType) {
           Math.max(0, Math.floor(Number(ckpt.slot_counts[i]) || 0)),
         );
       }
-      node._setIndex(restoredIdx, { allowZero: false });
+      node._setIndex(restoredIdx, { allowZero: true });
       node._iseqCompletedCount = restoredCompleted;
       const saverUid = ckpt.members?.savers?.[0] || "";
       const saverLast = (saverUid && ckpt.savers?.[saverUid]?.last_image?.filename) || "";
@@ -1741,6 +1833,7 @@ export function registerQueuerLogic(nodeType) {
       allowPendingReload = false,
       persistLoader = false,
       eventDetail = null,
+      authoritative = false,
     } = {}) => {
       if (node._iseqDisposed || node._iseqRejectedDuplicate) return null;
       // A sequence resync never rewrites the bounds of a live run.
@@ -1761,8 +1854,44 @@ export function registerQueuerLogic(nodeType) {
         return null;
       }
 
-      const slotCounts = slots.map((s) => s.count);
+      const readSlotCounts = slots.map((s) => s.count);
       const slotFiles = slots.map((s) => s.files);
+      // A restore, connection, or remount resync must not collapse the
+      // total under interrupted progress when a still-connected slot
+      // cannot be resolved right now (external passthrough source, a
+      // Loader still restoring). Sequence-changed and Rescan resyncs are
+      // authoritative and may drop a slot to zero.
+      const connectedSlots = [1, 2, 3].map((slot) =>
+        [`image_${slot}`, `sequence_${slot}`].some((name) => {
+          const input = (node.inputs || []).find((inp) => inp?.name === name);
+          return Boolean(
+            input &&
+              (input.link != null ||
+                (Array.isArray(input.links) && input.links.some((id) => id != null))),
+          );
+        }),
+      );
+      const hasProgress = queuerProgressIsNonEmpty({
+        completedCount: node._iseqCompletedCount,
+        index: node._getIndex(),
+        interrupted: node._iseqInterrupted,
+        isFinished: node._iseqIsFinished,
+        hold: node._iseqHold,
+        checkpoint: node._iseqCheckpoint,
+      });
+      const slotCounts = authoritative
+        ? readSlotCounts
+        : preserveUnresolvedSlotCounts({
+            slotCounts: readSlotCounts,
+            previousSlotCounts: node._iseqSlotCounts,
+            connectedSlots,
+            hasProgress,
+          });
+      for (let i = 0; i < 3; i += 1) {
+        if (slotCounts[i] > readSlotCounts[i] && slotFiles[i].length === 0) {
+          slotFiles[i] = node._iseqSlotFiles?.[i] || [];
+        }
+      }
       const primaryFiles = slotFiles.find((arr) => arr.length > 0) || [];
       const maxTotalLimit = getMaxTotalLimit();
       const effectiveTotal = queueLogic.computeEffectiveMaxTotal(slotCounts, maxTotalLimit);
@@ -1920,6 +2049,8 @@ export function registerQueuerLogic(nodeType) {
           slotCounts: secView.slot_counts ?? [0, 0, 0],
           isFinished: String(secView.status || "").toUpperCase() === "FINISHED",
           status: secView.status || "",
+          activePromptId: secView.active_prompt_id || secView.activePromptId || "",
+          runId: secView.run_id || secView.runId || "",
           filename: "",
         };
       }
@@ -1937,6 +2068,8 @@ export function registerQueuerLogic(nodeType) {
     };
 
     const runHubCheckpointLoad = async (token, { keepIdle = true } = {}) => {
+      // A live run adopted after a workflow switch outranks every restore.
+      if (await adoptRunSession()) return node._iseqCheckpoint;
       // A load started before the flag, save, Reset, or Queue All must not
       // land afterwards and disarm the resume or reset a live run.
       const stale = () =>
@@ -1948,6 +2081,18 @@ export function registerQueuerLogic(nodeType) {
       const identityKey = () =>
         `${resolveWorkflowIdentity(node, { createIfMissing: false }).workflow_uid}:` +
         `${readNodeUid(node, "queuer")}`;
+      // Progress already on this node outranks a restore re-read: a
+      // remount or configure refire (wheel zoom rebuilding the node DOM)
+      // must never regress interrupted work or reset it on a miss.
+      const existingProgress = () => ({
+        completedCount: node._iseqCompletedCount,
+        index: node._getIndex(),
+        total: node._iseqTotal,
+        interrupted: node._iseqInterrupted,
+        isFinished: node._iseqIsFinished,
+        hold: node._iseqHold,
+        checkpoint: node._iseqCheckpoint,
+      });
 
       // Identity settles first; an empty read before adoption must never clear progress.
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1961,6 +2106,14 @@ export function registerQueuerLogic(nodeType) {
         if (identityKey() !== before && attempt === 0) continue;
 
         if (ckpt && typeof ckpt === "object") {
+          if (queuerRestoreWouldRegress(existingProgress(), ckpt)) {
+            // Keep the checkpoint for the flag, keep the live progress.
+            node._iseqCheckpoint = ckpt;
+            node._iseqResumeArm.noteRestoreLoaded(ckpt);
+            syncArmMirror();
+            pushView();
+            return node._iseqCheckpoint;
+          }
           const plan = queuerRestorePlan({ checkpoint: ckpt });
           applyRestoredSnapshotState(ckpt, plan.total, { loaded: false });
           pushView();
@@ -1993,15 +2146,31 @@ export function registerQueuerLogic(nodeType) {
         );
         if (stale()) return node._iseqCheckpoint;
         if (identityKey() !== before && attempt === 0) continue;
+        if (
+          String(interruptedView?.status || "").toUpperCase() === "RUNNING" &&
+          (await adoptRunSession({ fromSection: interruptedView }))
+        ) {
+          return node._iseqCheckpoint;
+        }
         const plan = queuerRestorePlan({ interrupted: interruptedView });
-        if (plan.source === "interrupted" &&
-            applyInterruptedStateWithoutCheckpoint(interruptedView)) {
-          pushView();
-          return null;
+        if (plan.source === "interrupted") {
+          if (queuerRestoreWouldRegress(existingProgress(), interruptedView)) {
+            pushView();
+            return node._iseqCheckpoint;
+          }
+          if (applyInterruptedStateWithoutCheckpoint(interruptedView)) {
+            pushView();
+            return null;
+          }
         }
         break;
       }
 
+      if (queuerProgressIsNonEmpty(existingProgress())) {
+        // Section and checkpoint miss never overwrite non-empty progress.
+        pushView();
+        return node._iseqCheckpoint;
+      }
       if (keepIdle) {
         resetToFreshInitialState();
       } else {
@@ -2026,7 +2195,10 @@ export function registerQueuerLogic(nodeType) {
       const token = node._iseqResumeArm.beginRestoreLoad();
       node._iseqCheckpointLoadToken = token;
       const promise = runHubCheckpointLoad(token, { keepIdle }).finally(() => {
-        if (token.seq === node._iseqResumeArm.loadSeq) node._iseqRestoreSettled = true;
+        if (token.seq === node._iseqResumeArm.loadSeq) {
+          node._iseqRestoreSettled = true;
+          pushView();
+        }
         if (node._iseqCheckpointLoadPromise === promise) {
           node._iseqCheckpointLoadPromise = null;
           node._iseqCheckpointLoadToken = null;
@@ -2060,9 +2232,11 @@ export function registerQueuerLogic(nodeType) {
             ? "FINISHED"
             : node._iseqInterrupted
               ? "INTERRUPT"
-              : node._iseqMode === MODE.AUTO_RUNNING
+              : node._iseqMode === MODE.AUTO_RUNNING || node._iseqMode === MODE.STOPPING
                 ? "RUNNING"
                 : "IDLE",
+          active_prompt_id: node._iseqActivePromptId || "",
+          run_id: node._iseqRunId || "",
           ...extra,
         },
         node,
@@ -2141,6 +2315,7 @@ export function registerQueuerLogic(nodeType) {
 
     const finishRun = () => {
       stopTimers();
+      endRunSession();
       node._iseqPromptInFlight = false;
       node._iseqSawExecuting = false;
       node._iseqMode = MODE.IDLE;
@@ -2162,6 +2337,7 @@ export function registerQueuerLogic(nodeType) {
 
     const interruptRun = (reason = "stopped") => {
       stopTimers();
+      endRunSession();
       node._iseqPromptInFlight = false;
       node._iseqSawExecuting = false;
       const wasBusy =
@@ -2194,7 +2370,19 @@ export function registerQueuerLogic(nodeType) {
 
     const handleClaimedExecEvent = (type, promptId) => {
       if (!promptId || node._iseqDisposed) return;
+      // A finished claim that is no longer the active prompt is a duplicate
+      // terminal (or the executing-event fallback already committed it).
+      const claim = promptClaims.claimOf(promptId);
+      if (
+        claim?.state === "finished" &&
+        promptId !== node._iseqActivePromptId &&
+        promptId !== node._iseqHoldPromptId &&
+        promptId !== node._iseqManualPromptId
+      ) {
+        return;
+      }
       if (type === "execution_start") {
+        queuerRunSessions.noteStarted(promptId);
         promptClaims.markState(promptId, "running");
         emitPromptClaimed(promptId, "started", {
           kind:
@@ -2208,6 +2396,7 @@ export function registerQueuerLogic(nodeType) {
         return;
       }
       if (type === "execution_success") {
+        queuerRunSessions.noteTerminal(promptId, type);
         if (promptId === node._iseqHoldPromptId || node._iseqHold) {
           commitCurrentStepDone(promptId);
           return;
@@ -2226,12 +2415,16 @@ export function registerQueuerLogic(nodeType) {
           interruptRun("stopped_after_step");
           return;
         }
-        if (node._iseqMode === MODE.AUTO_RUNNING && node._iseqPromptInFlight) {
+        if (
+          node._iseqMode === MODE.AUTO_RUNNING &&
+          (node._iseqPromptInFlight || promptId === node._iseqActivePromptId)
+        ) {
           commitCurrentStepDone(promptId);
         }
         return;
       }
       if (type === "execution_error" || type === "execution_interrupted") {
+        queuerRunSessions.noteTerminal(promptId, type);
         const kind =
           promptId === node._iseqHoldPromptId
             ? "hold"
@@ -2354,6 +2547,8 @@ export function registerQueuerLogic(nodeType) {
         index: expectedIndex,
       });
       node._iseqActivePromptId = promptId;
+      queuerRunSessions.noteSubmitted(runSessionKey(), promptId, { index: expectedIndex });
+      if (!node._iseqDisposed) persistQueuerSectionSnapshot({ action: "queue_submit" });
       const started = node._iseqRecentExecEvents.find(
         (evt) => evt.promptId === promptId && evt.type === "execution_start",
       );
@@ -2365,6 +2560,22 @@ export function registerQueuerLogic(nodeType) {
       return promptId;
     };
 
+    const parkDispatchUntilActive = () => {
+      if (node._iseqParkedDispatchTimer) return;
+      node._iseqParkedDispatchTimer = setInterval(() => {
+        if (node._iseqDisposed || node._iseqMode !== MODE.AUTO_RUNNING) {
+          clearInterval(node._iseqParkedDispatchTimer);
+          node._iseqParkedDispatchTimer = null;
+          return;
+        }
+        if (isGraphActive() && !node._iseqPromptInFlight) {
+          clearInterval(node._iseqParkedDispatchTimer);
+          node._iseqParkedDispatchTimer = null;
+          triggerNextPrompt();
+        }
+      }, 400);
+    };
+
     const triggerNextPrompt = () => {
       if (
         node._iseqDisposed ||
@@ -2373,6 +2584,14 @@ export function registerQueuerLogic(nodeType) {
         node._iseqMode !== MODE.AUTO_RUNNING ||
         node._iseqPromptInFlight
       ) {
+        return;
+      }
+      if (!isGraphActive()) {
+        // Switched away: never queue the other workflow. The session keeps
+        // pendingDispatch, and dispatch resumes on return (watcher here if
+        // this node survives, adoption if it is recreated).
+        syncRunSession({ pendingDispatch: true });
+        parkDispatchUntilActive();
         return;
       }
       node._iseqPromptInFlight = true;
@@ -2454,6 +2673,10 @@ export function registerQueuerLogic(nodeType) {
         total: node._iseqTotal,
       });
       node._iseqCompletedCount = plan.completedCount;
+      queuerRunSessions.noteStepCommitted(runSessionKey(), {
+        index: plan.nextIndex || node._getIndex(),
+        completed: plan.completedCount,
+      });
 
       if (plan.action === "done") {
         finishRun();
@@ -2475,6 +2698,146 @@ export function registerQueuerLogic(nodeType) {
         maxTotalLimit: node._iseqMaxTotalLimit || 0,
       });
       scheduleNextPrompt();
+    };
+
+
+    // Adopt the live Queue All session after a workflow switch recreated
+    // this node. Terminal outcomes buffered while switched away commit
+    // here; a still-running prompt is waited on; a committed step whose
+    // dispatch was parked dispatches now that this graph is back.
+    const adoptSessionFromSection = (section, workflowUid, queuerUid) => {
+      const promptId = String(section?.activePromptId || section?.active_prompt_id || "");
+      if (!promptId || !workflowUid || !queuerUid) return null;
+      const session = queuerRunSessions.begin({
+        workflowUid,
+        queuerUid,
+        runId: section.runId || section.run_id || generateCompactUid(),
+        mode: MODE.AUTO_RUNNING,
+        total: section.total,
+        slotCounts: section.slotCounts || section.slot_counts,
+        index: section.index,
+        completed: section.completedCount ?? section.completed,
+        checkpoint: node._iseqCheckpoint,
+        snapshotMarkerStep: node._iseqSnapshotMarkerStep,
+      });
+      if (!session) return null;
+      if (!promptClaims.claimOf(promptId)) {
+        const members = computeMembers(node.graph, node);
+        registerPromptClaim(promptId, session.runId, {
+          workflowUid,
+          sourceNodeUid: queuerUid,
+          memberNodeUids: [...members.memberNodeUids],
+          index: session.index,
+          state: "running",
+        });
+      }
+      queuerRunSessions.noteSubmitted(session.key, promptId, { index: session.index });
+      return session;
+    };
+
+    const verifyAdoptedPrompt = async (promptId, attempt = 0) => {
+      if (node._iseqDisposed || node._iseqActivePromptId !== promptId) return;
+      if (node._iseqMode !== MODE.AUTO_RUNNING && node._iseqMode !== MODE.STOPPING) return;
+      const session = queuerRunSessions.getByPrompt(promptId);
+      if (session?.terminalType) {
+        handleClaimedExecEvent(session.terminalType, promptId);
+        return;
+      }
+      let entry = null;
+      try {
+        entry = await lookupPromptEntry(promptId);
+      } catch (_) {
+        entry = null;
+      }
+      if (node._iseqDisposed || node._iseqActivePromptId !== promptId) return;
+      const fresh = queuerRunSessions.getByPrompt(promptId);
+      if (fresh?.terminalType) {
+        handleClaimedExecEvent(fresh.terminalType, promptId);
+        return;
+      }
+      // A queue tuple means the prompt is still queued or running: wait.
+      if (Array.isArray(entry)) return;
+      if (entry && typeof entry === "object") {
+        const statusStr = String(entry.status?.status_str || entry.status?.status || "");
+        if (statusStr === "error" || entry.status?.completed === false && statusStr) {
+          queuerRunSessions.noteTerminal(promptId, "execution_error");
+          handleClaimedExecEvent("execution_error", promptId);
+        } else {
+          queuerRunSessions.noteTerminal(promptId, "execution_success");
+          handleClaimedExecEvent("execution_success", promptId);
+        }
+        return;
+      }
+      // Not in queue or history and no terminal arrived: recheck a few
+      // times, then stop visibly instead of stalling in Stop state forever.
+      if (attempt < 3) {
+        setTimeout(() => verifyAdoptedPrompt(promptId, attempt + 1), 1500);
+        return;
+      }
+      node._iseqMismatchMessage =
+        "The in-flight prompt was lost across the workflow switch; run stopped. Queue All to continue.";
+      interruptRun("prompt_lost_after_switch");
+      pushView();
+    };
+
+    const adoptRunSession = async ({ fromSection = null } = {}) => {
+      if (node._iseqDisposed || node._iseqRejectedDuplicate || node._iseqHold) return false;
+      if (node._iseqMode === MODE.AUTO_RUNNING || node._iseqMode === MODE.STOPPING) {
+        return true;
+      }
+      // Identity settles first: a forked copy must never adopt the run.
+      await waitForSnapshotIdentity(node);
+      if (node._iseqDisposed || node._iseqMode !== MODE.IDLE) {
+        return node._iseqMode === MODE.AUTO_RUNNING || node._iseqMode === MODE.STOPPING;
+      }
+      const workflowUid = readWorkflowUid(node.graph);
+      const queuerUid = readNodeUid(node, "queuer");
+      let session = queuerRunSessions.get(workflowUid, queuerUid);
+      if (!session && fromSection) {
+        session = adoptSessionFromSection(fromSection, workflowUid, queuerUid);
+      }
+      if (!session || session.total <= 0) return false;
+      node._iseqRunSessionKey = session.key;
+      node._iseqMode = session.mode === MODE.STOPPING ? MODE.STOPPING : MODE.AUTO_RUNNING;
+      node._iseqRunId = session.runId || node._iseqRunId;
+      node._iseqTotal = session.total;
+      node._iseqSlotCounts = [...session.slotCounts];
+      node._iseqCompletedCount = Math.min(session.total, session.completed);
+      if (session.checkpoint) node._iseqCheckpoint = session.checkpoint;
+      node._iseqSnapshotMarkerStep = session.snapshotMarkerStep || 0;
+      node._iseqInterrupted = false;
+      node._iseqIsFinished = false;
+      node._iseqManualStepped = false;
+      node._iseqMismatchMessage = "";
+      node._iseqActivePromptId = session.activePromptId || "";
+      node._iseqPromptInFlight = Boolean(session.activePromptId && !session.terminalType);
+      node._iseqRestoreSettled = true;
+      node._setIndex(session.index || session.completed + 1, { allowZero: false });
+      pushView();
+      persistQueuerSectionSnapshot({ action: "queue_adopt" });
+      const plan = planRunSessionAdoption(session);
+      if (node._iseqMode === MODE.STOPPING && !session.activePromptId) {
+        if (node._iseqCompletedCount >= node._iseqTotal) finishRun();
+        else interruptRun("stopped_after_switch");
+      } else if (plan.action === "commit" || plan.action === "interrupt") {
+        handleClaimedExecEvent(plan.type || "execution_success", plan.promptId);
+      } else if (plan.action === "dispatch") {
+        scheduleNextPrompt();
+      } else if (plan.action === "finish") {
+        finishRun();
+      } else if (plan.action === "wait") {
+        verifyAdoptedPrompt(plan.promptId);
+      }
+      return true;
+    };
+    node._iseqAdoptRunSession = adoptRunSession;
+    node._iseqSyncRunSessionOnRemove = () => {
+      const pendingDispatch =
+        node._iseqMode === MODE.AUTO_RUNNING &&
+        !node._iseqPromptInFlight &&
+        !node._iseqActivePromptId &&
+        node._iseqCompletedCount < node._iseqTotal;
+      syncRunSession({ pendingDispatch });
     };
 
     const failRestoreOrMismatch = (reason = MSG_SEQ_MISMATCH) => {
@@ -2654,7 +3017,10 @@ export function registerQueuerLogic(nodeType) {
     node.onRescanClicked = async () => {
       if (isNodeBusy(node)) return false;
       clearLoaderPermanentFlagOnRescan(node);
-      const seqState = await syncSequenceFromLoader({ allowPendingReload: false });
+      const seqState = await syncSequenceFromLoader({
+        allowPendingReload: false,
+        authoritative: true,
+      });
       if (!seqState) return false;
       const calibrated = calibrateRescan({
         slotCounts: seqState.slotCounts,
@@ -2696,6 +3062,7 @@ export function registerQueuerLogic(nodeType) {
       if (node._iseqMode === MODE.AUTO_RUNNING) {
         stopTimers();
         node._iseqMode = MODE.STOPPING;
+        syncRunSession({ mode: MODE.STOPPING, pendingDispatch: false });
         pushView();
         // Delete only this run's pending prompts, never the whole queue.
         const pendingIds = promptClaims.pendingPromptIds(node._iseqRunId);
@@ -2715,6 +3082,7 @@ export function registerQueuerLogic(nodeType) {
         return;
       }
       if (node._iseqMode === MODE.STOPPING) return;
+      if (await adoptRunSession()) return;
 
       // Queue All clicked right after the flag still resumes the checkpoint.
       await waitForCheckpointActions({ queue: false });
@@ -2789,6 +3157,7 @@ export function registerQueuerLogic(nodeType) {
       syncArmMirror();
       if (!useRestoredCheckpoint) node._iseqSnapshotMarkerStep = 0;
       node._setIndex(startIndex, { allowZero: false });
+      beginRunSession();
       pushView();
       persistQueuerSectionSnapshot({ action: "queue_start" });
       emitToMembers(HUB_EVENTS.QUEUE_START, {
@@ -2882,15 +3251,44 @@ export function registerQueuerLogic(nodeType) {
     const runReset = async () => {
       await waitForCheckpointActions({ reset: false });
       if (isNodeBusy(node) || node._iseqRejectedDuplicate) return;
-
+      // Restore must settle for Queuer and member Loaders before any deletion.
+      const restoreWaits = [
+        !node._iseqRestoreSettled && node._iseqCheckpointLoadPromise,
+        ...findConnectedLoaderNodes(node)
+          .filter((loader) => loader._iseqRestoreSettled === false)
+          .map((loader) => loader._iseqRestorePromise),
+      ].filter(Boolean);
+      if (restoreWaits.length > 0) {
+        await Promise.race([
+          Promise.allSettled(restoreWaits),
+          new Promise((resolve) => setTimeout(resolve, 10000)),
+        ]);
+      }
+      const loadersUnsettled = findConnectedLoaderNodes(node).some(
+        (loader) => loader._iseqRestoreSettled === false,
+      );
+      if (!node._iseqRestoreSettled || loadersUnsettled) {
+        notifyResetSnapshot(
+          "Restore has not settled yet; Reset deleted nothing. Wait a moment and try again.",
+        );
+        return;
+      }
       ensureQueuerId(node);
       resolveWorkflowIdentity(node, { createIfMissing: true });
+      const gate = await ensureDestructiveIdentitySettled(node, { reason: "queuer_reset" });
+      if (!gate.ok || node._iseqDisposed) return;
       const checkpointMembers = node._iseqCheckpoint?.members || null;
 
       // Loader state is read before any clearing so Reset never deletes a kept sequence.
       const loaderCheck = inspectLoaderKeepSnapshotState(node);
       const decision = await decideResetSnapshot(node, loaderCheck);
-      if (node._iseqDisposed) return;
+      if (node._iseqDisposed || !validateDestructiveGate(node, gate)) {
+        notifyResetSnapshot("Workflow identity changed; Reset deleted nothing.");
+        return;
+      }
+      console.info(
+        `[ImageSequencer] queuer reset decision=${decision.action} reason=reset_${decision.action}`,
+      );
       const keepLoaderSequence = decision.keepLoaderSequence;
       const preserveLoaderSection = decision.action !== "delete";
       let snapshotDeleted = false;
@@ -2939,6 +3337,9 @@ export function registerQueuerLogic(nodeType) {
             workflowUid,
             loaderUid,
             summary: "ImageSeq Queuer Reset",
+            reason: "reset_proven_empty",
+            gate,
+            node,
           });
         }
       } else {
@@ -2951,9 +3352,12 @@ export function registerQueuerLogic(nodeType) {
       }
       if (node._iseqDisposed) return;
 
+      // Reset is authoritative like Rescan: counts are re-read from the
+      // currently wired Loaders, never preserved from the cleared round.
       await syncSequenceFromLoader({
         allowPendingReload: keepLoaderSequence,
         persistLoader: keepLoaderSequence,
+        authoritative: true,
       });
       node._setIndex(0, { allowZero: true });
       pushView();
@@ -2964,6 +3368,8 @@ export function registerQueuerLogic(nodeType) {
         resetDownstreamOnly: preserveLoaderSection,
         keptLoaderSequence: keepLoaderSequence,
         snapshotDeleted,
+        total: node._iseqTotal,
+        slotCounts: [...node._iseqSlotCounts],
       });
     };
 
@@ -3102,6 +3508,11 @@ export function registerQueuerLogic(nodeType) {
         const promptId = promptIdFromEvent(e);
         if (!promptId) return;
         bufferExecEvent("execution_start", promptId);
+        queuerRunSessions.noteStarted(promptId);
+        if (node._iseqMode === MODE.IDLE && queuerRunSessions.getByPrompt(promptId)) {
+          adoptRunSession();
+          return;
+        }
         if (promptClaims.claimOf(promptId)) {
           handleClaimedExecEvent("execution_start", promptId);
         } else {
@@ -3124,6 +3535,13 @@ export function registerQueuerLogic(nodeType) {
         const promptId = promptIdFromEvent(e);
         if (!promptId) return;
         bufferExecEvent(type, promptId);
+        queuerRunSessions.noteTerminal(promptId, type);
+        if (node._iseqMode === MODE.IDLE && queuerRunSessions.getByPrompt(promptId)) {
+          // Completion after switching back, before adoption ran: adopt and
+          // commit the buffered outcome instead of dropping it as idle.
+          adoptRunSession();
+          return;
+        }
         if (promptClaims.claimOf(promptId)) handleClaimedExecEvent(type, promptId);
       };
 
@@ -3137,6 +3555,7 @@ export function registerQueuerLogic(nodeType) {
               allowPendingReload: false,
               persistLoader: true,
               eventDetail: detail,
+              authoritative: true,
             });
           }
         }, 0);
@@ -3161,9 +3580,11 @@ export function registerQueuerLogic(nodeType) {
       };
     }
 
-    loadHubCheckpoint({ keepIdle: true }).then(() =>
-      syncSequenceFromLoader({ allowPendingReload: false, persistLoader: true }),
-    );
+    pushView();
+    loadHubCheckpoint({ keepIdle: true }).then(async () => {
+      await adoptRunSession();
+      syncSequenceFromLoader({ allowPendingReload: false, persistLoader: true });
+    });
     return ret;
   };
 
@@ -3186,6 +3607,12 @@ export function registerQueuerLogic(nodeType) {
       scheduleGraphIdentityReconcile(this);
       this._iseqSyncSlotGrey?.();
       this._iseqSyncUniformDependents?.();
+      this._iseqAdoptRunSession?.();
+      for (const delayMs of [350, 1200]) {
+        setTimeout(() => {
+          if (!this._iseqDisposed) this._iseqAdoptRunSession?.();
+        }, delayMs);
+      }
       // Configure restores identity and bound path, so it supersedes the created load.
       this._iseqLoadHubCheckpoint?.({ keepIdle: true, force: true }).then(() => {
         syncSequenceAfterConfigure(this);
@@ -3275,7 +3702,20 @@ export function registerQueuerLogic(nodeType) {
         (activeGraph && Array.isArray(activeGraph._nodes) && activeGraph._nodes.length === 0),
     );
 
+    // A live run survives removal in the session registry; the recreated
+    // Queuer adopts it on return. A step timer pending at removal becomes
+    // a parked dispatch in the session.
+    if (
+      (this._iseqMode === MODE.AUTO_RUNNING || this._iseqMode === MODE.STOPPING) &&
+      typeof this._iseqSyncRunSessionOnRemove === "function"
+    ) {
+      this._iseqSyncRunSessionOnRemove();
+    }
     this._iseqDisposed = true;
+    if (this._iseqParkedDispatchTimer) {
+      clearInterval(this._iseqParkedDispatchTimer);
+      this._iseqParkedDispatchTimer = null;
+    }
     if (this._iseqStepTimer) {
       clearTimeout(this._iseqStepTimer);
       this._iseqStepTimer = null;
@@ -3293,7 +3733,15 @@ export function registerQueuerLogic(nodeType) {
     this._iseqUIDOMBox?.destroy?.();
 
     if (!wasRejectedDuplicate && !isSwitchingWorkflow) {
-      deleteWorkflowSnapshotFile(this);
+      // Removal after Save As must fork first; unverified identity deletes nothing.
+      const removedNode = this;
+      void ensureDestructiveIdentitySettled(removedNode, {
+        reason: "queuer_removed",
+        allowDisposed: true,
+      }).then((gate) => {
+        if (gate.ok) return deleteWorkflowSnapshotFile(removedNode);
+        return false;
+      });
     }
 
     if (origRemoved) origRemoved.apply(this, arguments);
@@ -3314,3 +3762,4 @@ function syncSequenceAfterConfigure(node) {
   }, 80);
 }
 
+export const registerQueuer = registerQueuerLogic;

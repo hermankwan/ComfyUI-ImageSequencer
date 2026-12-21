@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # __init__.py
 # Package entry point for ComfyUI-ImageSequencer nodes, web assets, and HTTP routes.
 # @layer backend
-# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 7 isolated node registration and routes retry
+# @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 7 isolated node registration and routes retry
 
 from __future__ import annotations
 

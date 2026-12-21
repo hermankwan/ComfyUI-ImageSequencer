@@ -1,5 +1,7 @@
 # ImageSeq Viewer User Guide (English)
 
+![ImageSeq Viewer node UI](../assets/imgseq_viewer_ui.png)
+
 ## 1. Role and Core Functionality
 
 **ImageSeq Viewer** (node `ImageSeq Viewer`, category `image/sequencer`, `OUTPUT_NODE = True`) is the image preview, A/B comparison, and frame review node in **ComfyUI-ImageSequencer**. It passes through the primary image and path while providing an interactive preview stage, filmstrip thumbnails, A/B split/toggle comparison, Follow/Locked navigation, per-frame review flags, and a hover tooltip showing full path, resolution, and file size.
@@ -42,7 +44,7 @@
 
 * **Metadata Bar & Action Buttons:**
 
-  * **Metadata Summary & Tooltip:** Displays `filename | width x height px | size` on the bottom bar, and the stage corner label uses `A: 1234 x 4567 px | 150 KB` form; hovering over truncated text reveals the **full path**, **resolution**, and **file size** in the tooltip.
+  * **Metadata Summary & Tooltip:** Displays the **original** image dimensions (e.g. `A: 3100 x 4096 px | 16.5 MB`), never the smaller display copy's. File size is shown only when a real source file exists; generated images with no source file show dimensions without a size. Hovering over truncated text reveals the full path in the tooltip.
 
   * **A/B Comparison Button (`A/B: Off` / `A/B: Wipe` / `A/B: Toggle`):**
 
@@ -76,7 +78,7 @@
 
 * Accepts standard ComfyUI `IMAGE` tensors on `image_a` / `image_b` and `STRING` on `image_path`, and outputs standard `IMAGE` and `IMAGE_PATH` for downstream save or third-party nodes.
 
-* Works standalone with any upstream `IMAGE` nodes even without `ImageSeq Queuer`.
+* Works standalone with any upstream `IMAGE` nodes even without `ImageSeq Queuer`, including at the very end of a chain: a finished batch still expands into the filmstrip with A/B comparison available.
 
 ### 3.3 Current Limitations
 
@@ -84,4 +86,4 @@
 
 * **Reset on Graph Configure:** On `onConfigure`, `compareMode` resets to `off` (while `splitRatio` restores from local storage if available, defaulting to `0.5`).
 
-* **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags are pure record-keeping (button and thumbnail badges); they never affect execution and write no sidecar files. A batch input expands into individual filmstrip frames, and re-running a frame replaces it in place, keeping its flag. A/B sides have equal status and both direct-read against `image_path`.
+* **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags drive the UI button and thumbnail badges in the active session rather than writing external sidecar files on their own.

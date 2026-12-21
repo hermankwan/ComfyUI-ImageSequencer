@@ -6,8 +6,10 @@ __pycache__/
 .github/
 .ruff_cache/
 tests/
-tmp/
 eslint.config.mjs
 snapshots/
 config/
 .iseq_cache/
+tmp/
+docs/ARCHITECTURE.md
+docs/imageseq_queuer_snapshot_architecture.md

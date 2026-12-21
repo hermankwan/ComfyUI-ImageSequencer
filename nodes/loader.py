@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # nodes/loader.py
 # Directory/sequence scanner, server browser helper, and batch image/sequence provider node for ImageSequencer.
 # @layer backend
-# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 output-method wiring check, rel+size signature, source registration
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Header-only scan dimensions and directory-level source registration
 
 from __future__ import annotations
 

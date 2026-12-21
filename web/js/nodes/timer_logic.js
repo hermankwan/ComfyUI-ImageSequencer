@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/timer_logic.js
 // Engine and controller layer for ImageSeqTimer with one isolated state per node.
 // @layer engine+controller
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused register alias; Stale Timer restore loads cannot overwrite a resumed run
+// @version v1.0.3.20261220.7 | @date 2026-12-20 | Member topology guard keeps Queue All total on the first frame
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -17,6 +18,7 @@ import {
   findActiveQueuerNode,
   loadCheckpointSnapshot,
   promptBelongsToNode,
+  promptClaims,
   readReloadTransientState,
   readTimerSectionState,
   restoreSavedWorkflowViewState,
@@ -25,10 +27,26 @@ import {
   writeReloadTransientState,
   writeTimerSectionState,
 } from "../core/hub.js";
-import { readNodeUid, readWorkflowUid } from "../core/identity.js";
-import { isMemberNode } from "../core/membership.js";
-import { promptIdFromEvent } from "../core/envelope.js";
-import { TimerInstanceState, formatTimerMs } from "../core/timer_state.js";
+import { nodeRole, readNodeUid, readWorkflowUid } from "../core/identity.js";
+import { isMemberNode, linkById, nodeById } from "../core/membership.js";
+import {
+  lookupPromptEntryFast,
+  promptEntryBelongsToNode,
+  promptIdFromEvent,
+  queuerRunSessions,
+} from "../core/envelope.js";
+import { comfyGetJson } from "../core/api.js";
+import {
+  TimerInstanceState,
+  clearTimerRunSession,
+  findTimerRunSession,
+  formatTimerMs,
+  inferLinkedTimerTotal,
+  resolveGenericTimerTotal,
+  shouldAutoJumpTimerTotal,
+  stashTimerRunSession,
+  timerRunSessionKey,
+} from "../core/timer_state.js";
 import { setupTimerUI } from "./timer_ui.js";
 
 const DOUBLE_CLICK_MS = 350;
@@ -38,16 +56,250 @@ const PERSIST_DEBOUNCE_MS = 250;
 
 // --- Per-Node Helpers ---
 
-// Run batch size only; the idle display stays 0 / 0 until a run starts.
+function totalWidget(node) {
+  return (node?.widgets || []).find((w) => w && w.name === "total_images") || null;
+}
+
+// The widget is the manual total seed; program code rewrites it only for
+// the agreed zero-total jump in autoJumpTimerTotal below.
 function widgetTotal(node) {
-  const widget = (node.widgets || []).find((w) => w && w.name === "total_images");
-  const value = Math.floor(Number(widget?.value) || 0);
-  return value > 0 ? value : 1;
+  return Math.max(0, Math.floor(Number(totalWidget(node)?.value) || 0));
+}
+
+// Host slots may carry both link shapes at once (an empty links array
+// beside the singular input link); union them so a wired slot never
+// reads as unconnected.
+function slotLinkIds(slot) {
+  if (!slot) return [];
+  const raw = [
+    ...(Array.isArray(slot.links) ? slot.links : slot.links != null ? [slot.links] : []),
+    ...(slot.link != null ? [slot.link] : []),
+  ];
+  return [...new Set(raw.filter((v) => v != null))];
+}
+
+// Direct total link origin only; reroutes and math nodes are third-party,
+// so a Loader reached through one counts per prompt, never as a batch.
+function totalLinkOrigin(node) {
+  const slot = (node?.inputs || []).find((input) => input?.name === "total_images");
+  const linkId = slotLinkIds(slot)[0];
+  if (linkId == null || !node?.graph) return null;
+  const link = linkById(node.graph, linkId);
+  if (!link) return null;
+  const origin = nodeById(node.graph, link.origin_id ?? link.originId ?? link.from_id);
+  if (!origin) return null;
+  const originSlot = (origin.outputs || [])[link.origin_slot ?? link.originSlot ?? link.from_slot];
+  return { origin, originSlot, originSlotName: String(originSlot?.name || "") };
+}
+
+// Identity of one wired total source; a learned denominator is only ever
+// reused for the same origin node and output slot it was learned from.
+function linkedTotalSignature(link) {
+  if (!link?.origin) return "";
+  const type = String(link.origin.comfyClass || link.origin.type || "");
+  return `${type}|${link.origin.id}|${link.originSlotName}`;
+}
+
+// A previously executed upstream output, when the host kept one. Only
+// total-like keys are read; anything else stays unknown until execution.
+function knownLinkedOutput(link) {
+  const slotValue = link?.originSlot?.value;
+  if (typeof slotValue === "number" || typeof slotValue === "string") {
+    return slotValue;
+  }
+  const outputs =
+    app?.nodeOutputs?.[link?.origin?.id] ??
+    app?.nodeOutputs?.[String(link?.origin?.id)];
+  if (!outputs || typeof outputs !== "object") return null;
+  const wanted = new Set([
+    String(link.originSlotName || "").toLowerCase(),
+    "total",
+    "total_images",
+    "total_count",
+    "count",
+    "image_count",
+  ]);
+  for (const [key, value] of Object.entries(outputs)) {
+    if (!wanted.has(String(key).toLowerCase())) continue;
+    const first = Array.isArray(value) ? value[0] : value;
+    if (typeof first === "number" || typeof first === "string") return first;
+  }
+  return null;
+}
+
+// Any wire on total_images counts as linked for the jump decision, even if
+// its origin cannot be resolved yet; only the slot link itself matters.
+function hasTotalLink(node) {
+  const slot = (node?.inputs || []).find((input) => input?.name === "total_images");
+  return slotLinkIds(slot).length > 0;
+}
+
+// Topology proof of member intent: total_images wired to a Queuer
+// MAX_TOTAL output, directly or through reroutes. Counting guards use
+// this beside identity membership, because identity fail-closed (a
+// missing or duplicated UID, an unsettled workflow UID) must never let
+// a member Timer fall into the generic path, where an unknown linked
+// total runs provisionally as [1/1] and overwrites the member round.
+// Snapshot read/write still requires identity membership alone.
+function queuerTotalLink(node) {
+  if (!node?.graph) return null;
+  const seen = new Set();
+  let current = node;
+  let inputName = "total_images";
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const slot = (current.inputs || []).find((input) => input?.name === inputName);
+    const linkId = slotLinkIds(slot)[0];
+    if (linkId == null) return null;
+    const link = linkById(node.graph, linkId);
+    if (!link) return null;
+    const origin = nodeById(node.graph, link.origin_id ?? link.originId ?? link.from_id);
+    if (!origin || (origin.graph && origin.graph !== node.graph)) return null;
+    const originSlot = (origin.outputs || [])[link.origin_slot ?? link.originSlot ?? link.from_slot];
+    const originSlotName = String(originSlot?.name || "");
+    if (nodeRole(origin) === "queuer" && originSlotName.toUpperCase() === "MAX_TOTAL") {
+      return { queuer: origin, originSlotName };
+    }
+    if (!/reroute/i.test(String(origin.comfyClass || origin.type || ""))) return null;
+    current = origin;
+    inputName = (origin.inputs || [])[0]?.name;
+    if (!inputName) return null;
+  }
+  return null;
+}
+
+function isMemberTimer(node) {
+  return isMemberNode(node) || Boolean(queuerTotalLink(node));
+}
+
+// Identity of the current total_images wiring. A remount or wheel-zoom
+// rebuild can refire connection events for an unchanged link; only a
+// signature change is a manual connect or disconnect that may reset a
+// stopped generic Timer.
+function totalLinkSignature(node) {
+  const queuerLink = queuerTotalLink(node);
+  if (queuerLink) return `queuer|${queuerLink.queuer.id}|MAX_TOTAL`;
+  const link = totalLinkOrigin(node);
+  if (link) return linkedTotalSignature(link);
+  return hasTotalLink(node) ? "linked-unresolved" : "unlinked";
+}
+
+// Agreed exception: a zero total with no total link jumps the widget
+// itself to 1 on a direct run and then counts as a manual 1, so it is
+// retained and a later disconnect falls back to 1. This applies to the
+// default 0, a 0 set back by hand, and a 0 restored from an old workflow
+// alike. Member, Loader TOTAL, and third-party links never write it.
+function autoJumpTimerTotal(node) {
+  const widget = totalWidget(node);
+  if (!widget) return false;
+  if (
+    !shouldAutoJumpTimerTotal({
+      widgetTotal: widgetTotal(node),
+      linked: hasTotalLink(node),
+      member: isMemberTimer(node),
+    })
+  ) {
+    return false;
+  }
+  node._iseqTimerManualTotal = 1;
+  node._iseqTimerTotalLastValue = 1;
+  // Sync the host display the same way other programmatic widget writes do:
+  // value, any DOM input element, the widget callback, and a canvas redraw.
+  node._iseqTimerTotalWriting = true;
+  try {
+    widget.value = 1;
+    if (widget.inputEl) widget.inputEl.value = "1";
+    if (typeof widget.callback === "function") widget.callback(1);
+    widget.value = 1;
+    if (widget.inputEl) widget.inputEl.value = "1";
+  } finally {
+    node._iseqTimerTotalWriting = false;
+  }
+  node.graph?.setDirtyCanvas?.(true, true);
+  node.setDirtyCanvas?.(true, true);
+  return true;
+}
+
+// Loader state comes from its checkpoint view, with widget and snapshot fallbacks.
+function loaderLinkState(origin) {
+  for (const name of ["getLoaderTimerState", "getLoaderTotalState", "getLoaderCheckpointState"]) {
+    if (typeof origin?.[name] !== "function") continue;
+    try {
+      const state = origin[name]() || {};
+      const hasActive = state.hasActiveSequence ?? state.has_active_sequence;
+      const total = hasActive === false
+        ? 0
+        : Math.max(0, Math.floor(Number(state.total ?? state.total_count ?? state.count) || 0));
+      return {
+        total,
+        outputMethod: String(state.outputMethod ?? state.output_method ?? "sequence"),
+      };
+    } catch (_) {}
+  }
+  const widget = (origin?.widgets || []).find((w) => w?.name === "output_method");
+  const snap = typeof origin?.getSequenceSnapshot === "function"
+    ? origin.getSequenceSnapshot()
+    : origin?._sequenceSnapshot;
+  const files = Array.isArray(snap?.files) ? snap.files : Array.isArray(snap?.items) ? snap.items : [];
+  return { total: files.length, outputMethod: String(widget?.value || "sequence") };
+}
+
+// Effective generic total for display and for the next prompt round. A
+// third-party denominator comes from idle inference first, then the value
+// learned from the backend return for this exact link, then the running
+// round itself; unknown stays zero idle and provisional one while running.
+function genericTotal(node) {
+  const link = totalLinkOrigin(node);
+  const isLoader = Boolean(
+    link && nodeRole(link.origin) === "loader" && link.originSlotName.toUpperCase() === "TOTAL",
+  );
+  const loader = isLoader ? loaderLinkState(link.origin) : { total: 0, outputMethod: "sequence" };
+  let linkedTotal = 0;
+  if (link && !isLoader) {
+    const inferred = inferLinkedTimerTotal({
+      originSlotName: link.originSlotName,
+      widgets: link.origin.widgets || [],
+      knownOutput: knownLinkedOutput(link),
+    });
+    const learned =
+      node._iseqTimerLinkedTotal?.signature === linkedTotalSignature(link)
+        ? node._iseqTimerLinkedTotal.total
+        : 0;
+    const state = node._iseqTimerState;
+    const running =
+      state?.totalSource === "third-party" && state.isActive() ? state.total : 0;
+    linkedTotal = inferred > 0 ? inferred : learned > 0 ? learned : running;
+  }
+  return resolveGenericTimerTotal({
+    manualTotal: node._iseqTimerManualTotal ?? widgetTotal(node),
+    linkedKind: isLoader ? "loader" : link ? "third-party" : "",
+    loaderTotal: loader.total,
+    loaderOutputMethod: loader.outputMethod,
+    linkedTotal,
+  });
+}
+
+// Remember a backend-returned denominator for this exact link only; the
+// manual widget seed is never written by a linked value.
+function learnLinkedTotal(node, total) {
+  const link = totalLinkOrigin(node);
+  const value = Math.max(0, Math.floor(Number(total) || 0));
+  if (!link || value <= 0) return false;
+  if (nodeRole(link.origin) === "loader" && link.originSlotName.toUpperCase() === "TOTAL") {
+    return false;
+  }
+  node._iseqTimerLinkedTotal = { signature: linkedTotalSignature(link), total: value };
+  return true;
 }
 
 // Idle member total mirrors the loaded sequence; no sequence means zero.
+// The wired Queuer is authoritative, not the first Queuer in the graph.
+function memberQueuer(node) {
+  return queuerTotalLink(node)?.queuer || findActiveQueuerNode(node);
+}
+
 function memberTotal(node) {
-  const queuer = findActiveQueuerNode(node);
+  const queuer = memberQueuer(node);
   return Math.max(0, Math.floor(Number(queuer?._iseqTotal) || 0));
 }
 
@@ -105,6 +357,14 @@ export function registerTimerLogic(nodeType) {
     node._iseqUniversalPromptId = "";
     node._iseqCandidateStarts = new Map();
     node._iseqUniversalTerminals = new Map();
+    node._iseqTimerPendingLinkedTotals = new Map();
+    node._iseqTimerLinkedTotal = null;
+    node._iseqTimerLastGenericPromptId = "";
+    node._iseqTimerManualTotal = widgetTotal(node);
+    node._iseqTimerTotalLastValue = node._iseqTimerManualTotal;
+    node._iseqTimerTotalWriting = false;
+    node._iseqTimerRestoring = false;
+    node._iseqTimerTotalLinkSignature = totalLinkSignature(node);
     scheduleGraphIdentityReconcile(node);
 
     // Fresh state for every node; nothing is inherited from other Timers.
@@ -133,22 +393,42 @@ export function registerTimerLogic(nodeType) {
     const pushState = () => {
       if (node._iseqTimerDisposed || typeof node.updateUI !== "function") return;
       // An idle member Timer mirrors the Queuer total, not the widget default.
-      if (isMemberNode(node) && state.status === "READY" && state.current === 0) {
+      if (isMemberTimer(node) && state.status === "READY" && state.current === 0) {
         const total = memberTotal(node);
         if (total > 0) state.total = total;
+      } else if (!isMemberTimer(node)) {
+        // Idle generic totals follow their source: Loader, linked, manual.
+        const effective = genericTotal(node);
+        state.setIdleTotal(effective.idleTotal, {
+          totalSource: effective.source,
+          batchFull: effective.batchFull,
+        });
       }
       const mode = node.properties?.displayMode || "COMPUTE";
       node.updateUI({
         timeStr: formatTimerMs(state.displayMs(mode)),
         statusText: state.displayText(),
         statusColor: statusColor(state),
-        isMember: isMemberNode(node),
+        isMember: isMemberTimer(node),
         isFlashing: Boolean(node._flashTime && Date.now() - node._flashTime < FLASH_DURATION_MS),
       });
     };
     node._iseqPushTimerState = pushState;
 
+    // The live member snapshot is stashed in module state so a workflow
+    // switch that recreates this node adopts running clocks, not a freeze.
+    const stashLiveTimer = () => {
+      if (!state.isActive() || state.channel !== "DEDICATED") return;
+      refreshIdentity();
+      const key = timerRunSessionKey(state.workflowUid, state.nodeUid);
+      if (!key) return;
+      node._iseqTimerSessionKey = key;
+      stashTimerRunSession(key, { ...state.snapshot(), node_uid: state.nodeUid });
+    };
+    node._iseqStashLiveTimer = stashLiveTimer;
+
     const persist = (immediate = false) => {
+      stashLiveTimer();
       if (node._iseqTimerDisposed || !isMemberNode(node)) return;
       refreshIdentity();
       const queuer = findActiveQueuerNode(node);
@@ -179,20 +459,68 @@ export function registerTimerLogic(nodeType) {
     };
 
     node.resetTimerState = () => {
+      clearTimerRunSession(
+        node._iseqTimerSessionKey || timerRunSessionKey(state.workflowUid, state.nodeUid),
+      );
       // A debounced pre-Reset write must not recreate a deleted snapshot.
       if (node._iseqTimerPersistTimer) {
         clearTimeout(node._iseqTimerPersistTimer);
         node._iseqTimerPersistTimer = null;
       }
-      state.reset(isMemberNode(node) ? memberTotal(node) : 0);
+      const member = isMemberTimer(node);
+      if (member) {
+        state.reset(memberTotal(node), { totalSource: "member", batchFull: false });
+      } else {
+        const effective = genericTotal(node);
+        state.reset(effective.idleTotal, {
+          totalSource: effective.source,
+          batchFull: effective.batchFull,
+        });
+      }
       refreshIdentity();
       node._iseqUniversalPromptId = "";
+      node._iseqTimerLastGenericPromptId = "";
+      node._iseqTimerPendingLinkedTotals?.clear();
       const key = buildNodeStateKey(node, HUB_SECTIONS.TIMER);
       clearReloadTransientState(node, HUB_SECTIONS.TIMER, key);
       clearSavedWorkflowViewState(node, HUB_SECTIONS.TIMER);
-      if (isMemberNode(node)) persist(true);
+      if (isMemberTimer(node)) persist(true);
       pushState();
     };
+
+    // A manual total edit resets an idle generic Timer to [0/N] or [0/0].
+    const bindTotalWidget = () => {
+      const widget = (node.widgets || []).find((w) => w?.name === "total_images");
+      if (!widget || widget._iseqTimerBound) return;
+      widget._iseqTimerBound = true;
+      const origCallback = widget.callback;
+      widget.callback = function (value) {
+        const result = origCallback ? origCallback.apply(this, arguments) : undefined;
+        const next = Math.max(0, Math.floor(Number(value ?? widget.value) || 0));
+        node._iseqTimerManualTotal = next;
+        if (node._iseqTimerTotalWriting) {
+          // The auto-jump write already set the manual seed; it must not
+          // reset the run that is about to start.
+          node._iseqTimerTotalLastValue = next;
+          return result;
+        }
+        const changed = next !== node._iseqTimerTotalLastValue;
+        node._iseqTimerTotalLastValue = next;
+        if (!changed && node._iseqTimerRestoring) {
+          // Host re-applying the stored value during restore; no reset.
+          pushState();
+          return result;
+        }
+        if (!isMemberTimer(node) && !state.isActive() && !totalLinkOrigin(node)) {
+          node.resetTimerState();
+        } else {
+          pushState();
+        }
+        return result;
+      };
+    };
+    node._iseqBindTimerTotalWidget = bindTotalWidget;
+    bindTotalWidget();
 
     node.onModeChanged = () => pushState();
     node.onColorChanged = () => pushState();
@@ -203,7 +531,7 @@ export function registerTimerLogic(nodeType) {
       const isDoubleClick =
         node._lastDigitClick > 0 && now - node._lastDigitClick < DOUBLE_CLICK_MS;
       node._lastDigitClick = isDoubleClick ? 0 : now;
-      if (isMemberNode(node)) {
+      if (isMemberTimer(node)) {
         // Member clocks cannot pause or reset by hand; only Queuer Reset clears them.
         if (state.computePaused) state.resumeCompute(now);
         node._flashTime = now;
@@ -211,7 +539,11 @@ export function registerTimerLogic(nodeType) {
         return;
       }
       if (isDoubleClick) {
-        node.resetTimerState();
+        // Running generic Timers reset clocks only; the count and the claimed
+        // prompt keep going. Stopped, completed, or interrupted Timers clear
+        // clocks and count together and stay stopped.
+        if (!state.manualReset(now)) node.resetTimerState();
+        else pushState();
         return;
       }
       if (mode === "COMPUTE" && state.isActive()) {
@@ -224,11 +556,53 @@ export function registerTimerLogic(nodeType) {
     };
 
     const restoreMemberState = async () => {
-      if (node._iseqTimerDisposed || node._iseqTimerRestored) return false;
+      if (node._iseqTimerDisposed) return false;
+      if (node._iseqTimerRestored && state.isActive()) return false;
       if (!isMemberNode(node)) return false;
       refreshIdentity();
       if (!state.nodeUid) return false;
+      const stashKey = timerRunSessionKey(state.workflowUid, state.nodeUid);
+      const stashed = findTimerRunSession(state.workflowUid, state.nodeUid);
+      if (stashed) {
+        const activeId = Array.isArray(stashed.active_prompt_ids)
+          ? stashed.active_prompt_ids[0]
+          : "";
+        const session = activeId ? queuerRunSessions.getByPrompt(activeId) : null;
+        const seenCurrent = state.current;
+        const seenCompleted = state.completedSteps;
+        if (state.adoptRunningSnapshot(stashed, { terminalAt: session?.terminalAt || 0 })) {
+          // A tick that landed before adoption must not regress.
+          state.syncProgress({
+            total: state.total,
+            current: Math.max(seenCurrent, state.current),
+            completed: Math.max(seenCompleted, state.completedSteps),
+          });
+          node._iseqTimerSessionKey = stashKey;
+          node._iseqTimerRestored = true;
+          pushState();
+          return true;
+        }
+      }
+      if (node._iseqTimerRestored) return false;
       node._iseqTimerRestored = true;
+      // A section miss or an empty READY entry never overwrites progress
+      // already on this node (interrupt clocks and count included).
+      const stateHasProgress =
+        state.completedSteps > 0 ||
+        state.current > 0 ||
+        state.computeMs() > 0 ||
+        state.totalMs() > 0 ||
+        ["INTERRUPT", "COMPLETED", "ERROR"].includes(state.status);
+      const restoreEntry = (entry) => {
+        if (!entry || typeof entry !== "object") return false;
+        const entryProgress =
+          Math.max(0, Math.floor(Number(entry.completed_steps ?? entry.completedSteps) || 0)) +
+          Math.max(0, Math.floor(Number(entry.current) || 0)) +
+          Math.max(0, Number(entry.compute_ms ?? entry.computeMs) || 0) +
+          Math.max(0, Number(entry.total_ms ?? entry.totalMs) || 0);
+        if (stateHasProgress && entryProgress <= 0) return false;
+        return state.restoreSnapshot(entry);
+      };
       const epoch = node._iseqTimerEpoch;
       const queuer = findActiveQueuerNode(node);
       if (!queuer) return false;
@@ -248,7 +622,31 @@ export function registerTimerLogic(nodeType) {
         const fromSection =
           section && (!sectionUid || sectionUid === state.nodeUid) ? section : null;
         const entry = fromCheckpoint || fromSection;
-        if (entry && state.restoreSnapshot(entry)) {
+        const liveEntry =
+          fromSection && String(fromSection.status || "").toUpperCase() === "RUNNING"
+            ? fromSection
+            : entry;
+        const liveActiveId = Array.isArray(liveEntry?.active_prompt_ids)
+          ? liveEntry.active_prompt_ids[0]
+          : "";
+        const liveSession = liveActiveId ? queuerRunSessions.getByPrompt(liveActiveId) : null;
+        const seenCurrent = state.current;
+        const seenCompleted = state.completedSteps;
+        if (
+          liveEntry &&
+          String(liveEntry.status || "").toUpperCase() === "RUNNING" &&
+          liveSession &&
+          state.adoptRunningSnapshot(liveEntry, { terminalAt: liveSession.terminalAt || 0 })
+        ) {
+          state.syncProgress({
+            total: state.total,
+            current: Math.max(seenCurrent, state.current),
+            completed: Math.max(seenCompleted, state.completedSteps),
+          });
+          pushState();
+          return true;
+        }
+        if (entry && restoreEntry(entry)) {
           pushState();
           return true;
         }
@@ -258,7 +656,7 @@ export function registerTimerLogic(nodeType) {
       if (
         reloadSnap &&
         String(reloadSnap.node_uid ?? reloadSnap.nodeUid ?? state.nodeUid) === state.nodeUid &&
-        state.restoreSnapshot(reloadSnap)
+        restoreEntry(reloadSnap)
       ) {
         pushState();
         return true;
@@ -267,7 +665,7 @@ export function registerTimerLogic(nodeType) {
       if (
         savedView &&
         String(savedView.node_uid ?? savedView.nodeUid ?? "") === state.nodeUid &&
-        state.restoreSnapshot(savedView)
+        restoreEntry(savedView)
       ) {
         pushState();
         return true;
@@ -314,6 +712,8 @@ export function registerTimerLogic(nodeType) {
           checkpointId: detail.checkpointId || "",
           resumed,
           channel: "DEDICATED",
+          batchFull: false,
+          totalSource: "member",
         });
         if (detail.completedCount != null || detail.completed != null) {
           state.syncProgress({ completed: detail.completedCount ?? detail.completed });
@@ -327,11 +727,17 @@ export function registerTimerLogic(nodeType) {
           current: detail.current,
           completed: detail.completedCount ?? detail.completed,
         });
+        if (!state.isActive()) {
+          state.status = "RUNNING";
+          state.phase = "RUNNING";
+          if (state.totalStartedAt <= 0) state.totalStartedAt = Date.now();
+        }
         persist();
         pushState();
       },
       [HUB_EVENTS.QUEUE_END]: (detail) => {
         state.markCompleted(detail.total || state.total);
+        clearTimerRunSession(node._iseqTimerSessionKey);
         persist(true);
         pushState();
       },
@@ -342,6 +748,7 @@ export function registerTimerLogic(nodeType) {
           completed: detail.completedCount ?? detail.completed,
         });
         state.markStopped("INTERRUPT");
+        clearTimerRunSession(node._iseqTimerSessionKey);
         persist(true);
         pushState();
       },
@@ -362,10 +769,17 @@ export function registerTimerLogic(nodeType) {
         persist(true);
         pushState();
       },
-      [HUB_EVENTS.CHECKPOINT_CLEAR]: () => {
+      [HUB_EVENTS.CHECKPOINT_CLEAR]: (detail) => {
         lastResumeNonce = "";
         node._iseqTimerEpoch = (node._iseqTimerEpoch || 0) + 1;
         node.resetTimerState();
+        // Reset resyncs Queuer slot counts before clearing; mirror that
+        // total so the member Timer idles at [0/N], not the cleared round.
+        const total = Math.max(0, Math.floor(Number(detail?.total) || 0));
+        if (isMemberTimer(node) && total > 0 && state.current === 0) {
+          state.total = total;
+          pushState();
+        }
       },
       [HUB_EVENTS.HOLD_CHANGE]: (detail) => {
         state.syncProgress({ total: detail.total, current: detail.index });
@@ -377,7 +791,7 @@ export function registerTimerLogic(nodeType) {
         pushState();
       },
       [HUB_EVENTS.SEQUENCE_CHANGED]: (detail) => {
-        if (!isMemberNode(node) || state.isActive()) return;
+        if (!isMemberTimer(node) || state.isActive()) return;
         const total =
           detail.total != null
             ? Math.max(0, Math.floor(Number(detail.total) || 0))
@@ -390,16 +804,35 @@ export function registerTimerLogic(nodeType) {
       [HUB_EVENTS.PROMPT_CLAIMED]: (detail, meta) => {
         const promptId = detail.promptId || meta.promptId;
         if (!promptId) return;
-        if (detail.phase === "started") {
+        // A claimed Queue All prompt carries the round total and index;
+        // initializing from it on submit/start keeps the first frame at
+        // [1/N] on a fresh round even if QUEUE_START never arrived.
+        const beginClaimedQueuePrompt = () => {
+          if (detail.kind && detail.kind !== "queue_all") return;
+          state.beginMemberPrompt({
+            total: detail.total || memberTotal(node),
+            index: detail.index || detail.current || 1,
+            completed: detail.completedCount ?? detail.completed ?? null,
+            runId: meta.runId || "",
+          });
+        };
+        if (detail.phase === "submitted") {
+          beginClaimedQueuePrompt();
+          stashLiveTimer();
+        } else if (detail.phase === "started") {
+          beginClaimedQueuePrompt();
           if (detail.kind === "manual" && !state.isActive()) {
             state.startRun({
               total: detail.total || memberTotal(node),
               startStep: detail.index || 1,
               runId: meta.runId,
               channel: "DEDICATED",
+              batchFull: false,
+              totalSource: "member",
             });
           }
           state.promptStarted(promptId, detail.startedAt || Date.now());
+          stashLiveTimer();
         } else if (detail.phase === "finished") {
           state.promptFinished(promptId);
           if (detail.kind === "manual" && detail.outcome === "success") {
@@ -432,21 +865,87 @@ export function registerTimerLogic(nodeType) {
       // --- Universal Prompt Timing ---
 
       const onExecutionStart = async (event) => {
-        if (node._iseqTimerDisposed || isMemberNode(node)) return;
+        if (node._iseqTimerDisposed) return;
         const promptId = promptIdFromEvent(event);
         if (!promptId) return;
         const startedAt = Date.now();
+        if (isMemberTimer(node)) {
+          // Member prompts never take the generic path: an unknown linked
+          // total there runs as [1/1] and would overwrite the member
+          // round. During Queue All the wired Queuer's live total and
+          // index initialize a fresh round on the first frame (a
+          // completed previous round included) and only sync a
+          // continuing one; Hold and manual prompts stay with the
+          // claimed-prompt handler above.
+          const queuer = memberQueuer(node);
+          const mode = String(queuer?._iseqMode || "");
+          if (queuer && (mode === "AUTO_RUNNING" || mode === "STOPPING")) {
+            // Host execution events are global: only this Queuer's claimed
+            // prompt, or a prompt proven to contain this Timer, may open
+            // or sync the member round.
+            const claim = promptClaims.claimOf(promptId);
+            const claimedHere = Boolean(
+              claim &&
+                (claim.sourceNodeUid === readNodeUid(queuer, "queuer") ||
+                  claim.memberNodeUids?.has(readNodeUid(node, "timer"))),
+            );
+            const claimIdentityKnown = Boolean(
+              claim && (claim.sourceNodeUid || claim.memberNodeUids?.size > 0),
+            );
+            const owned =
+              claimedHere ||
+              (!claimIdentityKnown &&
+                promptEntryBelongsToNode(
+                  await lookupPromptEntryFast(promptId, comfyGetJson),
+                  node,
+                  { classType: "ImageSeqTimer" },
+                ));
+            if (owned && !node._iseqTimerDisposed && isMemberTimer(node)) {
+              state.beginMemberPrompt({
+                total: memberTotal(node),
+                index:
+                  typeof queuer._getIndex === "function" ? queuer._getIndex() || 1 : 1,
+                completed: queuer._iseqCompletedCount ?? null,
+                runId: queuer._iseqRunId || "",
+                now: startedAt,
+              });
+              state.promptStarted(promptId, startedAt);
+              stashLiveTimer();
+              pushState();
+            }
+          }
+          return;
+        }
         node._iseqCandidateStarts.set(promptId, startedAt);
-        const owned = await promptBelongsToNode(promptId, node, {
-          classType: "ImageSeqTimer",
-        });
+        // Claimed prompts use the registry; unclaimed terminal prompts are
+        // proven from queue and history in parallel before history lags.
+        const owned = promptClaims.claimOf(promptId)
+          ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqTimer" })
+          : promptEntryBelongsToNode(
+              await lookupPromptEntryFast(promptId, comfyGetJson),
+              node,
+              { classType: "ImageSeqTimer" },
+            );
         node._iseqCandidateStarts.delete(promptId);
-        if (!owned || node._iseqTimerDisposed || isMemberNode(node)) return;
+        if (!owned || node._iseqTimerDisposed || isMemberTimer(node)) {
+          node._iseqTimerPendingLinkedTotals.delete(promptId);
+          return;
+        }
         node._iseqUniversalPromptId = promptId;
-        state.startRun({
-          total: widgetTotal(node),
-          startStep: 1,
-          channel: "UNIVERSAL",
+        node._iseqTimerLastGenericPromptId = promptId;
+        // An executed return that beat the ownership proof already carries
+        // this prompt's wired total; learn it before resolving the round.
+        const pendingTotal = node._iseqTimerPendingLinkedTotals.get(promptId);
+        node._iseqTimerPendingLinkedTotals.delete(promptId);
+        if (pendingTotal > 0) learnLinkedTotal(node, pendingTotal);
+        // Only a proven direct run of this Timer may jump an unlinked
+        // zero total to 1; linked totals and a manual N are left alone.
+        autoJumpTimerTotal(node);
+        const effective = genericTotal(node);
+        state.beginGenericPrompt({
+          total: effective.runTotal,
+          batchFull: effective.batchFull,
+          totalSource: effective.source,
           now: startedAt,
         });
         state.promptStarted(promptId, startedAt);
@@ -454,16 +953,28 @@ export function registerTimerLogic(nodeType) {
         node._iseqUniversalTerminals.delete(promptId);
         if (terminal) {
           node._iseqUniversalPromptId = "";
-          state.promptFinished(promptId);
-          if (terminal === "execution_success") state.markCompleted(widgetTotal(node));
-          else state.markStopped(terminal === "execution_error" ? "ERROR" : "INTERRUPT");
+          state.finishGenericPrompt(
+            promptId,
+            terminal === "execution_success"
+              ? "success"
+              : terminal === "execution_error" ? "error" : "interrupt",
+          );
         }
         pushState();
       };
       const onTerminal = (type) => (event) => {
-        if (node._iseqTimerDisposed || isMemberNode(node)) return;
+        if (node._iseqTimerDisposed) return;
         const promptId = promptIdFromEvent(event);
         if (!promptId) return;
+        if (isMemberTimer(node)) {
+          // Member outcomes are governed by the Queuer tick/end/interrupt
+          // envelopes; the host terminal only stops this prompt's COMPUTE
+          // accumulation, it never finishes a generic round.
+          void type;
+          if (state.activePromptIds.has(promptId)) state.promptFinished(promptId);
+          pushState();
+          return;
+        }
         if (promptId !== node._iseqUniversalPromptId) {
           node._iseqUniversalTerminals.set(promptId, type);
           if (node._iseqUniversalTerminals.size > 16) {
@@ -472,12 +983,73 @@ export function registerTimerLogic(nodeType) {
           return;
         }
         node._iseqUniversalPromptId = "";
-        state.promptFinished(promptId);
-        if (type === "execution_success") state.markCompleted(widgetTotal(node));
-        else state.markStopped(type === "execution_error" ? "ERROR" : "INTERRUPT");
+        state.finishGenericPrompt(
+          promptId,
+          type === "execution_success"
+            ? "success"
+            : type === "execution_error" ? "error" : "interrupt",
+        );
         pushState();
       };
+      // The backend return echoes the actual wired total_images value.
+      // Intake runs here, prompt-checked like Viewer/Saver, never through
+      // the identity-less onExecuted: another workflow's prompt must not
+      // set this Timer's denominator. Only a third-party link consumes it;
+      // member, Loader batch, manual, and auto totals are governed above.
+      const onExecutedTotal = async (event) => {
+        if (node._iseqTimerDisposed || isMemberTimer(node)) return;
+        const detail = event?.detail || {};
+        if (String(detail.node) !== String(node.id) || !detail.output) return;
+        const promptId = promptIdFromEvent(event);
+        if (!promptId) return;
+        const raw = Array.isArray(detail.output.total_images)
+          ? detail.output.total_images[0]
+          : detail.output.total_images;
+        const total = Math.floor(Number(raw));
+        if (!Number.isFinite(total) || total <= 0) return;
+        const link = totalLinkOrigin(node);
+        if (!link) return;
+        if (
+          nodeRole(link.origin) === "loader" &&
+          link.originSlotName.toUpperCase() === "TOTAL"
+        ) {
+          return;
+        }
+        const owned = promptClaims.claimOf(promptId)
+          ? await promptBelongsToNode(promptId, node, { classType: "ImageSeqTimer" })
+          : promptEntryBelongsToNode(
+              await lookupPromptEntryFast(promptId, comfyGetJson),
+              node,
+              { classType: "ImageSeqTimer" },
+            );
+        if (!owned || node._iseqTimerDisposed || isMemberTimer(node)) return;
+        if (
+          node._iseqCandidateStarts.has(promptId) ||
+          node._iseqUniversalTerminals.has(promptId)
+        ) {
+          // The round has not begun yet; execution_start consumes this.
+          node._iseqTimerPendingLinkedTotals.set(promptId, total);
+          if (node._iseqTimerPendingLinkedTotals.size > 16) {
+            node._iseqTimerPendingLinkedTotals.delete(
+              node._iseqTimerPendingLinkedTotals.keys().next().value,
+            );
+          }
+          return;
+        }
+        // A return for an older prompt must not overwrite a newer round.
+        if (
+          promptId !== node._iseqUniversalPromptId &&
+          promptId !== node._iseqTimerLastGenericPromptId
+        ) {
+          return;
+        }
+        if (state.applyExecutedLinkedTotal(total)) {
+          learnLinkedTotal(node, total);
+          pushState();
+        }
+      };
       const universalListeners = [
+        ["executed", onExecutedTotal],
         ["execution_start", onExecutionStart],
         ["execution_success", onTerminal("execution_success")],
         ["execution_error", onTerminal("execution_error")],
@@ -523,6 +1095,20 @@ export function registerTimerLogic(nodeType) {
     const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
     scheduleGraphIdentityReconcile(this);
     if (!this._iseqTimerDisposed) {
+      // Restored links are not a manual connection and must not reset state.
+      // A restored 0 is the manual seed like any other: unlinked, it jumps
+      // to 1 on the next direct run, same as a default or hand-set 0.
+      this._iseqTimerManualTotal = widgetTotal(this);
+      this._iseqTimerTotalLastValue = this._iseqTimerManualTotal;
+      this._iseqBindTimerTotalWidget?.();
+      this._iseqTimerTotalLinkSignature = totalLinkSignature(this);
+      this._iseqTimerRestoring = true;
+      if (this._iseqTimerRestoreTimer) clearTimeout(this._iseqTimerRestoreTimer);
+      this._iseqTimerRestoreTimer = setTimeout(() => {
+        this._iseqTimerRestoring = false;
+        this._iseqTimerRestoreTimer = null;
+        this._iseqPushTimerState?.();
+      }, 1200);
       // Defer until links exist so membership reads true on workflow switch.
       setTimeout(() => {
         if (!this._iseqTimerDisposed) {
@@ -534,44 +1120,77 @@ export function registerTimerLogic(nodeType) {
     return ret;
   };
 
-  nodeType.prototype.onConnectionsChange = function () {
+  nodeType.prototype.onConnectionsChange = function (type, slotIndex, connected, linkInfo, ioInfo) {
     const ret = origOnConnectionsChange
       ? origOnConnectionsChange.apply(this, arguments)
       : undefined;
-    if (!this._iseqTimerDisposed) {
-      if (isMemberNode(this)) {
-        if (this._iseqTimerState?.computePaused) this._iseqTimerState.resumeCompute(Date.now());
-        queueMicrotask(() => this._iseqRestoreTimer?.());
-      }
-      else if (this._iseqTimerState?.status === "READY") {
-        this._iseqTimerState.total = 0;
-      }
+    if (this._iseqTimerDisposed) return ret;
+    const isInput = type === 1 || type === "input";
+    const inputName = isInput
+      ? String(ioInfo?.name || this.inputs?.[slotIndex]?.name || "")
+      : "";
+    // Passthrough wiring never changes membership, totals, or clocks.
+    if (inputName === "passthrough") {
       this._iseqPushTimerState?.();
+      return ret;
     }
+    const linkSignature = inputName === "total_images" ? totalLinkSignature(this) : null;
+    const sameLinkSignature =
+      linkSignature != null && linkSignature === this._iseqTimerTotalLinkSignature;
+    if (linkSignature != null) this._iseqTimerTotalLinkSignature = linkSignature;
+    if (isMemberTimer(this)) {
+      if (this._iseqTimerState?.computePaused) this._iseqTimerState.resumeCompute(Date.now());
+      queueMicrotask(() => this._iseqRestoreTimer?.());
+      this._iseqPushTimerState?.();
+      return ret;
+    }
+    if (inputName && inputName !== "total_images") {
+      this._iseqPushTimerState?.();
+      return ret;
+    }
+    const state = this._iseqTimerState;
+    if (state?.isActive()) {
+      // A running round keeps its clocks and count; only a direct Loader
+      // link may refresh the denominator and batch display mode in flight.
+      // A third-party denominator corrects at the next prompt or executed
+      // return, and disconnect fallback applies to the next round.
+      const effective = genericTotal(this);
+      if (effective.source === "loader" && effective.idleTotal > 0) {
+        state.total = effective.idleTotal;
+        state.batchFull = effective.batchFull;
+        state.totalSource = "loader";
+      }
+    } else if (
+      !this._iseqTimerRestoring &&
+      inputName === "total_images" &&
+      !sameLinkSignature
+    ) {
+      // Manual connect or disconnect re-initializes a stopped generic Timer.
+      // A refired event for the unchanged link (remount, wheel zoom)
+      // keeps interrupted clocks and count:
+      // Loader or inferable third-party [0/N], unknown third-party [0/0]
+      // until the first executed return, disconnect back to the manual seed.
+      this.resetTimerState?.();
+      return ret;
+    }
+    this._iseqPushTimerState?.();
     return ret;
   };
 
   nodeType.prototype.onExecuted = function (message) {
     const ret = origOnExecuted ? origOnExecuted.apply(this, arguments) : undefined;
-    // Backend total only refines the display; timing is prompt-owned.
-    const rawTotal = Array.isArray(message?.total_images)
-      ? message.total_images[0]
-      : message?.total_images;
-    if (
-      !this._iseqTimerDisposed &&
-      this._iseqTimerState &&
-      !isMemberNode(this) &&
-      Number(rawTotal) > 0 &&
-      this._iseqTimerState.status === "READY"
-    ) {
-      this._iseqTimerState.total = Math.floor(Number(rawTotal));
-      this._iseqPushTimerState?.();
-    }
+    // Backend total intake runs through the prompt-checked executed
+    // listener above; this identity-less hook must not set a denominator.
+    void message;
     return ret;
   };
 
   nodeType.prototype.onRemoved = function () {
+    // Workflow switch destroys this node; stash the live member run so the
+    // recreated Timer adopts continuous clocks and count on return.
+    this._iseqStashLiveTimer?.();
     this._iseqTimerDisposed = true;
+    if (this._iseqTimerRestoreTimer) clearTimeout(this._iseqTimerRestoreTimer);
     this._iseqTimerCleanup?.();
     this._iseqTimerCleanup = null;
     this._iseqTimerUiCleanup?.();
@@ -581,3 +1200,4 @@ export function registerTimerLogic(nodeType) {
   };
 }
 
+export const registerTimer = registerTimerLogic;

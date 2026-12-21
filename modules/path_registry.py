@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # modules/path_registry.py
 # Configurable material roots and registered source paths gating browse/list/image/thumb.
 # @layer backend
-# @version v1.0.2.20261217.1 | @date 2026-12-17 | Stage 4 material roots plus persisted source registry
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Timestamped registry with missing and stale cleanup
 
 from __future__ import annotations
 
@@ -19,9 +20,11 @@ _REGISTRY_FILE = _CONFIG_DIR / "source_registry.json"
 _LOCK = threading.RLock()
 _MAX_DIRS = 2000
 _MAX_FILES = 50000
+_MAX_AGE_SEC = 90 * 24 * 3600
+_CLEANUP_INTERVAL_SEC = 24 * 3600
 
 # In-memory registry cache; the JSON file is the durable copy across restarts.
-_cache: dict[str, Any] = {"mtime": None, "dirs": [], "files": []}
+_cache: dict[str, Any] = {"mtime": None, "dirs": [], "files": [], "last_cleanup": 0.0}
 
 
 def _norm(path: str) -> str:
@@ -141,6 +144,20 @@ def is_within_material_roots(path: str, default_roots: Iterable[str] = ()) -> bo
 
 # --- Registered source paths ---
 
+# Entries carry registered_at and last_used_at; legacy string lists migrate
+# with the migration time so they are not instantly treated as long unused.
+def _entry(raw: Any, now: float) -> dict[str, Any] | None:
+    if isinstance(raw, str) and raw.strip():
+        return {"path": _norm(raw), "registered_at": now, "last_used_at": now}
+    if isinstance(raw, dict) and str(raw.get("path") or "").strip():
+        registered = float(raw.get("registered_at") or now)
+        return {
+            "path": _norm(str(raw["path"])),
+            "registered_at": registered,
+            "last_used_at": float(raw.get("last_used_at") or registered),
+        }
+    return None
+
 
 def _load_registry_locked() -> None:
     try:
@@ -150,8 +167,9 @@ def _load_registry_locked() -> None:
     if _cache["mtime"] == mtime and mtime is not None:
         return
     doc = _read_json(_REGISTRY_FILE) if mtime is not None else {}
-    _cache["dirs"] = [p for p in doc.get("dirs", []) if isinstance(p, str) and p]
-    _cache["files"] = [p for p in doc.get("files", []) if isinstance(p, str) and p]
+    now = time.time()
+    _cache["dirs"] = [e for e in (_entry(v, now) for v in doc.get("dirs", [])) if e]
+    _cache["files"] = [e for e in (_entry(v, now) for v in doc.get("files", [])) if e]
     _cache["mtime"] = mtime
 
 
@@ -159,7 +177,7 @@ def _persist_registry_locked() -> None:
     _write_json_atomic(
         _REGISTRY_FILE,
         {
-            "version": 1,
+            "version": 2,
             "dirs": _cache["dirs"][-_MAX_DIRS:],
             "files": _cache["files"][-_MAX_FILES:],
             "updated_at": int(time.time() * 1000),
@@ -171,29 +189,86 @@ def _persist_registry_locked() -> None:
         _cache["mtime"] = None
 
 
+def _cleanup_locked(now: float, max_age_sec: float = _MAX_AGE_SEC) -> int:
+    """Drop missing paths and entries unused beyond the age limit."""
+    removed = 0
+    for bucket, exists in (("dirs", os.path.isdir), ("files", os.path.isfile)):
+        kept = []
+        for entry in _cache[bucket]:
+            stale = now - float(entry.get("last_used_at") or 0) > max_age_sec
+            if stale or not exists(entry["path"]):
+                removed += 1
+                continue
+            kept.append(entry)
+        _cache[bucket] = kept
+    _cache["last_cleanup"] = now
+    return removed
+
+
+def cleanup_source_registry(
+    now: float | None = None, max_age_sec: float = _MAX_AGE_SEC
+) -> int:
+    """Explicit registry cleanup; snapshot reads re-register live sources."""
+    with _LOCK:
+        _load_registry_locked()
+        removed = _cleanup_locked(time.time() if now is None else now, max_age_sec)
+        if removed:
+            try:
+                _persist_registry_locked()
+            except OSError:
+                pass
+        return removed
+
+
 def register_sources(
     files: Iterable[str] = (), dirs: Iterable[str] = ()
 ) -> int:
-    """Register source files and source directories; returns how many entries were new."""
+    """Register sources; a registered directory covers its files wholesale."""
     added = 0
+    now = time.time()
     with _LOCK:
         _load_registry_locked()
-        for bucket, values, cap in (
-            ("dirs", dirs, _MAX_DIRS),
-            ("files", files, _MAX_FILES),
-        ):
-            known = {_key(p) for p in _cache[bucket]}
-            for raw in values:
-                if not isinstance(raw, str) or not raw.strip():
-                    continue
-                path = _norm(raw)
-                if _key(path) in known:
-                    continue
-                known.add(_key(path))
-                _cache[bucket].append(path)
-                added += 1
-            _cache[bucket] = _cache[bucket][-cap:]
-        if added:
+        removed = 0
+        if now - float(_cache.get("last_cleanup") or 0) > _CLEANUP_INTERVAL_SEC:
+            removed = _cleanup_locked(now)
+        dir_entries = { _key(e["path"]): e for e in _cache["dirs"] }
+        for raw in dirs:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            path = _norm(raw)
+            existing = dir_entries.get(_key(path))
+            if existing:
+                existing["last_used_at"] = now
+                continue
+            entry = {"path": path, "registered_at": now, "last_used_at": now}
+            _cache["dirs"].append(entry)
+            dir_entries[_key(path)] = entry
+            added += 1
+        _cache["dirs"] = _cache["dirs"][-_MAX_DIRS:]
+        # Files under a registered directory need no per-file entry.
+        before = len(_cache["files"])
+        _cache["files"] = [
+            e for e in _cache["files"]
+            if not any(_is_within(e["path"], d["path"]) for d in _cache["dirs"])
+        ]
+        removed += before - len(_cache["files"])
+        file_entries = {_key(e["path"]): e for e in _cache["files"]}
+        for raw in files:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            path = _norm(raw)
+            if any(_is_within(path, d["path"]) for d in _cache["dirs"]):
+                continue
+            existing = file_entries.get(_key(path))
+            if existing:
+                existing["last_used_at"] = now
+                continue
+            entry = {"path": path, "registered_at": now, "last_used_at": now}
+            _cache["files"].append(entry)
+            file_entries[_key(path)] = entry
+            added += 1
+        _cache["files"] = _cache["files"][-_MAX_FILES:]
+        if added or removed:
             try:
                 _persist_registry_locked()
             except OSError:
@@ -206,11 +281,18 @@ def is_registered_source(path: str) -> bool:
     if not path:
         return False
     target = _key(path)
+    now = time.time()
     with _LOCK:
         _load_registry_locked()
-        if target in {_key(p) for p in _cache["files"]}:
-            return True
-        return any(_is_within(path, d) for d in _cache["dirs"])
+        for entry in _cache["files"]:
+            if target == _key(entry["path"]):
+                entry["last_used_at"] = now
+                return True
+        for entry in _cache["dirs"]:
+            if _is_within(path, entry["path"]):
+                entry["last_used_at"] = now
+                return True
+        return False
 
 
 def extract_snapshot_source_paths(doc: Any) -> tuple[list[str], list[str]]:
@@ -257,6 +339,7 @@ def register_snapshot_sources(doc: Any) -> int:
 
 __all__ = [
     "add_material_root",
+    "cleanup_source_registry",
     "extract_snapshot_source_paths",
     "get_material_roots",
     "is_registered_source",

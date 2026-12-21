@@ -1,14 +1,17 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend
-# @version v1.0.2.20261218.11 | @date 2026-12-18 | Stored upload kind survives section re-normalization
+# @version v1.0.3.20261220.10 | @date 2026-12-20 | slim disk codec, expanded on read
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import threading
+from datetime import datetime
 import time
 import unicodedata
 import uuid
@@ -58,6 +61,21 @@ def _str(value: Any) -> str:
 
 def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _saved_at_ms(v: dict[str, Any]) -> str:
+    """saved_at is epoch milliseconds; legacy date strings parse back to ms."""
+    for key in ("saved_at", "savedAt", "timestamp"):
+        n = _num(v.get(key))
+        if n > 0:
+            return str(int(n))
+    raw = _str(v.get("saved_at") or v.get("savedAt") or v.get("created"))
+    for fmt in ("%m/%d/%Y, %I:%M %p", "%m/%d/%Y, %I:%M:%S %p", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return str(int(datetime.strptime(raw, fmt).timestamp() * 1000))
+        except ValueError:
+            continue
+    return ""
 
 
 def normalize_path(raw: Any = "") -> str:
@@ -178,7 +196,8 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
 def normalize_queuer_section(payload: Any = None) -> dict[str, Any]:
     base = _obj(payload)
     index = max(0, _int(base.get("index", base.get("current_index", base.get("currentIndex")))))
-    completed = max(0, _int(base.get("completed", base.get("completed_count", base.get("completedCount"))), index))
+    # Completed never borrows the cursor index when missing.
+    completed = max(0, _int(base.get("completed", base.get("completed_count", base.get("completedCount")))))
     slots_raw = base.get("slot_counts") or base.get("slotCounts")
     slots = [max(0, _int(slots_raw[i])) if isinstance(slots_raw, list) and i < len(slots_raw) else 0 for i in range(3)]
     if not isinstance(slots_raw, list):
@@ -199,6 +218,11 @@ def normalize_queuer_section(payload: Any = None) -> dict[str, Any]:
         out["hold_mode"] = hold_mode
     if base.get("checkpoint_id") or base.get("checkpointId"):
         out["checkpoint_id"] = _str(base.get("checkpoint_id") or base.get("checkpointId"))
+    # Live run identity for workflow-switch adoption by a recreated Queuer.
+    if base.get("active_prompt_id") or base.get("activePromptId"):
+        out["active_prompt_id"] = _str(base.get("active_prompt_id") or base.get("activePromptId"))
+    if base.get("run_id") or base.get("runId"):
+        out["run_id"] = _str(base.get("run_id") or base.get("runId"))
     return out
 
 
@@ -279,7 +303,7 @@ def normalize_saver_section(payload: Any = None) -> dict[str, Any]:
             "resolution": _str(v.get("resolution")),
             "file_size": v.get("file_size", v.get("fileSize", "")),
             "created": _str(v.get("created")),
-            "saved_at": _str(v.get("saved_at") or v.get("savedAt") or v.get("created")),
+            "saved_at": _saved_at_ms(v),
         }
         history.append(entry)
         by_index[str(step)] = entry
@@ -344,6 +368,11 @@ def normalize_timer_section(payload: Any = None) -> dict[str, Any]:
     }
     if base.get("checkpoint_id") or base.get("checkpointId"):
         out["checkpoint_id"] = _str(base.get("checkpoint_id") or base.get("checkpointId"))
+    if base.get("run_id") or base.get("runId"):
+        out["run_id"] = _str(base.get("run_id") or base.get("runId"))
+    active_ids = base.get("active_prompt_ids")
+    if isinstance(active_ids, list) and active_ids:
+        out["active_prompt_ids"] = [_str(i) for i in active_ids if _str(i)]
     return out
 
 
@@ -482,7 +511,7 @@ def migrate_checkpoint(raw: Any, queuer_uid: str = "", dropped: list[str] | None
     })
     source_labels = {uid: e["source_label"] for uid, e in loaders.items() if e.get("source_label")}
     source_labels.update(_obj(raw.get("source_labels")))
-    completed = max(0, _int(raw.get("completed", raw.get("completed_count", raw.get("completedCount"))), _int(raw.get("index"))))
+    completed = max(0, _int(raw.get("completed", raw.get("completed_count", raw.get("completedCount")))))
     slots_raw = raw.get("slot_counts") or raw.get("slotCounts") or []
     return {
         "checkpoint_id": _str(raw.get("checkpoint_id") or raw.get("checkpointId")),
@@ -503,6 +532,151 @@ def migrate_checkpoint(raw: Any, queuer_uid: str = "", dropped: list[str] | None
     }
 
 
+# --- Slim disk codec: storage form only, expanded back on read ---
+# In-memory normalized shape is unchanged; the file drops derivable duplicates
+# (viewer images alias, saver history_by_index, path/filename/full_path triple)
+# and declares repeated path prefixes once per section (cache_base/output_base).
+
+def _common_dir_prefix(paths: list[str]) -> str:
+    dirs = [p.rsplit("/", 1)[0] + "/" for p in paths if p and "/" in p]
+    if not dirs or len(dirs) != len(paths):
+        return ""
+    prefix = dirs[0]
+    for d in dirs[1:]:
+        while not d.startswith(prefix):
+            prefix = prefix[: prefix.rfind("/", 0, len(prefix) - 1) + 1] if "/" in prefix[:-1] else ""
+            if not prefix:
+                return ""
+    return prefix if len(prefix) >= 8 else ""
+
+
+def _slim_viewer(entry: dict[str, Any]) -> None:
+    frames = entry.get("frames") if isinstance(entry.get("frames"), list) else entry.get("images")
+    entry.pop("images", None)
+    if not isinstance(frames, list):
+        return
+    entry["frames"] = frames
+    caches = [f[k] for f in frames if isinstance(f, dict) for k in ("a_cache", "b_cache") if isinstance(f.get(k), str) and f[k]]
+    base = _common_dir_prefix(caches)
+    if base:
+        entry["cache_base"] = base
+    for f in frames:
+        if not isinstance(f, dict):
+            continue
+        if base:
+            for k in ("a_cache", "b_cache"):
+                if isinstance(f.get(k), str) and f[k].startswith(base):
+                    f[k] = f[k][len(base):]
+        if f.get("filename") and f.get("filename") == f.get("source_name"):
+            f.pop("filename", None)
+        for k in ("url", "compare_url"):
+            if not f.get(k):
+                f.pop(k, None)
+    entry.pop("completed_count", None)
+    entry.pop("split_ratio", None)
+
+
+def _expand_viewer(entry: dict[str, Any]) -> None:
+    base = _str(entry.pop("cache_base", ""))
+    frames = entry.get("frames") if isinstance(entry.get("frames"), list) else entry.get("images")
+    if isinstance(frames, list) and base:
+        for f in frames:
+            if not isinstance(f, dict):
+                continue
+            for k in ("a_cache", "b_cache"):
+                v = f.get(k)
+                if isinstance(v, str) and v and not v.startswith(base) and "/" not in v:
+                    f[k] = base + v
+
+
+def _slim_saver(entry: dict[str, Any]) -> None:
+    entry.pop("history_by_index", None)
+    history = entry.get("history") if isinstance(entry.get("history"), list) else []
+    paths = [_str(h.get("full_path") or h.get("path")) for h in history if isinstance(h, dict)]
+    last = _obj(entry.get("last_image"))
+    last_path = _str(last.get("full_path") or last.get("path"))
+    base = _common_dir_prefix([p for p in paths + ([last_path] if last_path else []) if p])
+    if base:
+        entry["output_base"] = base
+    for h in history:
+        if not isinstance(h, dict):
+            continue
+        full = _str(h.pop("full_path", "") or h.pop("path", ""))
+        h.pop("path", None)
+        h.pop("filename", None)
+        if full:
+            h["file"] = full[len(base):] if base and full.startswith(base) else full
+    if last_path:
+        last.pop("filename", None)
+        last.pop("full_path", None)
+        last.pop("path", None)
+        last["file"] = last_path[len(base):] if base and last_path.startswith(base) else last_path
+        entry["last_image"] = last
+    stats = _obj(entry.get("stats"))
+    for k in ("completed_count", "saved_count", "skipped_count"):
+        stats.pop(k, None)
+
+
+def _expand_saver(entry: dict[str, Any]) -> None:
+    base = _str(entry.pop("output_base", ""))
+    history = entry.get("history") if isinstance(entry.get("history"), list) else []
+    for h in history:
+        if not isinstance(h, dict) or "file" not in h:
+            continue
+        tail = _str(h.pop("file"))
+        full = base + tail if base and tail and not tail.startswith(base) and not re.match(r"^[A-Za-z]:/", tail) and not tail.startswith("/") else tail
+        h["path"] = full
+        h["full_path"] = full
+        h["filename"] = full.rsplit("/", 1)[-1] if full else ""
+    last = _obj(entry.get("last_image"))
+    if "file" in last:
+        tail = _str(last.pop("file"))
+        full = base + tail if base and tail and not tail.startswith(base) and not re.match(r"^[A-Za-z]:/", tail) and not tail.startswith("/") else tail
+        last["full_path"] = full
+        last["filename"] = full.rsplit("/", 1)[-1] if full else ""
+        entry["last_image"] = last
+
+
+def _each_entry(doc: dict[str, Any], section: str, ckpt_key: str):
+    bucket = _obj(_obj(doc.get("sections")).get(section))
+    for entry in bucket.values():
+        if isinstance(entry, dict):
+            yield entry
+    ckpt = _obj(doc.get("checkpoint"))
+    for entry in _obj(ckpt.get(ckpt_key)).values():
+        if isinstance(entry, dict):
+            yield entry
+
+
+def slim_snapshot_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """Storage form of a normalized doc; expand_snapshot_doc restores it."""
+    out = copy.deepcopy(doc)
+    for entry in _each_entry(out, "viewer", "viewers"):
+        _slim_viewer(entry)
+    for entry in _each_entry(out, "saver", "savers"):
+        _slim_saver(entry)
+    for entry in _each_entry(out, "queuer", ""):
+        entry.pop("completed_count", None)
+    ckpt = _obj(out.get("checkpoint"))
+    if ckpt:
+        ckpt.pop("completed_count", None)
+        _obj(ckpt.get("queuer")).pop("completed_count", None)
+    for entry in _each_entry(out, "timer", "timers"):
+        entry.pop("completed_steps", None)
+    return out
+
+
+def expand_snapshot_doc(raw: Any) -> Any:
+    """Restore slim storage form in place; pre-slim documents pass through."""
+    if not isinstance(raw, dict):
+        return raw
+    for entry in _each_entry(raw, "viewer", "viewers"):
+        _expand_viewer(entry)
+    for entry in _each_entry(raw, "saver", "savers"):
+        _expand_saver(entry)
+    return raw
+
+
 def empty_doc(workflow_uid: str = "", queuer_uid: str = "", workflow_name: str = "", bound_path: str = "", file_name: str = "", file_path: str = "") -> dict[str, Any]:
     doc: dict[str, Any] = {
         "schema": SCHEMA,
@@ -511,6 +685,7 @@ def empty_doc(workflow_uid: str = "", queuer_uid: str = "", workflow_name: str =
         "workflow_name": workflow_name,
         "bound_path": bound_path,
         "version": 0,
+        "last_writer_id": "",
         "updated_at": int(time.time() * 1000),
         "members": normalize_members(),
         "sections": {sec: {} for sec in SECTIONS},
@@ -526,6 +701,7 @@ def empty_doc(workflow_uid: str = "", queuer_uid: str = "", workflow_name: str =
 def migrate_doc(raw: Any, workflow_uid: str = "", queuer_uid: str = "", workflow_name: str = "", bound_path: str = "", file_name: str = "", file_path: str = "") -> tuple[dict[str, Any], list[str], bool]:
     """Read-only v1 migration; returns (v2 doc, dropped keys, rejected)."""
     doc = empty_doc(workflow_uid, queuer_uid, workflow_name, bound_path, file_name, file_path)
+    raw = expand_snapshot_doc(raw)
     if not isinstance(raw, dict):
         return doc, [], False
     raw_wf = _str(raw.get("workflow_uid") or raw.get("workflowUid"))
@@ -538,6 +714,7 @@ def migrate_doc(raw: Any, workflow_uid: str = "", queuer_uid: str = "", workflow
     doc["workflow_name"] = workflow_name or _str(raw.get("workflow_name"))
     doc["bound_path"] = bound_path or _str(raw.get("bound_path"))
     doc["version"] = max(0, _int(raw.get("version")))
+    doc["last_writer_id"] = _str(raw.get("last_writer_id"))
     doc["updated_at"] = _int(raw.get("updated_at"), int(time.time() * 1000)) or int(time.time() * 1000)
     doc["members"] = normalize_members(raw.get("members"))
     raw_sections = _obj(raw.get("sections"))
@@ -560,7 +737,7 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(slim_snapshot_doc(payload), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, path)
     finally:
         try:
@@ -584,17 +761,26 @@ class SnapshotStore:
                 raw = None
         return migrate_doc(raw if isinstance(raw, dict) else None, **identity)
 
-    def mutate(self, path: Path, expected_version: Any, mutator, **identity: str) -> tuple[dict[str, Any] | None, int, bool]:
-        """Returns (doc or None on conflict, current version, rejected)."""
+    def mutate(self, path: Path, expected_version: Any, mutator, writer_id: str = "", **identity: str) -> tuple[dict[str, Any] | None, int, bool]:
+        """Returns (doc or None on conflict, current version, rejected).
+
+        Section writes merge under the lock, so a stale expected version from
+        the same writer (one tab, many nodes writing at once, responses
+        landing out of order, or a name-code variant flip) is our own last
+        write and merges; only a different writer is a real conflict.
+        """
+        writer = str(writer_id or "").strip()
         with self.lock:
             doc, _dropped, rejected = self.read(path, **identity)
             if rejected:
                 return None, doc["version"], True
             ok, current = check_expected_version(doc, expected_version)
-            if not ok:
+            if not ok and not (writer and doc.get("last_writer_id") == writer):
                 return None, current, False
             mutator(doc)
             doc["schema"] = SCHEMA
+            if writer:
+                doc["last_writer_id"] = writer
             doc["version"] = current + 1
             doc["updated_at"] = int(time.time() * 1000)
             write_json_atomic(path, doc)
@@ -602,6 +788,64 @@ class SnapshotStore:
 
 
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def find_identity_snapshot_file(
+    snap_dir: Path,
+    workflow_uid: str,
+    queuer_uid: str,
+    preferred_name: str = "",
+    bound_path: str = "",
+    workflow_name: str = "",
+) -> Path | None:
+    """Find the snapshot for one exact identity, whatever its name code.
+
+    The name code is cosmetic (it hashes the workflow title, which the host
+    may not have settled when restore starts), so a preferred filename that
+    does not exist must never shadow the real file under another code.
+    Identity is workflow_uid plus queuer_uid, verified inside the document.
+    """
+    uid = str(workflow_uid or "").strip()
+    qid = str(queuer_uid or "").strip()
+    if not uid or not qid:
+        return None
+    base = Path(snap_dir)
+    if not base.is_dir():
+        return None
+    preferred = Path(str(preferred_name or "")).name if preferred_name else ""
+    pattern = re.compile(rf"^ss_{re.escape(uid)}_{re.escape(qid)}_[0-9a-fA-F]{{8}}\.json$")
+    wanted_bound = normalize_bound_path(bound_path)
+    wanted_name = normalize_workflow_name(workflow_name) if workflow_name else ""
+    best: tuple[tuple, Path] | None = None
+    for candidate in base.iterdir():
+        if not pattern.fullmatch(candidate.name) or not candidate.is_file():
+            continue
+        if candidate.resolve().parent != base.resolve():
+            continue
+        try:
+            doc = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if _str(doc.get("workflow_uid") or doc.get("workflowUid")) != uid:
+            continue
+        if _str(doc.get("queuer_uid") or doc.get("queuer_id") or doc.get("queuerUid")) != qid:
+            continue
+        # Bound path first, then newest version: two name-code variants of one
+        # identity must resolve to the same file whichever title the host
+        # currently shows, or writes flip between files and self-conflict.
+        score = (
+            1 if wanted_bound and normalize_bound_path(doc.get("bound_path")) == wanted_bound else 0,
+            max(0, _int(doc.get("version"))),
+            _int(doc.get("updated_at")),
+            1 if preferred and candidate.name == preferred else 0,
+            1 if wanted_name and normalize_workflow_name(doc.get("workflow_name")) == wanted_name else 0,
+            candidate.stat().st_mtime,
+        )
+        if best is None or score > best[0]:
+            best = (score, candidate)
+    return best[1] if best else None
 
 
 def delete_snapshot_files(snap_dir: Path, workflow_uid: str, queuer_uid: str) -> list[str]:
@@ -703,6 +947,27 @@ def find_adoption_candidates(
     base = Path(snap_dir)
     if not base.is_dir():
         return result
+    # Fast path: a complete identity only checks its own exact files, so F5
+    # restore never scans and parses every snapshot in the directory.
+    if workflow_uid and queuer_uid:
+        exact_pattern = re.compile(
+            rf"^ss_{re.escape(workflow_uid)}_{re.escape(queuer_uid)}_[0-9a-fA-F]{{8}}\.json$"
+        )
+        for candidate in sorted(base.iterdir()):
+            if not exact_pattern.fullmatch(candidate.name) or not candidate.is_file():
+                continue
+            if candidate.resolve().parent != base.resolve():
+                continue
+            try:
+                doc = json.loads(candidate.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            if _str(doc.get("workflow_uid")) == workflow_uid and _str(
+                doc.get("queuer_uid") or doc.get("queuer_id")
+            ) == queuer_uid:
+                return {"candidates": [], "exact_exists": True}
     for candidate in sorted(base.iterdir()):
         match = _SNAP_FILE_RE.fullmatch(candidate.name)
         if not match or not candidate.is_file():

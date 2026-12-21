@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/identity.js
 // Pure identity layer: workflow/node UIDs, runtime sessions, fork detection, async context checks.
 // @layer core
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused NODE_CONFIG_PROPERTY_KEYS; Bound-path snapshot adoption decision and fork guard
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Save As path tracking and destructive settlement decision
 
 // --- Constants ---
 
@@ -39,6 +40,15 @@ export const NODE_STATE_PROPERTY_KEYS = Object.freeze([
   "checkpoint_id",
 ]);
 
+// Config properties kept on a duplicated node, listed for documentation and tests.
+export const NODE_CONFIG_PROPERTY_KEYS = Object.freeze([
+  "displayMode",
+  "activeColor",
+  "compareMode",
+  "splitRatio",
+  "userLocked",
+  "iseq_saver_config",
+]);
 
 // --- UID Generation and Parsing ---
 
@@ -334,6 +344,22 @@ export function planAdoptedNodeUids(currentByRole = {}, candidate = null) {
   return plan;
 }
 
+// Destructive work needs a settled, verified identity; anything else fails closed.
+export function decideIdentitySettlement({
+  identityPending = false,
+  adoptionAction = "",
+  boundVerified = true,
+  hasGraph = true,
+} = {}) {
+  if (!hasGraph) return { ok: false, reason: "no_graph" };
+  if (identityPending) return { ok: false, reason: "identity_pending" };
+  if (!boundVerified) return { ok: false, reason: "bound_unverified" };
+  if (adoptionAction === "pending" || adoptionAction === "unavailable") {
+    return { ok: false, reason: `adoption_${adoptionAction}` };
+  }
+  return { ok: true, reason: "settled" };
+}
+
 // --- Runtime Sessions and Fork Detection ---
 
 export class IdentityRegistry {
@@ -364,6 +390,8 @@ export class IdentityRegistry {
       workflowUid: readWorkflowUid(graph),
       boundPath: normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || ""),
       identityPending: false,
+      seenUnsaved: false,
+      seenSavedPath: "",
     };
     this._byGraph.set(graph, session);
     const ref = typeof WeakRef === "function" ? new WeakRef(graph) : null;
@@ -442,6 +470,9 @@ export class IdentityRegistry {
     const session = this.sessionFor(graph);
     session.workflowUid = workflowUid;
     const currentPath = normalizeBoundPath(boundPath);
+    // First-save versus Save As is decided by whether this session was ever unsaved.
+    if (currentPath) session.seenSavedPath = currentPath;
+    else session.seenUnsaved = true;
     if (this._otherLiveSession(graph, workflowUid)) {
       return this._fork(graph, session, currentPath, "double_open", onFork);
     }

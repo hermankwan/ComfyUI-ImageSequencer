@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # modules/image_processor.py
 # Image scanning, sorting, validation, loading, and size/crop policy transformations.
 # @layer backend
-# @version v1.0.2.20261218.15 | @date 2026-12-18 | Release header completion
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Header-only dimensions with EXIF orientation swap
 
 """
 Responsibility boundaries:
@@ -43,16 +44,26 @@ def _is_subpath(target_path: str, root_dir: str) -> bool:
         return False
 
 
-def _read_dimensions(file_path: str) -> Tuple[Optional[int], Optional[int]]:
+def read_image_dimensions(file_path: str) -> Tuple[Optional[int], Optional[int]]:
+    """Read size from the image header only; EXIF orientation 5-8 swaps axes."""
     try:
         with Image.open(file_path) as im:
-            oriented = ImageOps.exif_transpose(im)
-            w, h = oriented.size
+            w, h = im.size
+            try:
+                orientation = im.getexif().get(274)
+            except Exception:
+                orientation = None
+            if orientation in (5, 6, 7, 8):
+                w, h = h, w
             if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
                 return int(w), int(h)
     except Exception:
         pass
     return None, None
+
+
+def _read_dimensions(file_path: str) -> Tuple[Optional[int], Optional[int]]:
+    return read_image_dimensions(file_path)
 
 
 def _compute_resolution_mismatch(items: Iterable[ImageItem]) -> bool:

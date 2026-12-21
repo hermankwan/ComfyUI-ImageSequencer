@@ -1,7 +1,8 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # modules/cache_store.py
 # Scoped Viewer display-cache store: owner manifest, quotas, eviction, exact deletion.
 # @layer backend
-# @version v1.0.2.20261217.2 | @date 2026-12-17 | Stage 7.1 member marking is monotonic against transient reads
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Owner frames record original dimensions
 
 from __future__ import annotations
 
@@ -457,6 +458,8 @@ def save_display_copy(
             "kind": "b" if str(kind).lower() == "b" else "a",
             "digest": filename.rsplit("_", 1)[1].removesuffix(".jpg"),
             "size": target.stat().st_size,
+            "orig_width": image.size[0],
+            "orig_height": image.size[1],
             "created_at": stamp,
         }
         owner["frames"] = frames
@@ -480,6 +483,8 @@ def save_display_copy(
         "size_bytes": target.stat().st_size if target.is_file() else 0,
         "width": shown.size[0],
         "height": shown.size[1],
+        "orig_width": image.size[0],
+        "orig_height": image.size[1],
         "reused": reused,
         "replaced": replaced,
         "evicted": evicted,

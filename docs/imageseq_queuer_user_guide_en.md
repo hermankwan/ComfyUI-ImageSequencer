@@ -1,11 +1,11 @@
 # ImageSeq Queuer User Guide (English)
 
+![ImageSeq Queuer node UI](../assets/imgseq_queuer_ui.png)
+
 ## 1. Role and Core Functionality
 **ImageSeq Queuer** (node `ImageSeq Queuer`, category `image/sequencer`) is the 3-slot equal-priority sequence scheduler and multi-reference image loader in **ComfyUI-ImageSequencer**. It accepts up to three sequence lists or image inputs, aligns them to the longest connected slot (wrapping shorter slots automatically via modulo indexing), drives sequential ComfyUI prompt execution, and provides progress scrubbing, Hold states, persistent checkpoints, and unified image sizing.
 
 ---
-
-> **⭐ Checkpoint resume is the headline feature of this package.** For long batches (50–100+ images), member state is persisted continuously: Interrupt the run, press 💾 to freeze a checkpoint, and 🚩 loads it back repeatably until Reset, with **Queue all resuming at `index + 1`**. F5 refresh, reopening the workflow, and switching tabs all recover the last completed frame; reopening with a saved checkpoint resumes directly. A member Loader cleared once is auto-reloaded from its *pending* list by 🚩, and tiered sequence matching (identical / moved folder / changed list / different count) verifies the sequence before any resume.
 
 ## 2. Interface, Slots, and Parameters
 
@@ -32,12 +32,12 @@
 * **IMAGE_PATH_2 (`STRING`):** Normalized file path for Slot 2.
 * **IMAGE_3 (`IMAGE`):** Resolved and sized image tensor for Slot 3.
 * **IMAGE_PATH_3 (`STRING`):** Normalized file path for Slot 3.
-* **INDEX (`INT`):** 1-based step being executed; wire it to Saver `index`. Viewer has no `step` input (its step is assigned internally).
+* **INDEX (`INT`):** 1-based step being executed; wire it to Saver `index`. Viewer needs no step wiring; its frame position is tracked internally.
 * **MAX_TOTAL (`INT`):** Maximum sequence length across all three slots.
 
 ### 2.3 Custom Controls and Status Area
 * **Progress Bar:**
-  * Displays `[ current / total ]`, the active filename, and `HELD` / `Saved` status tags.
+  * Displays `[ current / total ]`, the active filename, and `HELD` / `Saved` status tags. Before anything has run it shows `[0/N]` at 0%. After a refresh or reopen, while the workflow state is being restored it shows `Restoring...` and **Queue all** is disabled until restoration settles.
   * **Live Seek & Scrub:** Unlocked while `Queue all` is running; click anywhere or drag left/right to jump to a target step (tooltip: `Click to jump or drag left/right to scrub`; when locked without a checkpoint: `Available while running`).
   * **Checkpoint Marker (Pink Triangle):** Shows the exact position of a pinned checkpoint along the bottom edge of the progress bar (positioned at `0%` on the far left when saved at `[ 0 / 10 ]` before running).
 * **Checkpoint Button (`💾` / `🚩` on the Right):**
@@ -46,14 +46,14 @@
   * Switches to a yellow warning state if the connected sequence no longer matches the stored checkpoint.
   * If a member Loader was cleared once, clicking 🚩 reloads its matching pending sequence automatically, then waits for `Queue all`. After a second Clear the matching sequence is gone: 🚩 reports it not found, and the checkpoint stays until you reload a matching sequence or Reset.
 * **Primary Action Row:**
-  * **Queue all / Stop / Stopping...:** Runs the whole sequence. After a 🚩 load, or when reopening a workflow with a saved checkpoint, it resumes directly at `index + 1` with no extra click. Reopening after an interrupt with no saved checkpoint shows the interrupted frame, but **Queue all** starts from frame 1. Stop lets the current frame finish, then interrupts; only this run's own pending prompts are removed, never the whole ComfyUI queue.
+  * **Queue all / Stop / Stopping...:** Runs the whole sequence, or resumes after a loaded checkpoint. Without a loaded checkpoint it always starts at frame 1. Stop lets the current frame finish, then interrupts; only this run's own pending prompts are removed, never the whole ComfyUI queue.
   * **‹ Prev / Next ›:** Steps `index` backward or forward by one item while idle.
 * **Secondary Action Row:**
   * **Hold:** Single switch locking the current frame for manual parameter tuning: press ComfyUI Queue to re-run the same frame without advancing progress (Viewer replaces in place, Saver overwrites, Timer does not count it). Prev/Next move the locked target; `Queue all` is disabled while held.
   * **Rescan:** Recalibrates slot counts, total, and index bounds from connected Loaders. It never loads a checkpoint; only the 🚩 button does.
   * **Reset:** Clears the checkpoint and member Viewer/Saver/Timer state plus member Viewer cache. It never clears the Loader sequence/pending, generic (unconnected) nodes, other workflows, or Saver output images.
 * **Bottom Summary & Notice Area:**
-  * Line 1 summarizes slot counts, e.g. `Slot: i1/s1=8 | i2/s2=20 | i3/s3=0 -> Total: 20 (auto)`, or `Total: 8 (max)` when `max_total` is wired. The unconnected pair of a connected `image_N`/`sequence_N` slot is greyed and refuses links; disconnect first to swap sides.
+  * Line 1 summarizes slot counts, e.g. `Slot: i1/s1=54; i2/s2=0; i3/s3=0 | Total: 54 (max)`—semicolons between slots, `|` before Total, `(auto)` when `max_total` is unconnected and `(max)` when wired. The unconnected pair of a connected `image_N`/`sequence_N` slot is greyed and refuses links; disconnect first to swap sides.
   * Line 2 displays `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear` when a checkpoint is pinned, or a red warning `Sequence mismatch detected. Click Reset or reload on ImageSeq Loader.` when the sequence changes beneath an active checkpoint.
 
 ### 2.4 Sizing Policy Details (`SizePolicy`)
@@ -76,4 +76,6 @@ When `uniform_max_side = true`, `ImageTransformer.apply_size_policy_tensor` proc
 ### 3.3 Current Limitations
 * **Tiered sequence matching:** Loading a checkpoint compares the frozen file list: identical resumes directly; a moved folder with the same relative list asks, then resumes keeping the original source-folder label; a changed list with the same count warns for confirmation; a different count is refused.
 * **Prompt claiming:** `Queue all` advances only on its own claimed prompt ids; manual prompts and other workflows' runs never advance or interrupt it.
+* **Workflow switch:** Switching to another workflow and back mid-run keeps Queue all going: a frame that finishes while switched away is committed on return and dispatch continues to completion. The next frame is never queued into the other workflow, so while you stay switched away the in-flight frame finishes and the following dispatch waits for your return.
 * **Scrubbing Availability:** Clicking or dragging the progress bar is only enabled while `Queue all` is actively running; use `‹ Prev`, `Next ›`, or the `index` widget when idle.
+* **Save As forks identity:** Saving the workflow under a new name starts a fresh identity without the checkpoint, so Clear/Reset in the copy never affects the original workflow's snapshot or uploads.

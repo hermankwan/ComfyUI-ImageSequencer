@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.0.2.20261218.13 | @date 2026-12-18 | Shared Loader/Queuer initial height constant
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Restoring first frame matches the view model
 
 import { MODE } from "../core/hub.js";
 import {
@@ -9,6 +10,7 @@ import {
   INITIAL_NODE_WIDTH,
   LOADER_QUEUER_INITIAL_HEIGHT,
 } from "../core/dombox.js";
+import { formatQueuerSlotSummary } from "./queuer_total.js";
 
 const STYLE_ID = "iseq-queuer-style";
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
@@ -407,8 +409,7 @@ export function setupQueuerUI(nodeType) {
       btnReset.disabled = !!vm.resetDisabled;
 
       summaryEl.textContent =
-        vm.summaryText ||
-        "• Slot: i1/s1=0 | i2/s2=0 | i3/s3=0 -> Total: 0 (auto)\n• Index: 0";
+        vm.summaryText || `• ${formatQueuerSlotSummary()}\n• Index: 0`;
 
       const alertText = isMismatch ? String(vm.mismatchMessage || "") : "";
       warningBox.style.display = alertText ? "flex" : "none";
@@ -421,7 +422,7 @@ export function setupQueuerUI(nodeType) {
       markerStep: 0,
       markerPct: null,
       showMarker: false,
-      progressLabel: "[ 0 / 0 ]",
+      progressLabel: "Restoring...",
       hasCheckpoint: false,
       ckptAction: "save",
       ckptIcon: "💾",
@@ -431,16 +432,15 @@ export function setupQueuerUI(nodeType) {
       checkpointMismatch: false,
       mismatchMessage: "",
       queueBtnLabel: "Queue all",
-      queueBtnDisabled: false,
+      queueBtnDisabled: true,
       prevDisabled: true,
       nextDisabled: true,
       holdLabel: "Hold",
       holdActive: false,
-      holdDisabled: false,
-      rescanDisabled: false,
-      resetDisabled: false,
-      summaryText:
-        "• Slot: i1/s1=0 | i2/s2=0 | i3/s3=0 -> Total: 0 (auto)\n• Index: 0",
+      holdDisabled: true,
+      rescanDisabled: true,
+      resetDisabled: true,
+      summaryText: `• ${formatQueuerSlotSummary()}\n• Index: 0`,
     });
 
     return ret;

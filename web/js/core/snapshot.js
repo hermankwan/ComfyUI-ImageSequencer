@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core
-// @version v1.0.2.20261218.11 | @date 2026-12-18 | Upload kind survives section round trips; scoped upload cleanup plans
+// @version v1.0.3.20261220.9 | @date 2026-12-20 | saved_at canonical epoch ms
 
 import { canonicalNodeUid } from "./identity.js";
 
@@ -39,6 +40,14 @@ const num = (v, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v) : fallb
 const int = (v, fallback = 0) => Math.floor(num(v, fallback));
 const str = (v) => String(v ?? "").trim();
 const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+// saved_at is epoch milliseconds; legacy date strings parse back to ms so
+// History time formatting never falls back to a locale date string.
+const savedAtMs = (v) => {
+  const n = Number(v?.saved_at ?? v?.savedAt ?? v?.timestamp);
+  if (Number.isFinite(n) && n > 0) return String(Math.floor(n));
+  const parsed = Date.parse(String(v?.saved_at || v?.savedAt || v?.created || ""));
+  return Number.isFinite(parsed) && parsed > 0 ? String(parsed) : "";
+};
 
 export function normalizePath(raw = "") {
   return str(raw).replace(/\\/g, "/").replace(/\/+$/g, "").normalize("NFC");
@@ -148,6 +157,37 @@ export function normalizeLoaderSection(payload = {}) {
   };
 }
 
+// Uploaded files keep the input-relative iseq/... canonical form everywhere.
+export function canonicalUploadedPath(rawPath = "", directory = "") {
+  const path = normalizePath(rawPath);
+  const dir = normalizePath(directory);
+  const fromIseq = (value) => {
+    const parts = value.split("/").filter(Boolean);
+    const idx = parts.indexOf("iseq");
+    return idx >= 0 && parts.length - idx >= 4 ? parts.slice(idx).join("/") : "";
+  };
+  const direct = fromIseq(path);
+  if (direct) return direct;
+  const dirPrefix = fromIseq(dir);
+  if (dirPrefix && path && !path.includes("/")) return `${dirPrefix}/${path}`;
+  if (dirPrefix && dir && path.startsWith(`${dir}/`)) {
+    return `${dirPrefix}/${path.slice(dir.length + 1)}`;
+  }
+  return path;
+}
+
+// Parse input/iseq/<workflowUid>/<loaderUid>/<source>/... from any path form.
+export function parseUploadScope(rawPath = "") {
+  const parts = normalizePath(rawPath).split("/").filter(Boolean);
+  const idx = parts.indexOf("iseq");
+  if (idx < 0 || parts.length - idx < 4) return null;
+  return {
+    workflowUid: parts[idx + 1],
+    loaderUid: parts[idx + 2],
+    sourceFolder: parts[idx + 3] || "",
+  };
+}
+
 // Rebuild a runtime sequence record from a v2 loader section.
 export function loaderSectionToSequence(section = {}) {
   const s = normalizeLoaderSection(section);
@@ -176,7 +216,10 @@ export function loaderSectionToSequence(section = {}) {
     total: items.length,
     items,
     files: items.map((it) => it.path),
-    uploadedFiles: s.source_kind === "upload" ? items.map((it) => it.path) : [],
+    uploadedFiles:
+      s.source_kind === "upload"
+        ? items.map((it) => canonicalUploadedPath(it.path, s.directory))
+        : [],
     sequenceSignature: s.signature,
     seq_signature: s.signature,
     pending: s.pending,
@@ -189,7 +232,8 @@ export function loaderSectionToSequence(section = {}) {
 export function normalizeQueuerSection(payload = {}) {
   const base = obj(payload);
   const index = Math.max(0, int(base.index ?? base.current_index ?? base.currentIndex));
-  const completed = Math.max(0, int(base.completed ?? base.completed_count ?? base.completedCount, index));
+  // Completed is a fact of its own; a missing value never borrows the cursor index.
+  const completed = Math.max(0, int(base.completed ?? base.completed_count ?? base.completedCount));
   const slotCounts = Array.isArray(base.slot_counts || base.slotCounts)
     ? [0, 1, 2].map((i) => Math.max(0, int((base.slot_counts || base.slotCounts)[i])))
     : [Math.max(0, int(base.total)), 0, 0];
@@ -207,6 +251,12 @@ export function normalizeQueuerSection(payload = {}) {
       ? { checkpoint_id: str(base.checkpoint_id || base.checkpointId) }
       : {}),
     snapshot_step: Math.max(0, int(base.snapshot_step ?? base.snapshotStep)),
+    // Live run identity lets a recreated Queuer re-adopt its in-flight
+    // prompt after a workflow switch, even without the in-memory session.
+    ...(str(base.active_prompt_id || base.activePromptId)
+      ? { active_prompt_id: str(base.active_prompt_id || base.activePromptId) }
+      : {}),
+    ...(str(base.run_id || base.runId) ? { run_id: str(base.run_id || base.runId) } : {}),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -285,7 +335,7 @@ export function normalizeSaverSection(payload = {}) {
       resolution: str(v.resolution),
       file_size: v.file_size ?? v.fileSize ?? "",
       created: str(v.created),
-      saved_at: str(v.saved_at || v.savedAt || v.created),
+      saved_at: savedAtMs(v),
     };
     history.push(entry);
     historyByIndex[String(step)] = entry;
@@ -353,6 +403,10 @@ export function normalizeTimerSection(payload = {}) {
     ...(base.checkpoint_id || base.checkpointId
       ? { checkpoint_id: str(base.checkpoint_id || base.checkpointId) }
       : {}),
+    ...(str(base.run_id || base.runId) ? { run_id: str(base.run_id || base.runId) } : {}),
+    ...(Array.isArray(base.active_prompt_ids) && base.active_prompt_ids.length
+      ? { active_prompt_ids: base.active_prompt_ids.map((id) => str(id)).filter(Boolean) }
+      : {}),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -384,16 +438,29 @@ export function loaderPresence({
   clearedPermanently = false,
   reloading = false,
   pendingHint = false,
+  directory = "",
+  uploadedCount = 0,
+  inUploadScope = false,
+  checkpointReferenced = false,
+  restoreSettled = true,
 } = {}) {
   const ckpt = obj(checkpointState);
   const snap = obj(snapshot);
   const cleared = Boolean(clearedPermanently || ckpt.isClearedPermanently);
+  // Directory, upload-scope, and unsettled checkpoint references are presence;
+  // not finding a hydrated sequence is never proof that the Loader is empty.
   const loaded = Boolean(
     !cleared &&
       (ckpt.hasActiveSequence ||
         str(snap.directory) ||
+        str(directory) ||
+        (str(ckpt.directory) && !ckpt.canReload) ||
+        Math.max(0, int(uploadedCount)) > 0 ||
+        inUploadScope ||
+        (checkpointReferenced && !restoreSettled) ||
         (Array.isArray(snap.items) && snap.items.length > 0) ||
-        (Array.isArray(snap.files) && snap.files.length > 0)),
+        (Array.isArray(snap.files) && snap.files.length > 0) ||
+        (Array.isArray(ckpt.files) && ckpt.files.length > 0 && !ckpt.canReload)),
   );
   const pending = Boolean(!cleared && !reloading && (ckpt.canReload || pendingHint));
   return { loaded, pending };
@@ -439,7 +506,10 @@ export function planLoaderClearUploadCleanup({
   currentIsUpload = false,
   pendingIsUpload = false,
   currentInOwnScope = false,
+  foreignUploadScope = false,
 } = {}) {
+  // A forked copy references the original scope; clearing it deletes no files there.
+  if (foreignUploadScope) return { clearScope: false, reason: "foreign_scope_kept" };
   if (!hasPayload) {
     return { clearScope: true, reason: hasPending ? "second_clear" : "residual_clear" };
   }
@@ -645,8 +715,8 @@ function migrateCheckpoint(raw, queuerUid, dropped) {
     checkpoint_id: str(raw.checkpoint_id || raw.checkpointId),
     snapshot_step: Math.max(0, int(raw.snapshot_step ?? raw.snapshotStep ?? raw.index)),
     index: Math.max(0, int(raw.index)),
-    completed: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount, int(raw.index))),
-    completed_count: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount, int(raw.index))),
+    completed: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount)),
+    completed_count: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount)),
     total: Math.max(0, int(raw.total)),
     slot_counts: [0, 1, 2].map((i) => Math.max(0, int((raw.slot_counts || raw.slotCounts || [])[i]))),
     members,
@@ -993,12 +1063,11 @@ export class CheckpointResumeArm {
 export function queuerRestorePlan({ checkpoint = null, interrupted = null } = {}) {
   if (checkpoint && typeof checkpoint === "object") {
     const total = Math.max(0, int(checkpoint.total));
-    const index = total > 0
-      ? Math.max(1, Math.min(total, int(checkpoint.index)))
-      : Math.max(0, int(checkpoint.index));
+    // Index zero is a real restored cursor and survives the round trip.
+    const index = Math.max(0, Math.min(total || int(checkpoint.index), int(checkpoint.index)));
     const completed = Math.max(
       0,
-      Math.min(total || index, int(checkpoint.completed ?? checkpoint.completed_count, index)),
+      Math.min(total || index, int(checkpoint.completed ?? checkpoint.completed_count)),
     );
     return { source: "checkpoint", index, completed, total, hasCheckpoint: true, armed: true };
   }
@@ -1013,6 +1082,46 @@ export function queuerRestorePlan({ checkpoint = null, interrupted = null } = {}
     return { source: "interrupted", index, completed, total, hasCheckpoint: false, armed: false };
   }
   return { source: "fresh", index: 0, completed: 0, total: 0, hasCheckpoint: false, armed: false };
+}
+
+// Non-empty Queuer progress already on the node: completed or interrupted
+// work, a held frame, a checkpoint, or a restored cursor past the start.
+export function queuerProgressIsNonEmpty(state = {}) {
+  const view = obj(state);
+  return Boolean(
+    int(view.completedCount ?? view.completed_count ?? view.completed) > 0 ||
+      int(view.index) > 0 ||
+      view.interrupted === true ||
+      view.isFinished === true ||
+      view.is_finished === true ||
+      view.hold === true ||
+      (view.checkpoint && typeof view.checkpoint === "object"),
+  );
+}
+
+// A restore re-read (remount, configure refire, wheel zoom rebuilding the
+// node DOM) must never regress live or interrupted progress: a section or
+// checkpoint miss, or an older checkpoint behind the current cursor,
+// leaves the existing state untouched. Explicit flag restore and Reset
+// do not pass through here.
+export function queuerRestoreWouldRegress(existing = {}, incoming = null) {
+  if (!queuerProgressIsNonEmpty(existing)) return false;
+  if (!incoming || typeof incoming !== "object") return true;
+  const view = obj(existing);
+  const next = obj(incoming);
+  const existingCompleted = int(view.completedCount ?? view.completed_count ?? view.completed);
+  const incomingCompleted = int(next.completedCount ?? next.completed_count ?? next.completed);
+  const existingIndex = int(view.index);
+  const incomingIndex = int(next.index);
+  const existingTotal = int(view.total);
+  const incomingTotal = int(next.total);
+  if (incomingTotal <= 0 && incomingIndex <= 0 && incomingCompleted <= 0) return true;
+  return (
+    incomingCompleted < existingCompleted ||
+    (incomingIndex > 0 && incomingIndex < existingIndex && incomingCompleted <= existingCompleted) ||
+    (existingTotal > 0 && incomingTotal > 0 && incomingTotal < existingTotal &&
+      incomingCompleted <= existingCompleted)
+  );
 }
 
 // Rescan only calibrates queue bounds; it never loads a checkpoint.

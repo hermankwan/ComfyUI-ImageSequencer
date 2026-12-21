@@ -1,29 +1,33 @@
 # ImageSeq Saver 使用指南（中文版）
 
+![ImageSeq Saver 节点界面](../assets/imgseq_saver_ui.png)
+
 ## 1. 节点定位
 
-**ImageSeq Saver**（节点名 `ImageSeq Saver`，分类 `image/sequencer`）把输入图片按模板目录与文件名保存到 ComfyUI 的 `output` 目录，并透传 `IMAGE` 与最后保存路径。与 `ImageSeq Queuer` 确实连线（可经第三方节点）时它是**成员节点**：计数与历史进入工作流快照、配合断点续跑；未连线时是**通用节点**，即标准保存节点，历史只活在内存。
+**ImageSeq Saver**（节点名 `ImageSeq Saver`，分类 `image/sequencer`）把输入图片按模板目录与文件名保存到 ComfyUI 的 `output` 目录，并透传 `IMAGE`、最后保存路径 `IMAGE_PATH` 与纯文本 `REPORT`。与 `ImageSeq Queuer` 确实连线（可经第三方节点）时它是**成员节点**：计数与历史进入工作流快照、配合断点续跑；未连线时是**通用节点**，即标准保存节点，历史只活在内存。
 
 ## 2. 输入与参数
 
 * **images（`IMAGE`）：** 待保存图片；batch 中每张都会保存并记录。
 * **image_path（`STRING`）：** 当前帧源路径，供 `%filename`、`%source_folder` 与 `original` 格式判定。
-* **index（`INT`）：** 当前步数，通常接 Queuer `INDEX`；供 `%index` 与历史步号。
-* **counter（`INT`，默认 1）：** 每保存一张自动递增，成员节点随快照持久化，断点续跑不重号；设 `0` 禁用。外部连线输入时以输入为准且不回写。
+* **index（`INT`）：** 当前步数，通常接 Queuer `INDEX`；供 `%index`。
+* **counter（`INT`，默认 1）：** 只是起始**种子**，程序永不改写此参数（也不改写其他参数 widget；唯一例外是 Timer 的 `total_images` 为 `0` 且无连线时直跑跳 `1`，见 Timer 指南）。内部 next 值每保存一张推进、在 Status 的 Counter 显示，成员节点随快照持久化、断点续跑不重号；改种子即重置 next。设 `0` 禁用；外部连线输入时以输入为准。
 * **prefix（`STRING`，默认 `images/%date/%source_folder`）：** `output` 下的子目录模板，不会暗中追加任何层：`%source_folder` 是显式最后一层，可移动可删除。旧工作流首次打开时一次性自动补入 `%source_folder` 以保持输出路径不变，之后删改不再补。展开后不得写出 `output` 之外。
 * **suffix（`STRING`，默认 `_generated`）** 与 **filename_template（`STRING`，默认 `%filename%suffix`）：** 文件名模板，不产生子目录；非法字符替换为 `_`，不静默删除。
+* **embed_text（`STRING`，多行，默认空）：** 自定义文字（版权/免责等）只写入每张生成图的 **Description**——PNG iTXt、JPEG EXIF+XMP、WebP XMP——逐张展开，与 `save_workflow` 独立。变量：`%copyright`（展开为 © 符号本身）、`%year`、`%user`（运行 ComfyUI 的操作系统用户显示全名，取不到时回退账号名；远程部署为服务器用户，用户主动写入才展开）、`%date`、`%time`、`%counter` / `%counter<N>`、`%filename`、`%index`、`%source_folder`。例：`%copyright %year %user`。为空不写。
 * **date_override（`STRING`，默认 `%date`）：** `%date` / `%time` 的展开值。
 * **format（`original` / `png` / `jpg` / `webp`）：** `original` 沿用源扩展名（png/jpg/jpeg/webp），否则 png；**quality** 只作用于 JPG/WebP。
 * **save_workflow（`BOOLEAN`，默认关）：** PNG 嵌入完整 workflow 与 prompt；JPG 写 EXIF UserComment，WebP 写 EXIF+XMP。元数据超限会明确报错，不静默丢弃。
 * **overwrite_mode（`unique` / `overwrite` / `skip`）：** `unique` 原子追加 `_1`、`_2`…；`overwrite` 原子覆盖；`skip` 不写文件，但该帧仍计入 completed 并以 skipped 记录。Hold 重跑默认覆盖同名，调参不堆副本。
 
-模板变量：`%filename`、`%suffix`、`%index`、`%date`、`%time`、`%counter`、`%counter<N>`（补零到 N 位）、`%source_folder`。断点续跑时 `%source_folder` 取断点冻结的源标签，素材目录搬移不分裂输出。`filename_template` 正下方 `Example:` 一行小字实时预览下一保存路径，悬停可看完整路径与变量说明。
+模板变量：`%filename`、`%suffix`、`%index`、`%date`、`%time`、`%counter`、`%counter<N>`（补零到 N 位）、`%source_folder`。断点续跑时 `%source_folder` 取断点冻结的源标签，素材目录搬移不分裂输出。参数区下方 `Example:` 一行小字实时预览下一保存路径，悬停可看完整路径与变量说明。
 
 ## 3. 面板标签页
 
 * **Image：** 所选记录的名称、类型、位置、分辨率、大小与创建时间。
-* **Status：** `saved` / `skipped` / `completed` 三个累计计数分开，`completed` 与 Queuer 步数对齐；右键弹出菜单选择显示项，偏好 per-node 保存。
-* **History：** 全部已保存/已跳过记录，新到旧排列，含 step.sub、文件名、状态徽标与时间；文件已不存在的记录灰显 `missing` 但不删除。点击行在 Image 页查看详情，**Open** 打开所在文件夹。历史上限 300 条。
+* **Status：** `saved` / `skipped` / `completed` 三个累计计数分开，`completed` 与 Queuer 步数对齐。**新建节点默认只显示五项——Last、Saved、Skipped、Progress、Counter**（Counter 为内部 next 值）；右键菜单可改显示项，偏好 per-node 保存，已有节点保持原选择。
+* **History：** 全部已保存/已跳过记录，新到旧排列，每行只有**全局顺序号**（`#1`…`#8`、次跑 `#9`…`#16`）、文件名与时间。点击文件名用系统查看器打开图片，右键打开所在文件夹；文件已不存在的记录灰色删除线显示但不删除。历史上限 300 条。
+* **`REPORT` 输出：** 每次执行输出纯文本汇总，包含 Image / Status / History **全部项目**（History 每行一条），不跟随 Status 显示勾选；可接第三方 multi-text 节点显示或存档。
 
 ## 4. 行为说明
 

@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/nodes/timer_ui.js
 // View layer for ImageSeqTimer with member and generic clock hints.
 // @layer ui
-// @version v1.0.2.20261218.13 | @date 2026-12-18 | Compact initial width 280
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Initial height covers the passthrough slots
 
 import { createNodeUIDOMBox, TIMER_INITIAL_NODE_WIDTH } from "../core/dombox.js";
 
@@ -22,7 +23,8 @@ const SEGMENT_MAP = {
 
 const COUNTER_FONT_FAMILY = "monospace";
 const INITIAL_NODE_W = TIMER_INITIAL_NODE_WIDTH;
-const INITIAL_NODE_H = 190;
+// One extra slot row for passthrough in and PASSTHROUGH out.
+const INITIAL_NODE_H = 214;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 let timerUiSeq = 0;
@@ -525,7 +527,7 @@ export function setupTimerUI(nodeType) {
 
       // The LED hint reflects whether this Timer is Queuer-managed or generic.
       const memberHint = "Member: Queuer owns clocks | Reset via Queuer";
-      const genericHint = "COMPUTE click: pause/resume | double-click: reset";
+      const genericHint = "COMPUTE click: pause/resume | double-click: reset clocks, count keeps";
       const hint = state.isMember ? memberHint : genericHint;
       if (ledHitBox.getAttribute("data-iseq-hint") !== hint) {
         ledHitBox.setAttribute("data-iseq-hint", hint);

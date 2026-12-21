@@ -1,10 +1,12 @@
+# © 2026 Herman Kwan | Released under the MIT License
 # modules/upload_store.py
 # Scoped upload store: exact workflow/loader upload deletion under input/iseq.
 # @layer backend
-# @version v1.0.2.20261218.11 | @date 2026-12-18 | Whole-scope cleanup for thorough Clear and Reset fallback
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Delete reason recorded in results
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 _SCOPE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_LOG = logging.getLogger(__name__)
 
 
 def valid_scope_token(raw: Any) -> str:
@@ -63,7 +66,11 @@ def _remove_empty_dir(path: Path) -> None:
 
 
 def delete_uploaded_files(
-    input_dir: str | Path, workflow_uid: str, loader_uid: str, files: Any
+    input_dir: str | Path,
+    workflow_uid: str,
+    loader_uid: str,
+    files: Any,
+    reason: str = "delete_uploaded_files",
 ) -> dict[str, Any]:
     """Delete listed files only inside the caller's exact upload scope."""
     scope = upload_scope_dir(input_dir, workflow_uid, loader_uid)
@@ -113,11 +120,15 @@ def delete_uploaded_files(
                     break
             except OSError:
                 break
-    return {"ok": not failed, "deleted": deleted, "rejected": rejected, "failed": failed}
+    _LOG.info("delete uploaded files reason=%s workflow=%s loader=%s deleted=%s", reason, workflow_uid, loader_uid, deleted)
+    return {"ok": not failed, "deleted": deleted, "rejected": rejected, "failed": failed, "reason": reason}
 
 
 def clear_upload_scope(
-    input_dir: str | Path, workflow_uid: str, loader_uid: str
+    input_dir: str | Path,
+    workflow_uid: str,
+    loader_uid: str,
+    reason: str = "clear_scope",
 ) -> dict[str, Any]:
     """Delete one Loader scope whole; identity or link mismatch deletes nothing."""
     workflow = valid_scope_token(workflow_uid)
@@ -206,7 +217,12 @@ def clear_upload_scope(
         "deleted": deleted,
         "removed_dirs": removed_dirs,
         "failed": failed,
+        "reason": reason,
     }
+    _LOG.info(
+        "clear upload scope reason=%s workflow=%s loader=%s deleted=%s",
+        reason, workflow, loader, deleted,
+    )
     if failed:
         result["code"] = "upload_delete_failed"
         result["error"] = f"Could not delete {len(failed)} uploaded item(s) in this Loader scope."

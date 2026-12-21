@@ -1,7 +1,8 @@
+// © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/api.js
 // Sole HTTP client for /iseq/* endpoints plus ComfyUI queue/history reads.
 // @layer core
-// @version v1.0.2.20261218.15 | @date 2026-12-18 | Drop unused listParamsFromWidgets; Whole upload-scope delete endpoint wrapper
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Delete calls carry an audit reason
 
 // --- Error Type ---
 
@@ -217,3 +218,11 @@ export async function cacheRefs(payload) {
   return Boolean(data?.ok);
 }
 
+export function listParamsFromWidgets({ dir, fileTypes, includeSubdirs, sortOrder } = {}) {
+  return {
+    dir,
+    types: fileTypes || "all",
+    subdirs: !!includeSubdirs,
+    sort: sortOrder || "natural",
+  };
+}
