@@ -25,12 +25,12 @@
 ## 3. 面板标签页
 
 * **Image：** 所选记录的名称、类型、位置、分辨率、大小与创建时间。
-* **Status：** `saved` / `skipped` / `completed` 三个累计计数分开，`completed` 与 Queuer 步数对齐。**新建节点默认只显示五项——Last、Saved、Skipped、Progress、Counter**（Counter 为内部 next 值）；右键菜单可改显示项，偏好 per-node 保存，已有节点保持原选择。
+* **Status：** `saved` / `skipped` / `completed` 三个累计计数分开，`completed` 与 Queuer 步数对齐。**新建节点默认只显示五项——Last、Saved、Skipped、Progress、Counter**（Counter 为内部 next 值）；右键菜单可改显示项，偏好按节点保存，已有节点保持原选择。
 * **History：** 全部已保存/已跳过记录，新到旧排列，每行只有**全局顺序号**（`#1`…`#8`、次跑 `#9`…`#16`）、文件名与时间。点击文件名用系统查看器打开图片，右键打开所在文件夹；文件已不存在的记录灰色删除线显示但不删除。历史上限 300 条。
 * **`REPORT` 输出：** 每次执行输出纯文本汇总，包含 Image / Status / History **全部项目**（History 每行一条），不跟随 Status 显示勾选；可接第三方 multi-text 节点显示或存档。
 
 ## 4. 行为说明
 
 * Queuer **Reset 永不删除已输出图片**，只清成员状态与历史。
-* 显示字段配置 per-node 随工作流走；`config/saver_infofields.json` 中的全局 `saver:default` 只是新节点默认模板，需在节点菜单显式 **Save as global default** 才修改。
+* 显示字段配置按节点随工作流走；`config/saver_infofields.json` 中的全局 `saver:default` 只是新节点默认模板，需在节点菜单显式 **Save as global default** 才修改。
 * 通用（未连线）Saver 不读不写快照，不受 Queuer Reset 影响。

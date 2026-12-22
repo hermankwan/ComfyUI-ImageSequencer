@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.0.3.20261220.8 | @date 2026-12-20 | Reset resyncs slot counts authoritatively through passthrough chains
+// @version v1.0.3.20261221.3 | @date 2026-12-21 | Symmetric per-Loader checkpoint notice
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -49,9 +49,11 @@ import {
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import {
   CHECKPOINT_SEQUENCE_NOT_FOUND,
+  CheckpointConfirmMemory,
   CheckpointResumeArm,
   calibrateRescan,
   canSaveCheckpoint,
+  checkpointDisplayNotice,
   checkpointLoaderEntry,
   decideResetSnapshotAction,
   gradedMatch,
@@ -456,6 +458,7 @@ export class QueueSequenceLogic {
     checkpointLoaded,
     isFinished,
     mismatchMessage,
+    checkpointHint = "",
     saveJustSaved,
     snapshotMarkerStep,
     hold = false,
@@ -485,6 +488,7 @@ export class QueueSequenceLogic {
         saveJustSaved: false,
         checkpointMismatch: true,
         mismatchMessage: MSG_SINGLE_QUEUER_LIMIT,
+        checkpointHint: "",
         queueBtnLabel: "Queue all",
         queueBtnDisabled: true,
         prevDisabled: true,
@@ -524,18 +528,28 @@ export class QueueSequenceLogic {
       checkpointLoaded: Boolean(checkpointLoaded),
       promptInFlight: Boolean(promptInFlight),
     };
-    const currentStep = mismatchMessage ? 0 : this.computeDisplayStep(displayArgs);
+    // A pending-clear hint keeps the checkpoint progress on screen; the live
+    // total already dropped with the cleared slot and must not read [0/N].
+    const hintTotal = checkpointHint && !mismatchMessage && checkpoint
+      ? Math.max(0, Math.floor(Number(checkpoint.total) || 0)) : 0;
+    const displayTotal = hintTotal > 0 ? hintTotal : safeTotal;
+    const currentStep = mismatchMessage
+      ? 0
+      : hintTotal > 0
+        ? Math.max(0, Math.min(hintTotal, Math.floor(Number(
+            checkpoint.completed_count ?? checkpoint.completedCount ?? checkpoint.index) || 0)))
+        : this.computeDisplayStep(displayArgs);
 
-    const progressPct = safeTotal > 0 ? (currentStep / safeTotal) * 100 : 0;
+    const progressPct = displayTotal > 0 ? (currentStep / displayTotal) * 100 : 0;
 
     const hasSavedCheckpoint = Boolean(checkpoint && typeof checkpoint === "object");
     const resolvedMarkerStep =
-      safeTotal > 0 && !mismatchMessage && hasSavedCheckpoint && Number(snapshotMarkerStep) > 0
-        ? Math.max(1, Math.min(safeTotal, Math.floor(Number(snapshotMarkerStep))))
+      displayTotal > 0 && !mismatchMessage && hasSavedCheckpoint && Number(snapshotMarkerStep) > 0
+        ? Math.max(1, Math.min(displayTotal, Math.floor(Number(snapshotMarkerStep))))
         : 0;
     const markerPct =
-      safeTotal > 0 && resolvedMarkerStep > 0
-        ? (resolvedMarkerStep / safeTotal) * 100
+      displayTotal > 0 && resolvedMarkerStep > 0
+        ? (resolvedMarkerStep / displayTotal) * 100
         : null;
 
     const longestForLabel = this.longestSlot(slotCounts);
@@ -543,15 +557,15 @@ export class QueueSequenceLogic {
     const labelParts = restoring
       ? ["Restoring..."]
       : [
-      truncated === true ||
-      (capForLabel > 0 && longestForLabel > capForLabel && safeTotal === capForLabel)
-        ? `[ ${currentStep} / ${safeTotal} max ]`
-        : `[ ${currentStep} / ${safeTotal} ]`,
+      hintTotal <= 0 && (truncated === true ||
+      (capForLabel > 0 && longestForLabel > capForLabel && safeTotal === capForLabel))
+        ? `[ ${currentStep} / ${displayTotal} max ]`
+        : `[ ${currentStep} / ${displayTotal} ]`,
         ];
     if (saveJustSaved && !restoring) {
       labelParts.push("Saved");
     }
-    if (filename && !mismatchMessage && safeTotal > 0 && currentStep > 0 && !restoring) {
+    if (filename && !mismatchMessage && !checkpointHint && safeTotal > 0 && currentStep > 0 && !restoring) {
       labelParts.push(filename);
     }
 
@@ -620,6 +634,7 @@ export class QueueSequenceLogic {
       saveJustSaved: Boolean(saveJustSaved),
       checkpointMismatch: Boolean(mismatchMessage),
       mismatchMessage: mismatchMessage || "",
+      checkpointHint: mismatchMessage ? "" : checkpointHint || "",
       queueBtnLabel: isRunning ? "Stop" : isStopping ? "Stopping..." : "Queue all",
       queueBtnDisabled: restoring || isStopping || isHeld || (!isRunning && safeTotal <= 0),
       prevDisabled:
@@ -1285,6 +1300,7 @@ export function registerQueuerLogic(nodeType) {
     node._iseqCheckpoint = null;
     node._iseqCheckpointLoaded = false;
     node._iseqResumeArm = new CheckpointResumeArm();
+    node._iseqConfirmMemory = new CheckpointConfirmMemory();
     node._iseqCheckpointLoadPromise = null;
     node._iseqCheckpointLoadToken = null;
     node._iseqRestoreSettled = false;
@@ -1295,6 +1311,7 @@ export function registerQueuerLogic(nodeType) {
     node._iseqInterrupted = false;
     node._iseqManualStepped = false;
     node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
     node._iseqHold = false;
     node._iseqHoldIndex = 0;
     node._iseqMaxTotalLimit = 0;
@@ -1540,6 +1557,7 @@ export function registerQueuerLogic(nodeType) {
           checkpointLoaded: Boolean(node._iseqCheckpoint && node._iseqCheckpointLoaded),
           isFinished: node._iseqIsFinished,
           mismatchMessage: node._iseqMismatchMessage,
+          checkpointHint: node._iseqCheckpointHint || "",
           saveJustSaved: Date.now() < (node._iseqSaveFlashUntil || 0),
           snapshotMarkerStep: node._iseqCheckpoint ? node._iseqSnapshotMarkerStep : 0,
           hold: Boolean(node._iseqHold),
@@ -1597,6 +1615,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqInterrupted = false;
       node._iseqManualStepped = false;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       node._currentFilename = "";
       node._setIndex(0, { allowZero: true });
     };
@@ -1622,6 +1641,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqResumeIndex = null;
       node._iseqIsFinished = false;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       node._iseqCheckpoint = ckpt;
       if (loaded) {
         if (!(keepArmEpoch && node._iseqResumeArm.isArmedFor(ckpt))) {
@@ -1683,6 +1703,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqInterrupted = String(viewData.status || "").toUpperCase() === "INTERRUPT";
       node._iseqManualStepped = false;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       node._setIndex(idx, { allowZero: true });
       return true;
     };
@@ -1691,22 +1712,35 @@ export function registerQueuerLogic(nodeType) {
       const ckpt = node._iseqCheckpoint;
       if (!ckpt) {
         node._iseqMismatchMessage = "";
+        node._iseqCheckpointHint = "";
         return false;
       }
+      const confirmed = node._iseqConfirmMemory.isConfirmed(ckpt, seqState);
       const check = queueLogic.validateCheckpointAgainstSequence(ckpt, {
         ...seqState,
+        confirmed,
       });
-      if (check.valid) {
+      // Display only, per member Loader: a pending list hints the same for
+      // every slot, whether clearing it moved the effective total or not.
+      const notice = checkpointDisplayNotice({
+        check,
+        plan: planCheckpointRestore(ckpt, seqState),
+        checkpoint: ckpt,
+        confirmed,
+      });
+      if (!notice.mismatchMessage && !notice.checkpointHint && check.valid) {
         // A sequence resync never resets progress or the arm while a run is live.
         const idle = node._iseqMode === MODE.IDLE && !node._iseqPromptInFlight;
-        if (idle && node._iseqMismatchMessage && node._iseqResumeArm.isArmedFor(ckpt)) {
+        const hadNotice = Boolean(node._iseqMismatchMessage || node._iseqCheckpointHint);
+        if (idle && hadNotice && node._iseqResumeArm.isArmedFor(ckpt)) {
           applyRestoredSnapshotState(ckpt, seqState.total || ckpt.total, { keepArmEpoch: true });
-        } else if (node._iseqMismatchMessage) {
-          node._iseqMismatchMessage = "";
         }
+        node._iseqMismatchMessage = "";
+        node._iseqCheckpointHint = "";
         return true;
       }
-      node._iseqMismatchMessage = check.reason || MSG_SEQ_MISMATCH;
+      node._iseqMismatchMessage = notice.mismatchMessage || (notice.checkpointHint ? "" : MSG_SEQ_MISMATCH);
+      node._iseqCheckpointHint = notice.checkpointHint;
       return false;
     };
 
@@ -2031,8 +2065,12 @@ export function registerQueuerLogic(nodeType) {
         ...seqState,
         confirmed,
       });
-      if (check.valid) return { ok: true, reloaded, seqState, confirmed, plan };
+      if (check.valid) {
+        if (confirmed) node._iseqConfirmMemory.record(ckpt, seqState);
+        return { ok: true, reloaded, seqState, confirmed, plan };
+      }
       if (check.needsConfirm && confirmGradedMatch(check)) {
+        node._iseqConfirmMemory.record(ckpt, seqState);
         return { ok: true, reloaded, seqState, confirmed: true, plan };
       }
       return { ok: false, reloaded, seqState, reason: check.reason || MSG_SEQ_MISMATCH, plan };
@@ -2776,6 +2814,7 @@ export function registerQueuerLogic(nodeType) {
       }
       node._iseqMismatchMessage =
         "The in-flight prompt was lost across the workflow switch; run stopped. Queue All to continue.";
+        node._iseqCheckpointHint = "";
       interruptRun("prompt_lost_after_switch");
       pushView();
     };
@@ -2809,6 +2848,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqIsFinished = false;
       node._iseqManualStepped = false;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       node._iseqActivePromptId = session.activePromptId || "";
       node._iseqPromptInFlight = Boolean(session.activePromptId && !session.terminalType);
       node._iseqRestoreSettled = true;
@@ -2852,6 +2892,7 @@ export function registerQueuerLogic(nodeType) {
       node._currentFilename = "";
       node._setIndex(0, { allowZero: true });
       node._iseqMismatchMessage = reason || MSG_SEQ_MISMATCH;
+      node._iseqCheckpointHint = "";
       pushView();
       return false;
     };
@@ -2907,6 +2948,7 @@ export function registerQueuerLogic(nodeType) {
       });
       if (!gate.ok) {
         node._iseqMismatchMessage = gate.reason;
+        node._iseqCheckpointHint = "";
         pushView();
         try {
           app?.extensionManager?.toast?.add?.({
@@ -2954,6 +2996,7 @@ export function registerQueuerLogic(nodeType) {
       syncArmMirror();
       node._iseqSnapshotMarkerStep = idx;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       await persistCheckpointSectionsSnapshot(node, persisted, downstream);
       node._iseqSaveFlashUntil = Date.now() + SAVE_FLASH_MS;
       if (node._iseqFlashTimer) clearTimeout(node._iseqFlashTimer);
@@ -3040,11 +3083,24 @@ export function registerQueuerLogic(nodeType) {
         node._setIndex(calibrated.index, { allowZero: true });
       }
       const ckpt = node._iseqCheckpoint;
-      if (ckpt && calibrated.total > 0) {
-        const check = queueLogic.validateCheckpointAgainstSequence(ckpt, seqState);
-        node._iseqMismatchMessage = check.valid ? "" : check.reason || MSG_SEQ_MISMATCH;
+      if (ckpt) {
+        const confirmed = node._iseqConfirmMemory.isConfirmed(ckpt, seqState);
+        const check = queueLogic.validateCheckpointAgainstSequence(ckpt, {
+          ...seqState,
+          confirmed,
+        });
+        const notice = checkpointDisplayNotice({
+          check,
+          plan: planCheckpointRestore(ckpt, seqState),
+          checkpoint: ckpt,
+          confirmed,
+        });
+        node._iseqMismatchMessage =
+          notice.mismatchMessage || (check.valid || notice.checkpointHint ? "" : MSG_SEQ_MISMATCH);
+        node._iseqCheckpointHint = notice.checkpointHint;
       } else {
         node._iseqMismatchMessage = "";
+        node._iseqCheckpointHint = "";
       }
       pushView();
       persistQueuerSectionSnapshot({ action: "rescan" });
@@ -3116,6 +3172,7 @@ export function registerQueuerLogic(nodeType) {
         }
       } else if (seqState.total <= 0 || seqState.rawTotal <= 0) {
         node._iseqMismatchMessage = MSG_SEQ_MISMATCH;
+        node._iseqCheckpointHint = "";
         pushView();
         return;
       }
@@ -3136,6 +3193,7 @@ export function registerQueuerLogic(nodeType) {
         node._iseqCompletedCount = effectiveTotal;
         node._setIndex(effectiveTotal, { allowZero: false });
         node._iseqMismatchMessage = "";
+        node._iseqCheckpointHint = "";
         pushView();
         return;
       }
@@ -3144,6 +3202,7 @@ export function registerQueuerLogic(nodeType) {
       const startCompleted = consumed.completed;
       node._iseqTotal = effectiveTotal;
       node._iseqMismatchMessage = "";
+      node._iseqCheckpointHint = "";
       node._iseqIsFinished = false;
       node._iseqInterrupted = false;
       node._iseqManualStepped = false;

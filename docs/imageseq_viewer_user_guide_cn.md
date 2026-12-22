@@ -51,9 +51,9 @@
 
 ### 3.2 第三方节点兼容性
 * `image_a`、`image_b` 为标准 ComfyUI `IMAGE` 张量，`image_path` 为标准 `STRING`，可直接接入任意上游生成/处理节点，输出 `IMAGE` 与 `IMAGE_PATH` 也可直接连入下游保存节点或第三方节点。
-* 即使不经过 `ImageSeq Queuer`，单独连接 `image_a` 与 `image_b` 也能正常进行 A/B 分屏/切换预览；通用 Viewer 放在链条末端时，跑完的 batch 也会完整展开进胶片条并可做 A/B 对比。
+* 无需 `ImageSeq Queuer`，可独立接任意上游 `IMAGE` 节点，甚至放在链条最末端：跑完的 batch 仍会完整展开进胶片条并可做 A/B 对比。
 
 ### 3.3 当前已知限制
-* **A/B 对比依赖双输入连线：** 必须同时连接 `image_a` 和 `image_b` 才能启用 `A/B: Wipe` 与 `A/B: Toggle`；断开任一输入后会自动回退到 `Off`。
-* **重载/重新打开工作流后的对比模式：** 为避免重载时分屏遮挡或状态残留，工作流重新配置（`onConfigure`）时 `compareMode` 会重置为 `off`（`splitRatio` 会尝试恢复本地记录，默认 `0.5`）。
-* **审阅标记（Flag）状态范围：** 当前 `Keep` / `Rework` / `Reject` 标记主要用于当前会话的缩略图徽标与按钮状态提示，跨刷新持久化或外部文件导出依赖工作流/后续节点扩展。
+* **A/B 对比依赖双输入连线：** 必须同时连接 `image_a` 和 `image_b` 才能启用 `A/B: Wipe` 与 `A/B: Toggle`；断开任一输入即禁用 A/B 对比。
+* **graph configure 时重置：** `onConfigure` 时 `compareMode` 重置为 `off`（`splitRatio` 若有本地记录则恢复，默认 `0.5`）。
+* **Flag 的会话内范围：** `Keep`、`Rework`、`Reject` 标记驱动当前会话的 UI 按钮与缩略图徽标，本身不写外部 sidecar 文件。

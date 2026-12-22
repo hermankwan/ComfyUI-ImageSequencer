@@ -2,7 +2,7 @@
 # routes.py
 # HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
 # @layer backend
-# @version v1.0.3.20261220.8 | @date 2026-12-20 | Writer token distinguishes own writes from another tab
+# @version v1.0.3.20261221.1 | @date 2026-12-21 | delete_file refuses name mismatch with live snapshot
 
 from __future__ import annotations
 
@@ -1366,8 +1366,18 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
                     )
                     deleted = bool(deleted_names)
                 else:
-                    # Rename migration deletes only the previous bound path.
-                    deleted = bool(target_file is not None and target_file.is_file())
+                    # Single-file delete only on exact name match: identity
+                    # resolution may point at the live file under another
+                    # name code, and that file must never be deleted here.
+                    requested_name = os.path.basename(
+                        str(file_path or "").strip().replace("\\", "/")
+                    )
+                    deleted = bool(
+                        target_file is not None
+                        and requested_name
+                        and requested_name == target_file.name
+                        and target_file.is_file()
+                    )
                     deleted_names = [target_file.name] if deleted else []
                     if deleted:
                         target_file.unlink(missing_ok=True)

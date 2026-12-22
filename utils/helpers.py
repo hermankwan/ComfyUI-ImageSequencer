@@ -2,7 +2,7 @@
 # utils/helpers.py
 # Pure utility helpers for natural sorting, path normalization, extension checks, and clamping.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 4 crash-proof natural sort for mixed numeric and alpha names
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 4 crash-proof natural sort for mixed numeric and alpha names
 
 """
 Responsibility boundaries:

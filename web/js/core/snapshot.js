@@ -2,7 +2,7 @@
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core
-// @version v1.0.3.20261220.9 | @date 2026-12-20 | saved_at canonical epoch ms
+// @version v1.0.3.20261221.4 | @date 2026-12-21 | Symmetric per-Loader checkpoint notice
 
 import { canonicalNodeUid } from "./identity.js";
 
@@ -599,6 +599,60 @@ export class DeletedSnapshotGuard {
   }
 }
 
+// Last in-memory writes per identity, replayed only when the file vanished.
+// A 409 with server version 0 after a known version means the file is gone,
+// not that another tab wrote; replaying restores sections and checkpoint.
+export class SnapshotHealCache {
+  constructor() {
+    this._byKey = new Map();
+  }
+
+  _entry(key) {
+    const k = String(key || "");
+    if (!k) return null;
+    if (!this._byKey.has(k)) this._byKey.set(k, { sections: new Map(), checkpoint: null });
+    return this._byKey.get(k);
+  }
+
+  recordSection(key, section, nodeKey, state, members) {
+    const entry = this._entry(key);
+    if (!entry || !section || !nodeKey) return;
+    entry.sections.set(`${section}:${nodeKey}`, {
+      section, node_key: nodeKey, state, members,
+    });
+  }
+
+  forgetSection(key, section, nodeKey = "") {
+    const entry = this._byKey.get(String(key || ""));
+    if (!entry) return;
+    if (nodeKey) entry.sections.delete(`${section}:${nodeKey}`);
+    else for (const k of [...entry.sections.keys()]) {
+      if (k.startsWith(`${section}:`)) entry.sections.delete(k);
+    }
+  }
+
+  recordCheckpoint(key, checkpoint, members) {
+    const entry = this._entry(key);
+    if (entry) entry.checkpoint = checkpoint ? { checkpoint, members } : null;
+  }
+
+  forget(key) {
+    this._byKey.delete(String(key || ""));
+  }
+
+  // Replay plan for a refused write, or null for a true other-tab conflict.
+  plan(key, { status = 0, serverVersion = null, expectedVersion = null } = {}) {
+    if (status !== 409 || Number(serverVersion) !== 0) return null;
+    if (!(Number(expectedVersion) > 0)) return null;
+    const entry = this._byKey.get(String(key || ""));
+    if (!entry || (entry.sections.size === 0 && !entry.checkpoint)) return null;
+    return {
+      sections: [...entry.sections.values()],
+      checkpoint: entry.checkpoint,
+    };
+  }
+}
+
 export function normalizeMembers(raw = {}) {
   const base = obj(raw);
   const uidList = (list) => [...new Set((Array.isArray(list) ? list : [])
@@ -950,6 +1004,41 @@ export function planCheckpointLoaderRestore(checkpoint, loaderStates = []) {
   };
 }
 
+// Display notice only, decided per member Loader from the restore plan
+// decisions, never from the effective total: clearing any Loader once leaves
+// a pending list the flag can reload, so it hints the same whether that slot
+// set the max total or not. The caller's validate result is only a fallback
+// when every Loader matches but the run bounds still reject the checkpoint
+// (for example a max_total cap). Execution gating stays with validate.
+export function checkpointDisplayNotice({ check, plan, checkpoint, confirmed = false } = {}) {
+  const decisions = Array.isArray(plan?.decisions) ? plan.decisions : [];
+  const blocked = decisions.find((decision) => !decision.ok);
+  if (blocked) return { mismatchMessage: blocked.reason || "", checkpointHint: "" };
+  const confirmations = decisions.filter((decision) => decision.ok && decision.needsConfirm);
+  if (confirmations.length > 0 && !confirmed) {
+    return {
+      mismatchMessage: "",
+      checkpointHint: confirmations.some((decision) => decision.source === "pending")
+        ? "Sequence pending, changed since checkpoint. Click 🚩 to review."
+        : "Sequence changed since checkpoint. Click 🚩 to review.",
+    };
+  }
+  if (decisions.some((decision) => decision.ok && decision.source === "pending")) {
+    const total = Math.max(0, int(checkpoint?.total));
+    const step = Math.max(0, Math.min(total,
+      int(checkpoint?.completed_count ?? checkpoint?.completedCount ?? checkpoint?.index)));
+    return {
+      mismatchMessage: "",
+      checkpointHint:
+        `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [${step}/${total}].`,
+    };
+  }
+  if (check && !check.valid && !(check.needsConfirm && confirmed)) {
+    return { mismatchMessage: check.reason || "", checkpointHint: "" };
+  }
+  return { mismatchMessage: "", checkpointHint: "" };
+}
+
 // --- Checkpoint protocol ---
 
 export function canSaveCheckpoint({
@@ -987,6 +1076,48 @@ export function resumeStartIndex(checkpoint, total = 0) {
 
 const checkpointIdOf = (checkpoint) =>
   str(checkpoint?.checkpoint_id || checkpoint?.checkpointId);
+
+// Manifest identity for confirm memory: per-Loader directory + file signature.
+export function checkpointManifestSignature(seqState = {}) {
+  const sections = Array.isArray(seqState?.loaderSections) ? seqState.loaderSections : [];
+  const parts = sections.length > 0
+    ? sections.map((section) => [
+        str(section?.node_uid || section?.nodeUid),
+        normalizePath(section?.directory || ""),
+        str(section?.signature) || sequenceSignature(section?.files || []),
+      ].join("|"))
+    : [sequenceSignature(seqState?.files || [])];
+  return parts.join("\n");
+}
+
+// A user-confirmed graded match stays confirmed for that exact manifest;
+// a later sequence change produces a new signature and warns again.
+export class CheckpointConfirmMemory {
+  constructor() {
+    this.checkpointId = "";
+    this.signature = "";
+  }
+
+  record(checkpoint, seqState) {
+    this.checkpointId = checkpointIdOf(checkpoint);
+    this.signature = checkpointManifestSignature(seqState);
+    return Boolean(this.checkpointId && this.signature);
+  }
+
+  isConfirmed(checkpoint, seqState) {
+    return Boolean(
+      this.checkpointId &&
+      this.signature &&
+      this.checkpointId === checkpointIdOf(checkpoint) &&
+      this.signature === checkpointManifestSignature(seqState),
+    );
+  }
+
+  clear() {
+    this.checkpointId = "";
+    this.signature = "";
+  }
+}
 
 // One-shot resume authorization for one Queuer; the flag, a fresh save, or a reopen restore arms it.
 export class CheckpointResumeArm {

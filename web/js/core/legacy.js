@@ -2,7 +2,7 @@
 // web/js/core/legacy.js
 // Legacy migration helpers: old properties, browser keys, graph extra, upload scopes.
 // @layer core
-// @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 7 legacy capture and fail-closed cleanup
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 7 legacy capture and fail-closed cleanup
 
 // --- Legacy Browser Storage Keys ---
 

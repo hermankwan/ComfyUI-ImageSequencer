@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.4
+
+Snapshot and checkpoint-restore fixes from same-day real-machine testing of 1.0.3.
+
+### Fixed
+- Loading a sequence (drag & drop, file/folder pickers, native/server folder) or saving a checkpoint could delete the live snapshot file it had just written when the workflow title hash flipped, producing a spurious "snapshot conflict" warning and, in the worst case, losing a saved checkpoint on reopen. The rename-migration deletion is removed, the actual file path returned by the server is now stored, and the backend refuses to delete a snapshot whose filename does not exactly match the requested one. If a snapshot file is ever missing mid-session, the page rebuilds it from its in-memory sections and checkpoint instead of failing with a conflict.
+- Clearing a drag-&-dropped sequence once and then loading the checkpoint (🚩) could falsely report that the sequence files had changed and show progress as [0/N]: rescanning the scoped upload folder prefixed item paths with the source folder name twice (`ThemeC/ThemeC/...`). The rescan no longer double-prefixes paths (Loader Rescan had the same bug), and confirming a genuine sequence change is now remembered, so the follow-up recheck no longer re-raises the warning or zeroes the displayed progress.
+- Clearing any member Loader sequence once — the longest slot, a shorter slot, or several at once — now shows the same neutral amber hint (`Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [x/N].`) and keeps the checkpoint progress, because the cleared sequence is intact in pending and 🚩 reloads it automatically. Previously this depended on whether the cleared Loader decided the total: clearing the longest sequence falsely warned that the image count had changed and the checkpoint could not resume, while clearing a shorter one showed nothing. The hint/warning is now decided per Loader from its sequence state, independent of slot size; the red warning remains for a genuine count change or a second Clear. Execution-time validation is unchanged.
+- Chinese user guides brought back in line with the English guides (Queuer and Loader wording in particular).
+
 ## 1.0.3
 
 Loader/Timer/Saver/Viewer/Queuer refinements from real-machine batch testing.

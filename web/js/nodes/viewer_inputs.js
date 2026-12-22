@@ -2,7 +2,7 @@
 // web/js/nodes/viewer_inputs.js
 // Shared ImageSeqViewer input checks, legacy slot migration, and internal step assignment.
 // @layer engine
-// @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 7.2 slim inputs: legacy slots pruned, step assigned internally
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 7.2 slim inputs: legacy slots pruned, step assigned internally
 
 // Inputs removed in stage 7.2; old workflows may still carry these slots and links.
 export const LEGACY_VIEWER_INPUTS = Object.freeze(["image_a_path", "image_b_path", "step"]);

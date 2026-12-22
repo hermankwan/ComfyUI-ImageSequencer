@@ -2,7 +2,7 @@
 // web/imgseq_init.js
 // Frontend extension entry point for ComfyUI-ImageSequencer.
 // @layer entry
-// @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 7 isolated per-node registration
+// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 7 isolated per-node registration
 
 import { app } from '/scripts/app.js';
 import { registerLoaderLogic } from './js/nodes/loader_logic.js';

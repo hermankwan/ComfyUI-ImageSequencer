@@ -42,4 +42,7 @@ test_output/
 snapshots/*.json
 config/*.json
 .iseq_cache/
+
+# Local-only (never commit)
+tests/
 eslint.config.mjs

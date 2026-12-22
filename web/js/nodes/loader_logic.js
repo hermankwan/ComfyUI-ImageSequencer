@@ -2,7 +2,7 @@
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Upload restore fix, loading status, destructive gate, manifest-first restore
+// @version v1.0.3.20261221.1 | @date 2026-12-21 | Scoped-upload rescan never double-prefixes the source folder
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -203,6 +203,10 @@ export class LoaderSequenceEngine {
     if (!rootFolderName) return item;
     const normItem = this.normalizeItem(item);
     const cleanBase = this.normalizePath(baseDir).replace(/\/+$/, "");
+    // A scoped-upload rescan already sits inside the source folder; prefixing
+    // again would invent ThemeC/ThemeC/... paths that do not exist.
+    const baseTail = cleanBase.split("/").filter(Boolean).pop() || "";
+    if (baseTail.toLowerCase() === rootFolderName.toLowerCase()) return normItem;
     const relPath =
       cleanBase && normItem.path.startsWith(`${cleanBase}/`)
         ? normItem.path.slice(cleanBase.length + 1)

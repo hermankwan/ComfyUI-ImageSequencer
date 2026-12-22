@@ -2,7 +2,7 @@
 // web/js/core/hub.js
 // Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
 // @layer core
-// @version v1.0.3.20261220.8 | @date 2026-12-20 | Per-tab writer token sent with snapshot writes
+// @version v1.0.3.20261221.1 | @date 2026-12-21 | Never delete the live snapshot; heal after file loss
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -50,6 +50,7 @@ import {
 } from "./envelope.js";
 import {
   DeletedSnapshotGuard,
+  SnapshotHealCache,
   WriteQueue,
   computeNameCode,
   emptySection,
@@ -132,6 +133,8 @@ const _reconcileScheduled = new WeakSet();
 const _snapshotWriteQueue = new WriteQueue();
 const _snapshotVersions = new Map();
 const _deletedSnapshotGuard = new DeletedSnapshotGuard();
+const _snapshotHealCache = new SnapshotHealCache();
+let _snapshotHealInFlightKey = "";
 let _versionConflictNotifiedAt = 0;
 // One writer token per page load: the server merges this tab's own section
 // writes even on a stale expected version, and only another tab conflicts.
@@ -157,18 +160,23 @@ function expectedSnapshotVersion(id) {
   return key && _snapshotVersions.has(key) ? _snapshotVersions.get(key) : null;
 }
 
-function notifyVersionConflict() {
+function notifyVersionConflict(kind = "conflict") {
   const now = Date.now();
   if (now - _versionConflictNotifiedAt < 5000) return;
   _versionConflictNotifiedAt = now;
-  const message =
-    "ImageSequencer: this workflow snapshot changed in another tab or window. " +
-    "The conflicting write was refused; reload the workflow to continue from the latest state.";
+  const message = kind === "rebuilt"
+    ? "ImageSequencer: this workflow snapshot file was missing, so it was rebuilt " +
+      "from the current in-memory state, including the checkpoint if one was loaded."
+    : kind === "lost"
+      ? "ImageSequencer: this workflow snapshot file is missing and could not be " +
+        "rebuilt from memory; reload the workflow to continue from the latest state."
+      : "ImageSequencer: this workflow snapshot changed in another tab or window. " +
+        "The conflicting write was refused; reload the workflow to continue from the latest state.";
   console.warn(message);
   try {
     app?.extensionManager?.toast?.add?.({
       severity: "warn",
-      summary: "ImageSequencer snapshot conflict",
+      summary: kind === "conflict" ? "ImageSequencer snapshot conflict" : "ImageSequencer snapshot rebuilt",
       detail: message,
       life: 9000,
     });
@@ -1484,13 +1492,68 @@ async function postSnapshot(endpoint, body) {
   return apiPostWithStatus(endpoint, body);
 }
 
-function handleWriteResult(id, result) {
+// Replay last in-memory writes after the snapshot file vanished (409, v0).
+// Runs on the write queue so it cannot interleave with live section writes.
+function scheduleSnapshotHeal(id, plan) {
+  const key = snapshotVersionKey(id);
+  if (!key || _snapshotHealInFlightKey === key) return;
+  _snapshotHealInFlightKey = key;
+  _snapshotWriteQueue.enqueue(async () => {
+    try {
+      for (const item of plan.sections) {
+        const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+          action: "save",
+          section: item.section,
+          node_key: item.node_key,
+          ...identityMeta(id),
+          expected_version: expectedSnapshotVersion(id),
+          members: item.members,
+          state: item.state,
+        });
+        if (!result.ok) throw new Error("section replay refused");
+        rememberSnapshotVersion(id, result.data?.version, { force: true });
+      }
+      if (plan.checkpoint?.checkpoint) {
+        const result = await postSnapshot(HUB_CKPT_ENDPOINT, {
+          action: "save",
+          ...identityMeta(id),
+          expected_version: expectedSnapshotVersion(id),
+          members: plan.checkpoint.members,
+          checkpoint: plan.checkpoint.checkpoint,
+        });
+        if (!result.ok) throw new Error("checkpoint replay refused");
+        rememberSnapshotVersion(id, result.data?.version, { force: true });
+      }
+      invalidateSnapshotDocCache(id);
+      notifyVersionConflict("rebuilt");
+    } catch (_) {
+      notifyVersionConflict("lost");
+    } finally {
+      _snapshotHealInFlightKey = "";
+    }
+  });
+}
+
+function handleWriteResult(id, result, { expectedVersion = null } = {}) {
   if (result.status === 409 || result.data?.error === "version_conflict") {
     // Adopt the server baseline so one conflict cannot repeat forever;
     // the refused write itself is never silently retried over newer state.
     rememberSnapshotVersion(id, result.data?.version, { force: true });
     invalidateSnapshotDocCache(id);
-    notifyVersionConflict();
+    // Version 0 after a known version means the file is gone, not another
+    // tab: rebuild from in-memory writes unless Reset deleted it on purpose.
+    const key = snapshotVersionKey(id);
+    const plan = _deletedSnapshotGuard.isDeleted(key)
+      ? null
+      : _snapshotHealCache.plan(key, {
+          status: 409,
+          serverVersion: result.data?.version,
+          expectedVersion,
+        });
+    if (plan) scheduleSnapshotHeal(id, plan);
+    else if (Number(result.data?.version) === 0 && Number(expectedVersion) > 0
+      && !_deletedSnapshotGuard.isDeleted(key)) notifyVersionConflict("lost");
+    else notifyVersionConflict();
     return false;
   }
   if (!result.ok) return false;
@@ -1650,34 +1713,11 @@ function identityWriteBlocked(graph) {
 
 // --- Checkpoint & Snapshot Section Persistence ---
 
-async function deletePreviousBoundSnapshotFile(prevFilePath, nextId) {
-  const oldPath = String(prevFilePath || "").trim().replace(/\\/g, "/");
-  const newPath = String(nextId?.file_path || "").trim().replace(/\\/g, "/");
-  const wfUid = sanitizeUidSegment(nextId?.workflow_uid || "", "");
-  if (!wfUid || !oldPath || !newPath || oldPath === newPath) return false;
-  if (!oldPath.startsWith(`${HUB_SNAPSHOT_DIR}/ss_${wfUid}_`) || !oldPath.endsWith(".json")) {
-    return false;
-  }
-  const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
-    action: "delete_file",
-    workflow_uid: wfUid,
-    queuer_id: nextId.queuer_id || "",
-    file_path: oldPath,
-  });
-  return result.ok;
-}
-
-function peekPreviousSnapshotPath(targetNode, nextId) {
+// The name code is cosmetic and the backend resolves by identity, so the
+// stored path is always the actual file the server wrote, never preferred.
+function commitSnapshotPath(targetNode, nextId, actualPath = "") {
   const extra = ensureGraphExtra(targetNode);
-  const newPath = String(nextId?.file_path || "").trim();
-  if (!extra || !newPath) return "";
-  const prevPath = String(extra[HUB_LAST_SNAPSHOT_PATH_KEY] || "").trim();
-  return prevPath && prevPath !== newPath ? prevPath : "";
-}
-
-function commitSnapshotPath(targetNode, nextId) {
-  const extra = ensureGraphExtra(targetNode);
-  const newPath = String(nextId?.file_path || "").trim();
+  const newPath = String(actualPath || nextId?.file_path || "").trim();
   if (extra && newPath) extra[HUB_LAST_SNAPSHOT_PATH_KEY] = newPath;
 }
 
@@ -1694,6 +1734,11 @@ export async function requestCheckpointStore(action, snapshot = null, wfMeta = n
   if (!id.workflow_uid || !id.queuer_id) return null;
   const run = async () => {
     if (action !== "get") await ensureVersionKnown(id);
+    if (action === "save" && snapshot) {
+      _snapshotHealCache.recordCheckpoint(
+        snapshotVersionKey(id), snapshot, normalizeMembers(meta.members));
+    }
+    if (action === "clear") _snapshotHealCache.recordCheckpoint(snapshotVersionKey(id), null);
     const result = await postSnapshot(HUB_CKPT_ENDPOINT, {
       action,
       ...identityMeta(id),
@@ -1713,11 +1758,12 @@ export async function requestCheckpointStore(action, snapshot = null, wfMeta = n
         version: result.data?.version ?? result.data?.doc?.version ?? 0,
       };
     }
-    if (!handleWriteResult(id, result)) return null;
+    if (!handleWriteResult(id, result, { expectedVersion: expectedSnapshotVersion(id) })) return null;
     const ckpt = checkpointCompatView(result.data?.checkpoint);
     return ckpt
-      ? { ...ckpt, sections: result.data?.doc?.sections || {}, version: result.data?.version }
-      : { checkpoint: null, version: result.data?.version };
+      ? { ...ckpt, sections: result.data?.doc?.sections || {}, version: result.data?.version,
+          file_path: result.data?.file_path || "" }
+      : { checkpoint: null, version: result.data?.version, file_path: result.data?.file_path || "" };
   };
   return action === "get" ? run() : _snapshotWriteQueue.enqueue(run);
 }
@@ -1759,7 +1805,6 @@ export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
   if (computeMembers(queuerNode.graph, queuerNode).memberNodeUids.size === 0) return null;
   const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: true });
   if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return null;
-  const prevSnapPath = peekPreviousSnapshotPath(queuerNode, id);
   const checkpoint = buildV2Checkpoint(snapshot, queuerNode);
   if (!checkpoint) return null;
   const context = captureIdentityContext(queuerNode.graph, queuerNode);
@@ -1771,10 +1816,7 @@ export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
   if (!persisted || !persisted.checkpoint_id) return null;
   // A saved checkpoint is meaningful content, so the deleted-file guard lifts.
   _deletedSnapshotGuard.clear(snapshotVersionKey(id));
-  commitSnapshotPath(queuerNode, id);
-  if (prevSnapPath) {
-    await _snapshotWriteQueue.enqueue(() => deletePreviousBoundSnapshotFile(prevSnapPath, id));
-  }
+  commitSnapshotPath(queuerNode, id, persisted.file_path);
   return {
     ...persisted,
     workflow_uid: id.workflow_uid,
@@ -1783,7 +1825,7 @@ export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
     name_code: id.name_code,
     checksum: id.name_code,
     file_name: id.file_name,
-    file_path: id.file_path,
+    file_path: persisted.file_path || id.file_path,
     workflow_path: id.workflow_path,
     workflow_name: id.workflow_name,
     is_saved: id.is_saved,
@@ -1833,6 +1875,7 @@ export async function deleteWorkflowSnapshotFile(queuerNode = null, { force = fa
     if (!result.ok) return false;
     // Only a confirmed deletion arms the guard against empty-write recreation.
     _deletedSnapshotGuard.markDeleted(snapshotVersionKey(id));
+    _snapshotHealCache.forget(snapshotVersionKey(id));
     _snapshotVersions.delete(snapshotVersionKey(id));
     _fullSnapshotMemoryCache.delete(`${id.workflow_uid}:${id.queuer_id}`);
     purgeStorageKeysByPrefix(HUB_FULL_SNAPSHOT_CACHE_PREFIX);
@@ -2054,7 +2097,6 @@ export async function writeSnapshotSectionState(
   const state = Object.keys(statePayload).length === 0
     ? { ...emptySection(sec), node_uid: uid }
     : normalizeSectionPayload(sec, statePayload, effectiveTarget, uid);
-  const prevSnapPath = peekPreviousSnapshotPath(activeQueuer, id);
   const context = captureIdentityContext(activeQueuer.graph, activeQueuer);
   return _snapshotWriteQueue.enqueue(async () => {
     // The guard is read at execution time so writes queued behind a deletion stay deleted.
@@ -2062,24 +2104,27 @@ export async function writeSnapshotSectionState(
       return true;
     }
     await ensureVersionKnown(id);
+    const members = membersPayload(activeQueuer);
+    // Record before posting so a file-loss heal replays this newest state.
+    _snapshotHealCache.recordSection(snapshotVersionKey(id), sec, uid, state, members);
+    const expectedVersion = expectedSnapshotVersion(id);
     const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
       action: "save",
       section: sec,
       node_key: uid,
       ...identityMeta(id),
-      expected_version: expectedSnapshotVersion(id),
-      members: membersPayload(activeQueuer),
+      expected_version: expectedVersion,
+      members,
       state,
     });
     // Record the response version first: the server already applied this
     // write, so skipping it on a context change makes the next queued
     // section write conflict with our own bump during a run.
-    if (!handleWriteResult(id, result)) return false;
+    if (!handleWriteResult(id, result, { expectedVersion })) return false;
     if (!validateIdentityContext(activeQueuer.graph, context, activeQueuer)) return false;
     // Meaningful content recreates the file on purpose, so the guard lifts.
     _deletedSnapshotGuard.clear(snapshotVersionKey(id));
-    commitSnapshotPath(activeQueuer, id);
-    if (prevSnapPath) await deletePreviousBoundSnapshotFile(prevSnapPath, id);
+    commitSnapshotPath(activeQueuer, id, result.data?.file_path);
     return true;
   });
 }
@@ -2181,7 +2226,8 @@ export async function clearSnapshotSectionState(
         members: membersPayload(activeQueuer),
         state: { ...emptySection(sec), node_uid: uid },
       });
-      return handleWriteResult(id, result);
+      _snapshotHealCache.forgetSection(snapshotVersionKey(id), sec, uid);
+      return handleWriteResult(id, result, { expectedVersion: expectedSnapshotVersion(id) });
     });
   }
   return _snapshotWriteQueue.enqueue(async () => {
@@ -2196,7 +2242,8 @@ export async function clearSnapshotSectionState(
       expected_version: expectedSnapshotVersion(id),
       members: membersPayload(activeQueuer),
     });
-    return handleWriteResult(id, result);
+    _snapshotHealCache.forgetSection(snapshotVersionKey(id), sec);
+    return handleWriteResult(id, result, { expectedVersion: expectedSnapshotVersion(id) });
   });
 }
 

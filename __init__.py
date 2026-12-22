@@ -2,7 +2,7 @@
 # __init__.py
 # Package entry point for ComfyUI-ImageSequencer nodes, web assets, and HTTP routes.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-17 | Stage 7 isolated node registration and routes retry
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 7 isolated node registration and routes retry
 
 from __future__ import annotations
 

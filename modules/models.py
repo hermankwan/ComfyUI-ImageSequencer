@@ -1,7 +1,7 @@
 # © 2026 Herman Kwan | Released under the MIT License
 # modules/models.py
 # Data models, constants, and serialization schemas for ComfyUI-ImageSequencer.
-# @version v1.0.3.20261219.1 | @date 2026-12-07 | Standard file header for v1.0.3
+# @version v1.0.3.20261219.1 | @date 2026-12-19 | Standard file header for v1.0.3
 
 from __future__ import annotations
 

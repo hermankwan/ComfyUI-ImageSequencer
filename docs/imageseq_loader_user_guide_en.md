@@ -35,7 +35,7 @@
   * **Select Native folder...:** Opens the system folder picker on the server machine. The status area stays quiet while you pick; cancelling loads nothing, and when the picker is unavailable, fails, or the browser is remote, the inline server directory browser opens instead with the reason shown.
   * **Select Server folder...:** Opens the inline server directory browser directly, without uploading. Whichever source you choose, loading then shows `Images loading...` until `N images loaded`.
 * **Rescan:** Re-scans the current `directory` with active filter and sort parameters.
-* **Clear:** Two-stage clear. The first click marks the sequence **pending** (full file list kept in the workflow snapshot, Reload lights up); the second click removes it for good. Queuer Reset never clears the Loader sequence or pending list.
+* **Clear:** Two-stage clear. The first click marks the sequence **pending** (full file list kept in the workflow snapshot, Reload lights up); the second click removes it for good and cleans up that pending sequence's scoped uploads (files still used by the current sequence are kept). Queuer Reset never clears the Loader sequence or pending list.
 * **Hint Area / Warning Banner / Server Browser Drawer:** Shows usage notes and warning alerts (styled with a translucent yellow background and `10.5px` red text), or switches to a path bar (`GO`, `✓`, `✕`) and directory list (`..` and subfolders) when browsing server folders.
 
 ---

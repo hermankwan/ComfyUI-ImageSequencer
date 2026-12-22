@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Restoring first frame matches the view model
+// @version v1.0.3.20261221.1 | @date 2026-12-21 | Amber pending-clear checkpoint hint
 
 import { MODE } from "../core/hub.js";
 import {
@@ -217,6 +217,12 @@ function ensureQueuerStyles() {
       overflow-wrap: anywhere;
       box-sizing: border-box;
     }
+    .iseq-q-warning-box.hint {
+      color: #d8b45a;
+    }
+    .iseq-q-warning-box.hint .iseq-q-warning-icon {
+      color: #d8b45a;
+    }
     .iseq-q-warning-icon {
       flex: 0 0 auto;
       font-size: 10.5px;
@@ -411,7 +417,10 @@ export function setupQueuerUI(nodeType) {
       summaryEl.textContent =
         vm.summaryText || `• ${formatQueuerSlotSummary()}\n• Index: 0`;
 
-      const alertText = isMismatch ? String(vm.mismatchMessage || "") : "";
+      const hintText = !isMismatch ? String(vm.checkpointHint || "") : "";
+      const alertText = isMismatch ? String(vm.mismatchMessage || "") : hintText;
+      warningBox.classList.toggle("hint", Boolean(hintText));
+      warningIcon.textContent = hintText ? "ⓘ" : "⚠";
       warningBox.style.display = alertText ? "flex" : "none";
       warningText.textContent = alertText;
     };
@@ -431,6 +440,7 @@ export function setupQueuerUI(nodeType) {
       saveJustSaved: false,
       checkpointMismatch: false,
       mismatchMessage: "",
+      checkpointHint: "",
       queueBtnLabel: "Queue all",
       queueBtnDisabled: true,
       prevDisabled: true,

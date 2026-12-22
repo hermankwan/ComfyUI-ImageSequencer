@@ -54,7 +54,7 @@
   * **Reset:** Clears the checkpoint and member Viewer/Saver/Timer state plus member Viewer cache. It never clears the Loader sequence/pending, generic (unconnected) nodes, other workflows, or Saver output images.
 * **Bottom Summary & Notice Area:**
   * Line 1 summarizes slot counts, e.g. `Slot: i1/s1=54; i2/s2=0; i3/s3=0 | Total: 54 (max)`—semicolons between slots, `|` before Total, `(auto)` when `max_total` is unconnected and `(max)` when wired. The unconnected pair of a connected `image_N`/`sequence_N` slot is greyed and refuses links; disconnect first to swap sides.
-  * Line 2 displays `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear` when a checkpoint is pinned, or a red warning `Sequence mismatch detected. Click Reset or reload on ImageSeq Loader.` when the sequence changes beneath an active checkpoint.
+  * Line 2 displays `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear` when a checkpoint is pinned, or a red warning `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.` when the sequence changes beneath an active checkpoint. If any member Loader was only cleared once, whatever its slot size, an amber hint `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].` shows instead and progress stays at the checkpoint; a sequence that changed since the checkpoint hints `Sequence pending, changed since checkpoint. Click 🚩 to review.` (or `Sequence changed since checkpoint. Click 🚩 to review.` when it is still loaded), while a changed image count or a second Clear keeps the red warning.
 
 ### 2.4 Sizing Policy Details (`SizePolicy`)
 When `uniform_max_side = true`, `ImageTransformer.apply_size_policy_tensor` processes each active slot image:
