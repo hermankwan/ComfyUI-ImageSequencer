@@ -1,8 +1,8 @@
 # © 2026 Herman Kwan | Released under the MIT License
 # nodes/saver.py
-# Batch image saver node with template naming, overwrite modes, and IMAGE / IMAGE_PATH pass-through outputs.
+# Batch image saver node with template naming, overwrite modes, and IMAGE / REPORT outputs.
 # @layer backend
-# @version v1.0.3.20261220.1 | @date 2026-12-20 | %user prefers the OS display name, account name as fallback
+# @version v1.0.5.20261222.1 | @date 2026-12-22 | directory input; IMAGE_PATH output removed
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+from ..modules.member_source import resolve_source_path
 from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
@@ -891,6 +892,7 @@ def _build_display_payload(
     mode_choice: str,
     report_history: list[dict[str, Any]] | None = None,
     embed_status: str = "disabled",
+    source_path: str = "",
 ) -> dict[str, Any]:
     """Build the UI payload; delta_* is this run, cumulative_* adds the supplied base counts."""
     na_text = cfg.get("na_text", DEFAULT_NA_TEXT)
@@ -990,6 +992,8 @@ def _build_display_payload(
         "total_count": [total_count],
         "batch_total": [total_count],
         "source_folder": [source_folder],
+        "source_name": [os.path.basename(source_path) if source_path else ""],
+        "source_path": [source_path],
         "saved_paths": [saved_paths],
         "skipped_paths": [skipped_paths],
         "history_items": [history_items],
@@ -1016,12 +1020,12 @@ def _build_display_payload(
 
 
 class ImageSeqSaver:
-    """Save batch images using filename templates and pass through IMAGE and IMAGE_PATH."""
+    """Save batch images using filename templates; pass IMAGE through with a REPORT."""
 
     CATEGORY = "image/sequencer"
     FUNCTION = "save"
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
-    RETURN_NAMES = ("IMAGE", "IMAGE_PATH", "REPORT")
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("IMAGE", "REPORT")
     OUTPUT_NODE = True
 
     @classmethod
@@ -1029,7 +1033,7 @@ class ImageSeqSaver:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "image_path": ("STRING", {"default": ""}),
+                "directory": ("STRING", {"default": ""}),
                 "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
                 "counter": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1}),
                 "prefix": ("STRING", {"default": "images/%date/%source_folder"}),
@@ -1071,7 +1075,7 @@ class ImageSeqSaver:
     def save(
         self,
         images: Any,
-        image_path: str,
+        directory: str,
         index: int,
         counter: int,
         prefix: str,
@@ -1084,6 +1088,7 @@ class ImageSeqSaver:
         overwrite_mode: str = "unique",
         embed_text: str = "",
         state_json: str = "",
+        image_path: str | None = None,
         prompt: Any = None,
         extra_pnginfo: Any = None,
         unique_id: Any = None,
@@ -1110,9 +1115,11 @@ class ImageSeqSaver:
                 fallback=sys_date_str,
             )
 
-        clean_path = (
-            str(image_path or "").strip().strip('"').strip("'")
-            .replace("\r", "").replace("\n", "")
+        # A wired DIRECTORY is a folder, never the source file: member
+        # inference (Queuer slot + Loader sequence + index) names the frame.
+        clean_path = resolve_source_path(
+            str(directory or image_path or "").replace("\r", "").replace("\n", ""),
+            prompt, unique_id, ("images",), max(0, int(index)),
         )
         orig_stem, orig_ext, path_source_folder = DEFAULT_STEM, "", ""
         if clean_path:
@@ -1314,10 +1321,10 @@ class ImageSeqSaver:
             mode_choice=mode_choice,
             report_history=_merge_report_history(state.get("history"), history_items),
             embed_status=embed_status,
+            source_path=clean_path,
         )
-        primary_path = history_items[-1]["path"] if history_items else ""
         report = ui_payload["report_text"][0]
-        return {"ui": ui_payload, "result": (images, primary_path, report)}
+        return {"ui": ui_payload, "result": (images, report)}
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqSaver": ImageSeqSaver}

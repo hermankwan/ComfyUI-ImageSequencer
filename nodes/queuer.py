@@ -2,7 +2,7 @@
 # nodes/queuer.py
 # Multi-slot sequence and image queue controller node for ImageSequencer.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Cursor index stays separate from completed progress
+# @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed sequence/image slots and total cap; five mixed slots
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from ..modules.image_processor import ImageLoader, ImageTransformer, SizePolicy
 from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
-SLOT_COUNT = 3
+SLOT_COUNT = 5
 DEFAULT_TARGET_MAX_SIDE = 1024
 
 # --- Tensor & Sequence Helpers ---
@@ -41,23 +41,79 @@ def _ensure_image_bhwc(tensor: Any) -> torch.Tensor:
     return t
 
 
-def _parse_sequence_json(raw_seq: Any) -> list[dict[str, Any]]:
-    if isinstance(raw_seq, list):
-        return [item for item in raw_seq if isinstance(item, dict)]
-    if not isinstance(raw_seq, str):
+# --- Slot Payload Classification ---
+
+_SEQUENCE_ITEM_KEYS = ("path", "full_path", "fullPath", "filename", "name", "source_dir")
+
+
+def _unsupported_slot(slot_num: int) -> None:
+    raise ValueError(
+        f"ImageSeq Queuer slot {slot_num}: unsupported input. "
+        "Connect a Loader SEQUENCE/IMAGE output or an IMAGE batch."
+    )
+
+
+def _sequence_items(raw_items: list[Any], slot_num: int) -> list[dict[str, Any]]:
+    if not raw_items:
         return []
-    text = raw_seq.strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-    except Exception:
-        return []
-    if isinstance(parsed, list):
-        return [item for item in parsed if isinstance(item, dict)]
-    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-        return [item for item in parsed["items"] if isinstance(item, dict)]
+    if all(isinstance(item, str) and item.strip() for item in raw_items):
+        return [{"path": item.strip()} for item in raw_items]
+    if all(
+        isinstance(item, dict)
+        and any(str(item.get(key) or "").strip() for key in _SEQUENCE_ITEM_KEYS)
+        for item in raw_items
+    ):
+        return list(raw_items)
+    _unsupported_slot(slot_num)
     return []
+
+
+def _classify_slot_payload(slot_num: int, payload: Any) -> tuple[str, Any]:
+    """Classify one mixed slot payload as empty, image, or sequence by shape."""
+    if payload is None:
+        return "empty", None
+    if isinstance(payload, torch.Tensor):
+        return ("image", payload) if payload.numel() > 0 else ("empty", None)
+    if isinstance(payload, str):
+        text = payload.strip()
+        if not text:
+            return "empty", None
+        try:
+            payload = json.loads(text)
+        except Exception:
+            _unsupported_slot(slot_num)
+    if isinstance(payload, list):
+        items = _sequence_items(payload, slot_num)
+        return ("sequence", items) if items else ("empty", None)
+    if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+        items = _sequence_items(payload["items"], slot_num)
+        return ("sequence", items) if items else ("empty", None)
+    _unsupported_slot(slot_num)
+    return "empty", None
+
+
+def _resolve_slot_payloads(
+    new_payloads: tuple[Any, ...], kwargs: dict[str, Any]
+) -> list[tuple[str, Any]]:
+    """Resolve new slot names first, then legacy aliases with sequence priority."""
+    resolved: list[tuple[str, Any]] = []
+    for slot_num, payload in enumerate(new_payloads, 1):
+        if payload is not None:
+            resolved.append(_classify_slot_payload(slot_num, payload))
+            continue
+        seq_key, img_key = f"sequence_{slot_num}", f"image_{slot_num}"
+        if seq_key in kwargs:
+            classified = _classify_slot_payload(slot_num, kwargs[seq_key])
+            # An empty legacy sequence is the old unconnected default, so a
+            # wired legacy image still wins; a real sequence keeps priority.
+            if classified[0] == "empty" and img_key in kwargs:
+                classified = _classify_slot_payload(slot_num, kwargs[img_key])
+            resolved.append(classified)
+        elif img_key in kwargs:
+            resolved.append(_classify_slot_payload(slot_num, kwargs[img_key]))
+        else:
+            resolved.append(("empty", None))
+    return resolved
 
 
 def _resolve_item_path(item: dict[str, Any]) -> str:
@@ -83,25 +139,26 @@ def _wrap_zero_based(step_index: int, item_count: int) -> int:
     return (max(raw, 1) - 1) % item_count
 
 
-def _effective_total(longest_slot: int, max_total: int) -> tuple[int, str, bool]:
-    """Return total, its source, and truncation; a wired max_total only caps the longest slot."""
-    cap = max(0, int(max_total or 0))
+def _effective_total(longest_slot: int, total: int) -> tuple[int, str, bool]:
+    """Return total, its source, and truncation; a wired total only caps the longest slot."""
+    cap = max(0, int(total or 0))
     if longest_slot > 0 and cap > 0:
-        return min(longest_slot, cap), "max_total_cap" if cap < longest_slot else "sequence", cap < longest_slot
+        return min(longest_slot, cap), "total_cap" if cap < longest_slot else "sequence", cap < longest_slot
     if longest_slot > 0:
         return longest_slot, "sequence", False
     if cap > 0:
-        return cap, "max_total", False
+        return cap, "total", False
     return 0, "none", False
 
 
 def _resolve_slot_frame(
     slot_num: int,
-    img_tensor: Any,
-    seq_items: list[dict[str, Any]],
+    kind: str,
+    payload: Any,
     step_index: int,
 ) -> tuple[torch.Tensor, str, dict[str, Any]]:
-    if seq_items:
+    if kind == "sequence":
+        seq_items = payload
         idx = _wrap_zero_based(step_index, len(seq_items))
         item = seq_items[idx]
         resolved_path = _resolve_item_path(item)
@@ -125,8 +182,8 @@ def _resolve_slot_frame(
             },
         )
 
-    if isinstance(img_tensor, torch.Tensor) and img_tensor.numel() > 0:
-        batch = _ensure_image_bhwc(img_tensor)
+    if kind == "image":
+        batch = _ensure_image_bhwc(payload)
         batch_len = int(batch.shape[0])
         zero_idx = _wrap_zero_based(step_index, batch_len)
         frame = batch[zero_idx : zero_idx + 1]
@@ -152,30 +209,12 @@ def _resolve_slot_frame(
 
 
 class ImageSeqQueuer:
-    """Queue and step through up to 3 image/sequence slots with shared 1-based index and policy."""
+    """Queue and step through up to 5 mixed sequence/image slots with shared 1-based index."""
 
     CATEGORY = "image/sequencer"
     FUNCTION = "step"
-    RETURN_TYPES = (
-        "IMAGE",
-        "STRING",
-        "IMAGE",
-        "STRING",
-        "IMAGE",
-        "STRING",
-        "INT",
-        "INT",
-    )
-    RETURN_NAMES = (
-        "IMAGE_1",
-        "IMAGE_PATH_1",
-        "IMAGE_2",
-        "IMAGE_PATH_2",
-        "IMAGE_3",
-        "IMAGE_PATH_3",
-        "INDEX",
-        "MAX_TOTAL",
-    )
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "INT", "INT")
+    RETURN_NAMES = ("IMAGE_1", "IMAGE_2", "IMAGE_3", "IMAGE_4", "IMAGE_5", "INDEX", "MAX_TOTAL")
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
@@ -198,14 +237,30 @@ class ImageSeqQueuer:
                 ),
                 "proportional_only": ("BOOLEAN", {"default": True}),
             },
+            # display_name labels the socket where the host supports it; the
+            # frontend sets the same label for hosts that ignore the option.
             "optional": {
-                "image_1": ("IMAGE", {"forceInput": True}),
-                "sequence_1": ("STRING", {"default": "", "forceInput": True}),
-                "image_2": ("IMAGE", {"forceInput": True}),
-                "sequence_2": ("STRING", {"default": "", "forceInput": True}),
-                "image_3": ("IMAGE", {"forceInput": True}),
-                "sequence_3": ("STRING", {"default": "", "forceInput": True}),
-                "max_total": (
+                "sequence_image_1": (
+                    "*",
+                    {"forceInput": True, "display_name": "sequence / image_1"},
+                ),
+                "sequence_image_2": (
+                    "*",
+                    {"forceInput": True, "display_name": "sequence / image_2"},
+                ),
+                "sequence_image_3": (
+                    "*",
+                    {"forceInput": True, "display_name": "sequence / image_3"},
+                ),
+                "sequence_image_4": (
+                    "*",
+                    {"forceInput": True, "display_name": "sequence / image_4"},
+                ),
+                "sequence_image_5": (
+                    "*",
+                    {"forceInput": True, "display_name": "sequence / image_5"},
+                ),
+                "total": (
                     "INT",
                     {
                         "default": 0,
@@ -226,14 +281,15 @@ class ImageSeqQueuer:
         uniform_max_side: bool,
         target_max_side: int,
         proportional_only: bool,
-        image_1: Any = None,
-        sequence_1: str = "",
-        image_2: Any = None,
-        sequence_2: str = "",
-        image_3: Any = None,
-        sequence_3: str = "",
-        max_total: int = 0,
+        sequence_image_1: Any = None,
+        sequence_image_2: Any = None,
+        sequence_image_3: Any = None,
+        sequence_image_4: Any = None,
+        sequence_image_5: Any = None,
+        total: int | None = None,
+        **kwargs: Any,
     ) -> float:
+        # Legacy image_N/sequence_N/max_total arrive via kwargs; always rerun.
         return float("nan")
 
     def step(
@@ -243,39 +299,33 @@ class ImageSeqQueuer:
         uniform_max_side: bool = False,
         target_max_side: int = DEFAULT_TARGET_MAX_SIDE,
         proportional_only: bool = True,
-        image_1: Any = None,
-        sequence_1: str = "",
-        image_2: Any = None,
-        sequence_2: str = "",
-        image_3: Any = None,
-        sequence_3: str = "",
-        max_total: int = 0,
+        sequence_image_1: Any = None,
+        sequence_image_2: Any = None,
+        sequence_image_3: Any = None,
+        sequence_image_4: Any = None,
+        sequence_image_5: Any = None,
+        total: int | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         # delay_sec is a frontend Queue All frame-gap cooldown; the backend never sleeps.
-        seqs = [
-            _parse_sequence_json(sequence_1),
-            _parse_sequence_json(sequence_2),
-            _parse_sequence_json(sequence_3),
-        ]
-        imgs = [image_1, image_2, image_3]
+        slots = _resolve_slot_payloads(
+            (sequence_image_1, sequence_image_2, sequence_image_3, sequence_image_4, sequence_image_5), kwargs
+        )
+        # The renamed total wins; max_total remains a legacy API alias.
+        cap = max(0, int((total if total is not None else kwargs.get("max_total")) or 0))
 
-        slot_counts: list[int] = []
-        for idx_slot in range(SLOT_COUNT):
-            seq_items = seqs[idx_slot]
-            img_t = imgs[idx_slot]
-            if seq_items:
-                cnt = len(seq_items)
-            elif isinstance(img_t, torch.Tensor) and img_t.numel() > 0:
-                cnt = int(_ensure_image_bhwc(img_t).shape[0])
-            else:
-                cnt = 0
-            slot_counts.append(cnt)
+        slot_counts = [
+            len(payload)
+            if kind == "sequence"
+            else int(_ensure_image_bhwc(payload).shape[0])
+            if kind == "image"
+            else 0
+            for kind, payload in slots
+        ]
 
         longest_slot = max(slot_counts, default=0)
-        effective_total, total_source, truncated = _effective_total(
-            longest_slot, int(max_total or 0)
-        )
-        if total_source == "sequence" and not any(seqs):
+        effective_total, total_source, truncated = _effective_total(longest_slot, cap)
+        if total_source == "sequence" and not any(kind == "sequence" for kind, _ in slots):
             total_source = "image_batch" if longest_slot > 1 else "image_single"
 
         raw_idx = int(index or 0)
@@ -294,9 +344,9 @@ class ImageSeqQueuer:
         out_paths: list[str] = []
         slot_infos: list[dict[str, Any]] = []
 
-        for idx_slot in range(SLOT_COUNT):
+        for idx_slot, (kind, payload) in enumerate(slots):
             frame, path_str, s_info = _resolve_slot_frame(
-                idx_slot + 1, imgs[idx_slot], seqs[idx_slot], safe_idx
+                idx_slot + 1, kind, payload, safe_idx
             )
             processed = _ensure_image_bhwc(
                 ImageTransformer.apply_size_policy_tensor(frame, policy)
@@ -313,7 +363,9 @@ class ImageSeqQueuer:
                 "total_images": [effective_total],
                 "total_source": [total_source],
                 "truncated": [truncated],
-                "max_total": [max(0, int(max_total or 0))],
+                "total": [cap],
+                # Legacy ui key kept one transition for older frontends.
+                "max_total": [cap],
                 "slot_counts": [slot_counts],
                 "slot_indices": [[info["index"] for info in slot_infos]],
                 "delay_sec": [float(delay_sec or 0.0)],
@@ -330,11 +382,10 @@ class ImageSeqQueuer:
             },
             "result": (
                 out_imgs[0],
-                out_paths[0],
                 out_imgs[1],
-                out_paths[1],
                 out_imgs[2],
-                out_paths[2],
+                out_imgs[3],
+                out_imgs[4],
                 safe_idx,
                 effective_total,
             ),

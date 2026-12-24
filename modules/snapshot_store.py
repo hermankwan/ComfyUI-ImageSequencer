@@ -2,7 +2,7 @@
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend
-# @version v1.0.3.20261220.10 | @date 2026-12-20 | slim disk codec, expanded on read
+# @version v1.0.5.20261222.4 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
 
 from __future__ import annotations
 
@@ -30,6 +30,24 @@ def normalize_workflow_name(raw: Any = "") -> str:
     if not text or text.lower() in ("undefined", "null", "workflow"):
         return "Unsaved Workflow"
     return unicodedata.normalize("NFC", text)
+
+
+_UNSAVED_PLACEHOLDER_RE = re.compile(r"^unsaved workflow(?: \(\d+\))?$", re.IGNORECASE)
+
+
+def is_unsaved_placeholder_path(raw: Any = "") -> bool:
+    """Host placeholder for a never-saved workflow, e.g. workflows/Unsaved Workflow.json."""
+    text = str(raw or "").strip().replace("\\", "/").rstrip("/")
+    base = text.split("/")[-1].strip().strip("*").strip()
+    base = re.sub(r"\.json$", "", base, flags=re.IGNORECASE).strip()
+    return bool(_UNSAVED_PLACEHOLDER_RE.fullmatch(base))
+
+
+def real_bound_path(raw: Any = "") -> str:
+    """Bound path only when it names a real saved file; placeholder means unsaved."""
+    if is_unsaved_placeholder_path(raw):
+        return ""
+    return normalize_bound_path(raw)
 
 
 def fnv1a_utf8(text: str = "") -> str:
@@ -150,6 +168,74 @@ def sequence_signature(files: list | None = None) -> str:
     return fnv1a_utf8("\n".join(f"{f['rel']}|{'' if f['size'] is None else f['size']}" for f in normalized))
 
 
+# --- Member parameters (#8): whitelist mirrors web/js/core/member_params.js ---
+# An invalid key is dropped so restore falls back to the widget for that key
+# only; the whole section is never rejected and old snapshots stay compatible.
+_MEMBER_PARAM_SPECS: dict[str, dict[str, tuple]] = {
+    "queuer": {
+        "delay_sec": ("float", 0, 3600),
+        "uniform_max_side": ("bool",),
+        "target_max_side": ("int", 64, 8192),
+        "proportional_only": ("bool",),
+    },
+    "loader": {
+        "directory": ("string", 4096),
+        "include_subfolders": ("bool",),
+        "file_types": ("enum", ("all", "png", "jpg", "webp", "bmp", "gif", "tiff")),
+        "sort_order": ("enum", ("natural", "name", "type", "size", "modified_time")),
+        "output_method": ("enum", ("sequence", "image")),
+    },
+    "saver": {
+        "counter": ("int", 0, 999999),
+        "prefix": ("string", 4096),
+        "suffix": ("string", 4096),
+        "filename_template": ("string", 4096),
+        "date_override": ("string", 4096),
+        "format": ("enum", ("original", "png", "jpg", "webp")),
+        "quality": ("int", 1, 100),
+        "save_workflow": ("bool",),
+        "overwrite_mode": ("enum", ("unique", "overwrite", "skip")),
+        "embed_text": ("string", 100000),
+    },
+    "timer": {"total_images": ("int", 0, 999999)},
+    "viewer": {"compare_mode": ("enum", ("off", "wipe", "toggle"))},
+}
+
+
+def normalize_member_params(section: str, raw: Any = None) -> dict[str, Any]:
+    specs = _MEMBER_PARAM_SPECS.get(_str(section).lower())
+    if not specs or not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, spec in specs.items():
+        if key not in raw:
+            continue
+        value = raw[key]
+        kind = spec[0]
+        if kind == "bool":
+            if isinstance(value, bool):
+                out[key] = value
+        elif kind == "string":
+            if isinstance(value, str) and len(value) <= spec[1]:
+                out[key] = value
+        elif kind == "enum":
+            if value in spec[1]:
+                out[key] = value
+        elif kind in ("int", "float"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if kind == "int" and not float(value).is_integer():
+                continue
+            if spec[1] <= value <= spec[2]:
+                out[key] = int(value) if kind == "int" else float(value)
+    return out
+
+
+def _params_field(section: str, base: dict[str, Any], fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    params = {**normalize_member_params(section, fallback), **normalize_member_params(section, base.get("params"))}
+    return {"params": params} if params else {}
+
+
 def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
     base = _obj(payload)
     seq = _obj(base.get("sequence"))
@@ -189,6 +275,13 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
         "total": len(files) if files else max(0, _int(active.get("total", base.get("total")))) if has_sequence else 0,
         "current_index": max(0, _int(base.get("current_index", base.get("currentIndex", active.get("current_index"))))) if has_sequence else 0,
         "cleared_count": max(0, _int(base.get("cleared_count", base.get("clearedCount")))),
+        **_params_field("loader", base, {
+            "directory": directory,
+            "include_subfolders": bool(active.get("include_subfolders", active.get("includeSubfolders", base.get("include_subfolders", False)))),
+            "file_types": _str(active.get("file_types") or active.get("fileTypes") or base.get("file_types") or "all") or "all",
+            "sort_order": _str(active.get("sort_order") or active.get("sortOrder") or base.get("sort_order") or "natural") or "natural",
+            "output_method": _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") or "sequence",
+        } if has_sequence else None),
         "updated_at": _int(base.get("updated_at", base.get("updatedAt")), int(time.time() * 1000)) or int(time.time() * 1000),
     }
 
@@ -199,7 +292,7 @@ def normalize_queuer_section(payload: Any = None) -> dict[str, Any]:
     # Completed never borrows the cursor index when missing.
     completed = max(0, _int(base.get("completed", base.get("completed_count", base.get("completedCount")))))
     slots_raw = base.get("slot_counts") or base.get("slotCounts")
-    slots = [max(0, _int(slots_raw[i])) if isinstance(slots_raw, list) and i < len(slots_raw) else 0 for i in range(3)]
+    slots = [max(0, _int(slots_raw[i])) if isinstance(slots_raw, list) and i < len(slots_raw) else 0 for i in range(5)]
     if not isinstance(slots_raw, list):
         slots = [max(0, _int(base.get("total"))), 0, 0]
     hold_mode = _str(base.get("hold_mode") or base.get("holdMode"))
@@ -223,6 +316,16 @@ def normalize_queuer_section(payload: Any = None) -> dict[str, Any]:
         out["active_prompt_id"] = _str(base.get("active_prompt_id") or base.get("activePromptId"))
     if base.get("run_id") or base.get("runId"):
         out["run_id"] = _str(base.get("run_id") or base.get("runId"))
+    # Persisted graded-match confirmation: checkpoint + manifest signature.
+    confirm = _obj(base.get("checkpoint_confirm") or base.get("checkpointConfirm"))
+    confirm_id = _str(confirm.get("checkpoint_id") or confirm.get("checkpointId"))
+    confirm_sig = _str(confirm.get("signature"))
+    if confirm_id and confirm_sig:
+        out["checkpoint_confirm"] = {
+            "checkpoint_id": confirm_id,
+            "signature": confirm_sig,
+        }
+    out.update(_params_field("queuer", base))
     return out
 
 
@@ -267,6 +370,7 @@ def normalize_viewer_section(payload: Any = None) -> dict[str, Any]:
         "user_locked": bool(base.get("user_locked", base.get("userLocked"))) if (base.get("user_locked") is not None or base.get("userLocked") is not None) else not bool(base.get("follow", True)),
         "frames": frames,
         "images": frames,
+        **_params_field("viewer", base, {"compare_mode": _str(base.get("compare_mode") or base.get("compareMode"))} if _str(base.get("compare_mode") or base.get("compareMode")) in ("wipe", "toggle") else None),
         "updated_at": _int(base.get("updated_at", base.get("updatedAt")), int(time.time() * 1000)) or int(time.time() * 1000),
     }
     if base.get("checkpoint_id") or base.get("checkpointId"):
@@ -347,6 +451,10 @@ def normalize_saver_section(payload: Any = None) -> dict[str, Any]:
     }
     if base.get("checkpoint_id") or base.get("checkpointId"):
         out["checkpoint_id"] = _str(base.get("checkpoint_id") or base.get("checkpointId"))
+    active_tab = _str(base.get("active_tab") or base.get("activeTab") or snap.get("active_tab"))
+    if active_tab in ("image", "status", "history"):
+        out["active_tab"] = active_tab
+    out.update(_params_field("saver", base if isinstance(base.get("params"), dict) and base.get("params") else snap))
     return out
 
 
@@ -373,6 +481,7 @@ def normalize_timer_section(payload: Any = None) -> dict[str, Any]:
     active_ids = base.get("active_prompt_ids")
     if isinstance(active_ids, list) and active_ids:
         out["active_prompt_ids"] = [_str(i) for i in active_ids if _str(i)]
+    out.update(_params_field("timer", base))
     return out
 
 
@@ -520,7 +629,7 @@ def migrate_checkpoint(raw: Any, queuer_uid: str = "", dropped: list[str] | None
         "completed": completed,
         "completed_count": completed,
         "total": max(0, _int(raw.get("total"))),
-        "slot_counts": [max(0, _int(slots_raw[i])) if isinstance(slots_raw, list) and i < len(slots_raw) else 0 for i in range(3)],
+        "slot_counts": [max(0, _int(slots_raw[i])) if isinstance(slots_raw, list) and i < len(slots_raw) else 0 for i in range(5)],
         "members": members,
         "source_labels": source_labels,
         "loader": loaders,
@@ -683,7 +792,8 @@ def empty_doc(workflow_uid: str = "", queuer_uid: str = "", workflow_name: str =
         "workflow_uid": workflow_uid,
         "queuer_uid": queuer_uid,
         "workflow_name": workflow_name,
-        "bound_path": bound_path,
+        "bound_path": real_bound_path(bound_path),
+        "ever_saved": bool(real_bound_path(bound_path)),
         "version": 0,
         "last_writer_id": "",
         "updated_at": int(time.time() * 1000),
@@ -712,7 +822,11 @@ def migrate_doc(raw: Any, workflow_uid: str = "", queuer_uid: str = "", workflow
     doc["workflow_uid"] = workflow_uid or raw_wf
     doc["queuer_uid"] = queuer_uid or raw_q
     doc["workflow_name"] = workflow_name or _str(raw.get("workflow_name"))
-    doc["bound_path"] = bound_path or _str(raw.get("bound_path"))
+    doc["bound_path"] = real_bound_path(bound_path) or real_bound_path(raw.get("bound_path"))
+    # A placeholder bound path proves never-saved, even if an older build
+    # wrongly stamped ever_saved from it; a real bound path proves saved.
+    placeholder_bound = is_unsaved_placeholder_path(bound_path) or is_unsaved_placeholder_path(raw.get("bound_path"))
+    doc["ever_saved"] = bool(doc["bound_path"] or (raw.get("ever_saved") and not placeholder_bound))
     doc["version"] = max(0, _int(raw.get("version")))
     doc["last_writer_id"] = _str(raw.get("last_writer_id"))
     doc["updated_at"] = _int(raw.get("updated_at"), int(time.time() * 1000)) or int(time.time() * 1000)
@@ -884,6 +998,50 @@ def delete_snapshot_files(snap_dir: Path, workflow_uid: str, queuer_uid: str) ->
     return deleted
 
 
+
+def cleanup_orphan_snapshots(snap_dir: Path, open_workflow_uids, *, now_ms: int | None = None, grace_ms: int = 60_000, legacy_grace_ms: int = 30 * 24 * 3600 * 1000, only_workflow_uid: str = "", only_queuer_uid: str = "") -> list[dict[str, Any]]:
+    """Delete never-saved snapshots not open/restorable; fail closed on identity."""
+    base = Path(snap_dir)
+    if not base.is_dir():
+        return []
+    open_uids = {str(u or "").strip() for u in (open_workflow_uids or []) if str(u or "").strip()}
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    removed: list[dict[str, Any]] = []
+    for candidate in sorted(base.iterdir()):
+        m = _SNAP_FILE_RE.fullmatch(candidate.name)
+        if not m or not candidate.is_file() or candidate.resolve().parent != base.resolve():
+            continue
+        uid, qid = m.group(1), m.group(2)
+        if only_workflow_uid and (uid != only_workflow_uid or qid != only_queuer_uid):
+            continue
+        if uid in open_uids:
+            continue
+        try:
+            doc = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("workflow_uid") or "").strip() != uid or str(doc.get("queuer_uid") or doc.get("queuer_id") or "").strip() != qid:
+            continue
+        placeholder_bound = is_unsaved_placeholder_path(doc.get("bound_path"))
+        if real_bound_path(doc.get("bound_path")) or (doc.get("ever_saved") and not placeholder_bound):
+            continue
+        updated = _int(doc.get("updated_at"))
+        # Legacy docs lack ever_saved; a saved workflow may predate the marker,
+        # so only sweep those after a long grace. Explicit false, or a host
+        # Unsaved Workflow placeholder bound path, proves never-saved and
+        # sweeps fast (the placeholder is not a real saved file).
+        grace = grace_ms if ("ever_saved" in doc or placeholder_bound) else legacy_grace_ms
+        if not updated or now - updated < grace:
+            continue
+        members = normalize_members(doc.get("members"))
+        candidate.unlink(missing_ok=True)
+        if not candidate.exists():
+            removed.append({"workflow_uid": uid, "queuer_uid": qid, "file_name": candidate.name,
+                            "loaders": [m["node_uid"] for m in members["loaders"]], "viewers": members["viewers"]})
+    return removed
+
 # --- Bound-Path Adoption Candidates ---
 
 _SNAP_FILE_RE = re.compile(r"^ss_([A-Za-z0-9]+)_([A-Za-z0-9]+)_([0-9a-fA-F]{8})\.json$")
@@ -899,6 +1057,8 @@ def normalize_bound_path(raw: Any = "") -> str:
     idx = text.lower().find(marker)
     if idx >= 0:
         text = "workflows/" + text[idx + len(marker):]
+    if is_unsaved_placeholder_path(text):
+        return ""
     return text
 
 

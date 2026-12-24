@@ -2,7 +2,7 @@
 // web/js/nodes/timer_logic.js
 // Engine and controller layer for ImageSeqTimer with one isolated state per node.
 // @layer engine+controller
-// @version v1.0.3.20261220.7 | @date 2026-12-20 | Member topology guard keeps Queue All total on the first frame
+// @version v1.0.5.20261221.1 | @date 2026-12-21 | Member params watchers for manual total
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -20,6 +20,7 @@ import {
   promptBelongsToNode,
   promptClaims,
   readReloadTransientState,
+  attachMemberParamWatchers,
   readTimerSectionState,
   restoreSavedWorkflowViewState,
   scheduleGraphIdentityReconcile,
@@ -521,6 +522,12 @@ export function registerTimerLogic(nodeType) {
     };
     node._iseqBindTimerTotalWidget = bindTotalWidget;
     bindTotalWidget();
+    attachMemberParamWatchers(node, HUB_SECTIONS.TIMER);
+    node._iseqOnMemberParamsApplied = () => {
+      node._iseqTimerManualTotal = widgetTotal(node);
+      node._iseqTimerTotalLastValue = node._iseqTimerManualTotal;
+      pushState();
+    };
 
     node.onModeChanged = () => pushState();
     node.onColorChanged = () => pushState();

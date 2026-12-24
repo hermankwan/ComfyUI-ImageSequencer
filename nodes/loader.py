@@ -2,7 +2,7 @@
 # nodes/loader.py
 # Directory/sequence scanner, server browser helper, and batch image/sequence provider node for ImageSequencer.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Header-only scan dimensions and directory-level source registration
+# @version v1.0.5.20261222.3 | @date 2026-12-22 | output_method parameter first
 
 from __future__ import annotations
 
@@ -100,16 +100,21 @@ def _consumed_output_slots(prompt: Any, unique_id: Any) -> set[int]:
     return consumed
 
 
+# Output slots: SEQUENCE 0, IMAGE 1, TOTAL 2, DIRECTORY 3.
+_SEQUENCE_OUTPUT = 0
+_IMAGE_OUTPUT = 1
+
+
 def _validate_output_method(method: str, prompt: Any, unique_id: Any) -> None:
     """Reject wiring that consumes the placeholder output for the selected method."""
     consumed = _consumed_output_slots(prompt, unique_id)
-    if method == "sequence" and 0 in consumed:
+    if method == "sequence" and _IMAGE_OUTPUT in consumed:
         raise ValueError(
             "ImageSeq Loader output_method is 'sequence' but its IMAGE output is connected; "
             "IMAGE is only a placeholder in sequence mode. Connect SEQUENCE to the Queuer, "
             "or switch output_method to 'image'."
         )
-    if method == "image" and 1 in consumed:
+    if method == "image" and _SEQUENCE_OUTPUT in consumed:
         raise ValueError(
             "ImageSeq Loader output_method is 'image' but its SEQUENCE output is connected; "
             "SEQUENCE is not produced in image mode. Connect IMAGE, "
@@ -292,22 +297,22 @@ def _load_raw_image_batch(items: list[dict[str, Any]]) -> torch.Tensor:
 
 
 class ImageSeqLoader:
-    """Scan a directory/sequence and emit batch IMAGE, sequence JSON, count, and directory."""
+    """Scan a directory/sequence and emit sequence JSON, batch IMAGE, count, and directory."""
 
     CATEGORY = "image/sequencer"
     FUNCTION = "scan"
-    RETURN_TYPES = ("IMAGE", "STRING", "INT", "STRING")
-    RETURN_NAMES = ("IMAGE", "SEQUENCE", "TOTAL", "DIRECTORY")
+    RETURN_TYPES = ("STRING", "IMAGE", "INT", "STRING")
+    RETURN_NAMES = ("SEQUENCE", "IMAGE", "TOTAL", "DIRECTORY")
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
+                "output_method": (list(OUTPUT_METHODS), {"default": "sequence"}),
                 "directory": ("STRING", {"default": ""}),
                 "include_subfolders": ("BOOLEAN", {"default": False}),
                 "file_types": (list(FILE_TYPE_MAP.keys()), {"default": "all"}),
                 "sort_order": (list(SORT_ORDERS), {"default": "natural"}),
-                "output_method": (list(OUTPUT_METHODS), {"default": "sequence"}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -387,7 +392,7 @@ class ImageSeqLoader:
                     "sequence_signature": [""],
                     "resolution_mismatch": [False],
                 },
-                "result": (empty_img, empty_json, 0, norm_dir_str),
+                "result": (empty_json, empty_img, 0, norm_dir_str),
             }
 
         result = ImageScanner.scan(normalized_dir, file_types, include_subfolders)
@@ -416,7 +421,7 @@ class ImageSeqLoader:
                 "sequence_signature": [seq_sig],
                 "resolution_mismatch": [mismatch],
             },
-            "result": (image_tensor, sequence_json, len(items), norm_dir_str),
+            "result": (sequence_json, image_tensor, len(items), norm_dir_str),
         }
 
 

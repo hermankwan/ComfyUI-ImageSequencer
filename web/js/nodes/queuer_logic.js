@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.0.3.20261221.3 | @date 2026-12-21 | Symmetric per-Loader checkpoint notice
+// @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed sequence/image slots; total rename; unsupported guard; five mixed slots
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -40,13 +40,17 @@ import {
   readSnapshotSectionState,
   resolveWorkflowIdentity,
   restoreSavedWorkflowViewState,
+  applyCheckpointMemberParams,
+  attachMemberParamWatchers,
   saveCheckpointSnapshot,
+  syncMemberParams,
   scheduleGraphIdentityReconcile,
   waitForSnapshotIdentity,
   writeReloadTransientState,
   writeSnapshotSectionState,
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
+import { migrateLegacyInterface } from "../core/interface_migration.js";
 import {
   CHECKPOINT_SEQUENCE_NOT_FOUND,
   CheckpointConfirmMemory,
@@ -69,11 +73,11 @@ import {
   resumeStartIndex,
 } from "../core/snapshot.js";
 import {
-  canConnectQueuerInput,
+  applyQueuerSlotLabels,
+  classifyQueuerSlotSource,
   computeMembers,
   describeMembers,
-  queuerSlotDisabledState,
-  staleQueuerSlotToDisconnect,
+  queuerSlotInputName,
   upstreamThroughReroutes,
 } from "../core/membership.js";
 import {
@@ -252,7 +256,7 @@ export class QueueSequenceLogic {
   }
 
   buildMultiSlotSignature(slotCounts = [], slotFiles = []) {
-    return [0, 1, 2]
+    return [0, 1, 2, 3, 4]
       .map((i) => {
         const cnt = Math.max(0, Number(slotCounts[i]) || 0);
         const sig = this.buildSequenceSignature(slotFiles[i] || []);
@@ -282,7 +286,7 @@ export class QueueSequenceLogic {
   }
 
   slotIndicesForStep(stepIndex, slotCounts = []) {
-    return [0, 1, 2].map((i) => this.mapStepIndexForSlot(stepIndex, slotCounts?.[i] || 0));
+    return [0, 1, 2, 3, 4].map((i) => this.mapStepIndexForSlot(stepIndex, slotCounts?.[i] || 0));
   }
 
   planAfterStepCompleted({ activeIndex, total }) {
@@ -307,8 +311,8 @@ export class QueueSequenceLogic {
     {
       files = [],
       total = 0,
-      slotCounts = [0, 0, 0],
-      slotFiles = [[], [], []],
+      slotCounts = [0, 0, 0, 0, 0],
+      slotFiles = [[], [], [], [], []],
       maxTotal = 0,
       loaderState = null,
       loaderSections = null,
@@ -450,7 +454,9 @@ export class QueueSequenceLogic {
     index,
     completedCount,
     total,
-    slotCounts = [0, 0, 0],
+    slotCounts = [0, 0, 0, 0, 0],
+    slotKinds = [],
+    slotWarning = "",
     maxTotalLimit = 0,
     maxTotalConnected = false,
     filename,
@@ -499,6 +505,7 @@ export class QueueSequenceLogic {
         totalCapped: false,
         rescanDisabled: true,
         resetDisabled: true,
+        slotWarning: "",
         summaryText: `• ${formatQueuerSlotSummary()}\n• Index: 0`,
       };
     }
@@ -577,16 +584,16 @@ export class QueueSequenceLogic {
     const holdLabel = isHeld ? `Hold @${heldIndex} | Release` : "Hold";
     const holdDisabled = isHeld ? Boolean(promptInFlight) : !canHold;
 
-    const c1 = Math.max(0, Math.floor(Number(slotCounts?.[0]) || 0));
-    const c2 = Math.max(0, Math.floor(Number(slotCounts?.[1]) || 0));
-    const c3 = Math.max(0, Math.floor(Number(slotCounts?.[2]) || 0));
-    const longest = this.longestSlot([c1, c2, c3]);
+    const counts = [0, 1, 2, 3, 4].map((i) =>
+      Math.max(0, Math.floor(Number(slotCounts?.[i]) || 0)));
+    const longest = this.longestSlot(counts);
     const cap = Math.max(0, Math.floor(Number(maxTotalLimit) || 0));
     const totalCapped =
       truncated === true || (cap > 0 && longest > cap && safeTotal === cap);
     const summaryText = [
       `• ${formatQueuerSlotSummary({
-        slotCounts: [c1, c2, c3],
+        slotCounts: counts,
+        slotKinds,
         total: safeTotal,
         connected: Boolean(maxTotalConnected),
       })}`,
@@ -636,7 +643,10 @@ export class QueueSequenceLogic {
       mismatchMessage: mismatchMessage || "",
       checkpointHint: mismatchMessage ? "" : checkpointHint || "",
       queueBtnLabel: isRunning ? "Stop" : isStopping ? "Stopping..." : "Queue all",
-      queueBtnDisabled: restoring || isStopping || isHeld || (!isRunning && safeTotal <= 0),
+      // An unsupported wired slot warns and blocks Queue all while idle;
+      // Stop stays available during a run.
+      queueBtnDisabled: restoring || isStopping || isHeld ||
+        (!isRunning && (safeTotal <= 0 || Boolean(slotWarning))),
       prevDisabled:
         restoring || isRunning || isStopping || Boolean(promptInFlight) || safeTotal <= 0 || safeIdx <= 1,
       nextDisabled:
@@ -653,6 +663,7 @@ export class QueueSequenceLogic {
       rescanDisabled: restoring || isBusy,
       resetDisabled: restoring || isStopping || Boolean(promptInFlight),
       restoring: Boolean(restoring),
+      slotWarning: String(slotWarning || ""),
       summaryText,
     };
   }
@@ -660,12 +671,55 @@ export class QueueSequenceLogic {
 
 const queueLogic = new QueueSequenceLogic();
 
-function getOriginNodeFromInput(queuerNode, inputName) {
+// Resolve one mixed slot's wired source through reroutes/passthrough and
+// classify its payload kind from the connected output.
+function getSlotSource(queuerNode, slotIndex) {
+  const inputName = queuerSlotInputName(slotIndex + 1);
+  const input = (queuerNode?.inputs || []).find((inp) => inp?.name === inputName);
+  const connected = Boolean(
+    input && (input.link != null ||
+      (Array.isArray(input.links) && input.links.some((id) => id != null))),
+  );
   const graph = queuerNode?.graph || null;
-  if (!graph) return null;
-  // Follow reroutes and passthrough chains so a Loader wired through a
-  // timer passthrough still resolves as the slot source.
-  return upstreamThroughReroutes(graph, queuerNode, inputName)?.node || null;
+  const upstream = graph ? upstreamThroughReroutes(graph, queuerNode, inputName) : null;
+  if (!upstream?.node) {
+    return { origin: null, connected, kind: connected ? "unknown" : "empty", unsupportedType: "" };
+  }
+  const origin = upstream.node;
+  const rawSlot = Array.isArray(upstream.link)
+    ? upstream.link[2]
+    : upstream.link?.origin_slot ?? upstream.link?.originSlot ?? upstream.link?.from_slot;
+  const output = (origin.outputs || [])[Number(rawSlot)] || null;
+  const ownLoader = isOwnSeqLoader(origin);
+  const outputMethod = ownLoader
+    ? (origin.widgets || []).find((w) => w?.name === "output_method")?.value || ""
+    : "";
+  const { kind, unsupportedType } = classifyQueuerSlotSource({
+    ownLoader,
+    outputName: output?.name || "",
+    outputType: output?.type || "",
+    outputMethod,
+  });
+  return { origin, connected: true, kind, unsupportedType };
+}
+
+// Live slot kinds and the unsupported warning, read straight from the
+// wiring so connect/disconnect updates the readout without a resync. A
+// connected slot whose source is still restoring keeps its last kind.
+function readQueuerSlotKinds(node) {
+  const previous = Array.isArray(node?._iseqSlotKinds) ? node._iseqSlotKinds : [];
+  const kinds = [];
+  const warnings = [];
+  for (let i = 0; i < 5; i += 1) {
+    const source = getSlotSource(node, i);
+    const kind = source.kind === "unknown" && source.connected && previous[i]
+      ? previous[i] : source.kind;
+    kinds.push(kind);
+    if (source.kind === "unsupported") {
+      warnings.push(`Slot ${i + 1}: unsupported input type (${source.unsupportedType}).`);
+    }
+  }
+  return { kinds, warning: warnings.join(" ") };
 }
 
 function isOwnSeqLoader(node) {
@@ -684,59 +738,6 @@ function findConnectedLoaderNodes(queuerNode) {
 
 function findConnectedLoaderNode(queuerNode) {
   return findConnectedLoaderNodes(queuerNode)[0] || null;
-}
-
-const SLOT_GREY_COLOR = "#4a4a4a";
-
-// Vue slot rows are greyed in the DOM; legacy canvas reads slot colors.
-// Row matching is exact-name only and ambiguous matches are left alone.
-function syncVueSlotGrey(node, state) {
-  const host = node?._iseqUIDOMBox?.domboxEl;
-  const nodeEl = host?.closest?.(".lg-node, [data-node-id]");
-  if (!nodeEl?.querySelectorAll) return;
-  const rows = [...nodeEl.querySelectorAll(".lg-slot--input, [data-slot-name]")];
-  for (const [name, disabled] of Object.entries(state)) {
-    const matches = rows.filter((row) => {
-      const declared = row.dataset?.slotName || row.getAttribute?.("data-slot-name");
-      if (declared) return declared === name;
-      return new RegExp(`(^|[^a-z0-9_])${name}([^a-z0-9_]|$)`).test(
-        String(row.textContent || ""),
-      );
-    });
-    if (matches.length !== 1) continue;
-    const row = matches[0];
-    row.style.opacity = disabled ? "0.45" : "";
-    row.style.pointerEvents = disabled ? "none" : "";
-    if (disabled) row.dataset.iseqSlotDisabled = "1";
-    else delete row.dataset.iseqSlotDisabled;
-  }
-}
-
-// The unconnected pair of a connected slot is greyed and refuses links;
-// disconnecting the connected side restores it. Restore never disconnects.
-function syncQueuerSlotGrey(node) {
-  const inputs = Array.isArray(node?.inputs) ? node.inputs : [];
-  if (inputs.length === 0) return;
-  const state = queuerSlotDisabledState(inputs);
-  node._iseqSlotOrigColors = node._iseqSlotOrigColors || {};
-  for (const slot of inputs) {
-    if (!slot || !(slot.name in state)) continue;
-    if (!node._iseqSlotOrigColors[slot.name]) {
-      // A grey saved into the workflow is our own mark, not the original.
-      node._iseqSlotOrigColors[slot.name] = {
-        color_on: slot.color_on === SLOT_GREY_COLOR ? undefined : slot.color_on,
-        color_off: slot.color_off === SLOT_GREY_COLOR ? undefined : slot.color_off,
-        disabled: slot.disabled === true ? undefined : slot.disabled,
-      };
-    }
-    const orig = node._iseqSlotOrigColors[slot.name];
-    const disabled = state[slot.name];
-    slot.disabled = disabled ? true : orig.disabled;
-    slot.color_off = disabled ? SLOT_GREY_COLOR : orig.color_off;
-    slot.color_on = disabled ? SLOT_GREY_COLOR : orig.color_on;
-  }
-  syncVueSlotGrey(node, state);
-  node.graph?.setDirtyCanvas?.(true, true);
 }
 
 function isGraphConfiguring(node) {
@@ -1257,7 +1258,6 @@ export function registerQueuerLogic(nodeType) {
   const origConfigure = nodeType.prototype.onConfigure;
   const origExecuted = nodeType.prototype.onExecuted;
   const origConnectionsChange = nodeType.prototype.onConnectionsChange;
-  const origConnectInput = nodeType.prototype.onConnectInput;
   const origRemoved = nodeType.prototype.onRemoved;
 
   nodeType.prototype.onAdded = function (graph) {
@@ -1288,7 +1288,9 @@ export function registerQueuerLogic(nodeType) {
     node._iseqRejectedDuplicate = Boolean(findOtherQueuerInGraph(node));
     node._iseqMode = MODE.IDLE;
     node._iseqTotal = 0;
-    node._iseqSlotCounts = [0, 0, 0];
+    node._iseqSlotCounts = [0, 0, 0, 0, 0];
+    node._iseqSlotKinds = ["empty", "empty", "empty"];
+    node._iseqSlotWarning = "";
     node._iseqSlotFiles = [[], [], []];
     node._iseqCompletedCount = 0;
     node._iseqSnapshotMarkerStep = 0;
@@ -1337,6 +1339,7 @@ export function registerQueuerLogic(nodeType) {
       return ret;
     }
 
+    applyQueuerSlotLabels(node);
     ensureQueuerId(node);
     resolveWorkflowIdentity(node, { createIfMissing: true });
     scheduleGraphIdentityReconcile(node);
@@ -1432,7 +1435,7 @@ export function registerQueuerLogic(nodeType) {
     node._iseqSyncUniformDependents = syncUniformDependents;
 
     const wrapWidgetCallbacks = () => {
-      for (const name of ["uniform_max_side", "index", "max_total"]) {
+      for (const name of ["uniform_max_side", "index", "total"]) {
         const w = getWidget(name);
         if (!w || w._iseqWrapped) continue;
         w._iseqWrapped = true;
@@ -1447,7 +1450,7 @@ export function registerQueuerLogic(nodeType) {
       }
     };
 
-    // A wired max_total is an optional cap, so its live source value must be resolved through links.
+    // A wired total is an optional cap, so its live source value must be resolved through links.
     const resolveOutputValue = (origin, outputName, depth = 0) => {
       if (!origin || depth > 8) return 0;
       const cls = String(origin.type || origin.comfyClass || "");
@@ -1480,11 +1483,11 @@ export function registerQueuerLogic(nodeType) {
       return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
     };
 
-    const isMaxTotalConnected = () =>
-      (node.inputs || []).some((inp) => inp?.name === "max_total" && inp.link != null);
+    const isTotalConnected = () =>
+      (node.inputs || []).some((inp) => inp?.name === "total" && inp.link != null);
 
-    const getMaxTotalLimit = () => {
-      const input = (node.inputs || []).find((inp) => inp?.name === "max_total");
+    const getTotalLimit = () => {
+      const input = (node.inputs || []).find((inp) => inp?.name === "total");
       if (input?.link != null && node.graph) {
         const link =
           typeof node.graph.links?.get === "function"
@@ -1494,7 +1497,7 @@ export function registerQueuerLogic(nodeType) {
         const outputName = origin?.outputs?.[link?.origin_slot]?.name || "";
         return resolveOutputValue(origin, outputName);
       }
-      const w = getWidget("max_total");
+      const w = getWidget("total");
       const v = w ? Number(w.value) : 0;
       return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
     };
@@ -1539,8 +1542,12 @@ export function registerQueuerLogic(nodeType) {
 
     const pushView = () => {
       if (node._iseqDisposed || typeof node.renderQueuerUI !== "function") return;
-      syncQueuerSlotGrey(node);
+      applyQueuerSlotLabels(node);
+      const slotState = readQueuerSlotKinds(node);
+      node._iseqSlotKinds = slotState.kinds;
+      node._iseqSlotWarning = slotState.warning;
       wrapWidgetCallbacks();
+      attachMemberParamWatchers(node, HUB_SECTIONS.QUEUER);
       syncUniformDependents();
       node.renderQueuerUI(
         queueLogic.buildViewModel({
@@ -1549,8 +1556,10 @@ export function registerQueuerLogic(nodeType) {
           completedCount: node._iseqCompletedCount,
           total: node._iseqTotal,
           slotCounts: node._iseqSlotCounts,
+          slotKinds: node._iseqSlotKinds,
+          slotWarning: node._iseqSlotWarning,
           maxTotalLimit: node._iseqMaxTotalLimit || 0,
-          maxTotalConnected: isMaxTotalConnected(),
+          maxTotalConnected: isTotalConnected(),
           truncated: Boolean(node._iseqBackendTruncated),
           filename: node._currentFilename,
           checkpoint: node._iseqCheckpoint,
@@ -1572,7 +1581,6 @@ export function registerQueuerLogic(nodeType) {
       captureTransientAndSavedView();
     };
     node._pushView = pushView;
-    node._iseqSyncSlotGrey = () => syncQueuerSlotGrey(node);
 
     const stopTimers = () => {
       if (node._iseqStepTimer) {
@@ -1610,6 +1618,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqSnapshotMarkerStep = 0;
       node._iseqIsFinished = false;
       node._iseqCheckpoint = null;
+      node._iseqConfirmMemory?.clear();
       node._iseqResumeArm.disarm({ clearCheckpoint: true });
       syncArmMirror();
       node._iseqInterrupted = false;
@@ -1654,7 +1663,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqSnapshotMarkerStep = restoredStep;
       node._iseqTotal = safeTotal;
       if (Array.isArray(ckpt.slot_counts) && ckpt.slot_counts.some((c) => Number(c) > 0)) {
-        node._iseqSlotCounts = [0, 1, 2].map((i) =>
+        node._iseqSlotCounts = [0, 1, 2, 3, 4].map((i) =>
           Math.max(0, Math.floor(Number(ckpt.slot_counts[i]) || 0)),
         );
       }
@@ -1676,7 +1685,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqMode = MODE.IDLE;
       node._iseqTotal = total;
       if (Array.isArray(viewData.slotCounts)) {
-        node._iseqSlotCounts = [0, 1, 2].map((i) =>
+        node._iseqSlotCounts = [0, 1, 2, 3, 4].map((i) =>
           Math.max(0, Math.floor(Number(viewData.slotCounts[i]) || 0)),
         );
       }
@@ -1745,12 +1754,31 @@ export function registerQueuerLogic(nodeType) {
     };
 
     const readSingleSlotData = async (slotIndex, allowPendingReload = false, memberLoader = null) => {
-      const seqOrigin = getOriginNodeFromInput(node, `sequence_${slotIndex + 1}`);
-      const imgOrigin = getOriginNodeFromInput(node, `image_${slotIndex + 1}`);
-      const origin = memberLoader || seqOrigin || imgOrigin;
-      if (!origin) return { files: [], count: 0, loaderState: null, externalBatch: false };
+      const source = getSlotSource(node, slotIndex);
+      const origin = memberLoader || source.origin;
+      if (!origin) {
+        return {
+          files: [], count: 0, loaderState: null, externalBatch: false,
+          kind: source.kind, unsupportedType: source.unsupportedType,
+        };
+      }
 
       const ownLoader = isOwnSeqLoader(origin);
+      // The member Loader is the wired source; classify by its connected
+      // output name, with output_method as the restore-time fallback.
+      const { kind, unsupportedType } = source.origin === origin
+        ? source
+        : classifyQueuerSlotSource({
+            ownLoader,
+            outputMethod: (origin.widgets || [])
+              .find((w) => w?.name === "output_method")?.value || "",
+          });
+      if (kind === "unsupported") {
+        return {
+          files: [], count: 0, loaderState: null, externalBatch: false,
+          kind, unsupportedType,
+        };
+      }
       const loaderState =
         ownLoader && typeof origin.getLoaderCheckpointState === "function"
           ? origin.getLoaderCheckpointState()
@@ -1776,7 +1804,7 @@ export function registerQueuerLogic(nodeType) {
           !hasActiveSeq &&
           (loaderState?.isClearedPermanently || hasReloadPending)
         ) {
-          return { files: [], count: 0, loaderState, externalBatch: false };
+          return { files: [], count: 0, loaderState, externalBatch: false, kind, unsupportedType };
         }
 
         const snapItems =
@@ -1789,7 +1817,7 @@ export function registerQueuerLogic(nodeType) {
                 : [];
 
         if (snapItems.length > 0) {
-          return { files: snapItems, count: snapItems.length, loaderState, externalBatch: false };
+          return { files: snapItems, count: snapItems.length, loaderState, externalBatch: false, kind, unsupportedType };
         }
 
         const dir = String(
@@ -1813,11 +1841,11 @@ export function registerQueuerLogic(nodeType) {
                 : Array.isArray(res?.files)
                   ? res.files
                   : [];
-            return { files, count: files.length, loaderState, externalBatch: false };
+            return { files, count: files.length, loaderState, externalBatch: false, kind, unsupportedType };
           } catch (_) {}
         }
 
-        return { files: [], count: 0, loaderState, externalBatch: false };
+        return { files: [], count: 0, loaderState, externalBatch: false, kind, unsupportedType };
       }
 
       const reportedCount = Math.max(
@@ -1827,11 +1855,16 @@ export function registerQueuerLogic(nodeType) {
       const ckptSlotArr = node._iseqCheckpoint?.slot_counts || node._iseqCheckpoint?.slotCounts;
       const ckptSlotCnt = Math.max(0, Math.floor(Number(ckptSlotArr?.[slotIndex]) || 0));
       const count = reportedCount > 0 ? reportedCount : ckptSlotCnt;
+      // Third-party IMAGE counts as a tensor batch, STRING as a sequence
+      // list; idle has no payload, so both count by report/checkpoint and
+      // the first executed slot_counts corrects them.
       return {
         files: count > 0 ? Array.from({ length: count }, () => "__image_input__") : [],
         count,
         loaderState: null,
         externalBatch: true,
+        kind,
+        unsupportedType,
       };
     };
 
@@ -1879,6 +1912,8 @@ export function registerQueuerLogic(nodeType) {
         readSingleSlotData(0, allowPendingReload, members.loaders.get(1)?.node || null),
         readSingleSlotData(1, allowPendingReload, members.loaders.get(2)?.node || null),
         readSingleSlotData(2, allowPendingReload, members.loaders.get(3)?.node || null),
+        readSingleSlotData(3, allowPendingReload, members.loaders.get(4)?.node || null),
+        readSingleSlotData(4, allowPendingReload, members.loaders.get(5)?.node || null),
       ]);
       if (
         node._iseqDisposed ||
@@ -1895,16 +1930,22 @@ export function registerQueuerLogic(nodeType) {
       // cannot be resolved right now (external passthrough source, a
       // Loader still restoring). Sequence-changed and Rescan resyncs are
       // authoritative and may drop a slot to zero.
-      const connectedSlots = [1, 2, 3].map((slot) =>
-        [`image_${slot}`, `sequence_${slot}`].some((name) => {
-          const input = (node.inputs || []).find((inp) => inp?.name === name);
-          return Boolean(
-            input &&
-              (input.link != null ||
-                (Array.isArray(input.links) && input.links.some((id) => id != null))),
-          );
-        }),
-      );
+      const connectedSlots = [1, 2, 3, 4, 5].map((slot) => {
+        const input = (node.inputs || []).find(
+          (inp) => inp?.name === queuerSlotInputName(slot),
+        );
+        return Boolean(
+          input &&
+            (input.link != null ||
+              (Array.isArray(input.links) && input.links.some((id) => id != null))),
+        );
+      });
+      node._iseqSlotKinds = slots.map((slot) => slot.kind || "empty");
+      node._iseqSlotWarning = slots
+        .map((slot, i) => slot.kind === "unsupported"
+          ? `Slot ${i + 1}: unsupported input type (${slot.unsupportedType}).` : "")
+        .filter(Boolean)
+        .join(" ");
       const hasProgress = queuerProgressIsNonEmpty({
         completedCount: node._iseqCompletedCount,
         index: node._getIndex(),
@@ -1921,20 +1962,20 @@ export function registerQueuerLogic(nodeType) {
             connectedSlots,
             hasProgress,
           });
-      for (let i = 0; i < 3; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         if (slotCounts[i] > readSlotCounts[i] && slotFiles[i].length === 0) {
           slotFiles[i] = node._iseqSlotFiles?.[i] || [];
         }
       }
       const primaryFiles = slotFiles.find((arr) => arr.length > 0) || [];
-      const maxTotalLimit = getMaxTotalLimit();
+      const maxTotalLimit = getTotalLimit();
       const effectiveTotal = queueLogic.computeEffectiveMaxTotal(slotCounts, maxTotalLimit);
       const loaderState = slots.find((s) => s.loaderState)?.loaderState || null;
       const hasExternalBatchInput = slots.some((s) => s.externalBatch);
 
       const ckpt = node._iseqCheckpoint;
       const ckptSlotCounts = Array.isArray(ckpt?.slot_counts)
-        ? [0, 1, 2].map((i) => Math.max(0, Math.floor(Number(ckpt.slot_counts[i]) || 0)))
+        ? [0, 1, 2, 3, 4].map((i) => Math.max(0, Math.floor(Number(ckpt.slot_counts[i]) || 0)))
         : null;
       // While member Loaders are still restoring, an empty read must not erase
       // the checkpoint display; the sequence-changed resync corrects it.
@@ -1969,6 +2010,8 @@ export function registerQueuerLogic(nodeType) {
         loaderSections,
         total: node._iseqTotal,
         slotCounts: node._iseqSlotCounts,
+        slotKinds: node._iseqSlotKinds,
+        slotWarning: node._iseqSlotWarning,
         slotFiles,
         maxTotal: maxTotalLimit,
         maxTotalLimit,
@@ -2029,8 +2072,11 @@ export function registerQueuerLogic(nodeType) {
       if (plan.action === "blocked") {
         return { ok: false, reloaded: false, seqState, reason: plan.reason, plan };
       }
-      const confirmed = plan.action === "confirm" &&
-        confirmGradedMatch({ needsConfirm: true, reason: plan.reason });
+      // A confirmation persisted in the snapshot answers the same dialog
+      // after refresh/reopen; only a changed manifest asks again.
+      const alreadyConfirmed = node._iseqConfirmMemory.isConfirmed(ckpt, seqState);
+      const confirmed = alreadyConfirmed || (plan.action === "confirm" &&
+        confirmGradedMatch({ needsConfirm: true, reason: plan.reason }));
       if (plan.action === "confirm" && !confirmed) {
         return { ok: false, reloaded: false, seqState, reason: plan.reason, plan };
       }
@@ -2066,11 +2112,15 @@ export function registerQueuerLogic(nodeType) {
         confirmed,
       });
       if (check.valid) {
-        if (confirmed) node._iseqConfirmMemory.record(ckpt, seqState);
+        if (confirmed && node._iseqConfirmMemory.record(ckpt, seqState)) {
+          void persistQueuerSectionSnapshot({ action: "checkpoint_confirm" });
+        }
         return { ok: true, reloaded, seqState, confirmed, plan };
       }
-      if (check.needsConfirm && confirmGradedMatch(check)) {
-        node._iseqConfirmMemory.record(ckpt, seqState);
+      if (check.needsConfirm && (alreadyConfirmed || confirmGradedMatch(check))) {
+        if (node._iseqConfirmMemory.record(ckpt, seqState)) {
+          void persistQueuerSectionSnapshot({ action: "checkpoint_confirm" });
+        }
         return { ok: true, reloaded, seqState, confirmed: true, plan };
       }
       return { ok: false, reloaded, seqState, reason: check.reason || MSG_SEQ_MISMATCH, plan };
@@ -2084,7 +2134,7 @@ export function registerQueuerLogic(nodeType) {
           index: secView.index ?? 0,
           completedCount: secView.completed ?? secView.completed_count ?? 0,
           total: secView.total ?? 0,
-          slotCounts: secView.slot_counts ?? [0, 0, 0],
+          slotCounts: secView.slot_counts ?? [0, 0, 0, 0, 0],
           isFinished: String(secView.status || "").toUpperCase() === "FINISHED",
           status: secView.status || "",
           activePromptId: secView.active_prompt_id || secView.activePromptId || "",
@@ -2142,6 +2192,14 @@ export function registerQueuerLogic(nodeType) {
         if (stale()) return node._iseqCheckpoint;
         // Adoption landed mid-read, so the empty result belongs to the old identity.
         if (identityKey() !== before && attempt === 0) continue;
+        // Unsaved reopen: live Queuer params win over the widget values.
+        const liveQueuerSection = await syncMemberParams(node, HUB_SECTIONS.QUEUER);
+        // A persisted graded-match confirmation answers the dialog again
+        // after refresh/reopen, so the same moved sequence is not re-asked.
+        if (liveQueuerSection?.checkpoint_confirm) {
+          node._iseqConfirmMemory.restore(liveQueuerSection.checkpoint_confirm);
+        }
+        if (stale()) return node._iseqCheckpoint;
 
         if (ckpt && typeof ckpt === "object") {
           if (queuerRestoreWouldRegress(existingProgress(), ckpt)) {
@@ -2155,6 +2213,9 @@ export function registerQueuerLogic(nodeType) {
           const plan = queuerRestorePlan({ checkpoint: ckpt });
           applyRestoredSnapshotState(ckpt, plan.total, { loaded: false });
           pushView();
+          // Recheck now that the persisted confirmation is restored, so a
+          // confirmed moved sequence shows no repeat hint after reopen.
+          void syncSequenceFromLoader({ allowPendingReload: false });
           emitToMembers(HUB_EVENTS.RESTORE_SNAPSHOT_STATE, {
             nodeId: node.id,
             checkpointId: ckpt.checkpoint_id || "",
@@ -2275,6 +2336,9 @@ export function registerQueuerLogic(nodeType) {
                 : "IDLE",
           active_prompt_id: node._iseqActivePromptId || "",
           run_id: node._iseqRunId || "",
+          ...(node._iseqConfirmMemory?.serialize()
+            ? { checkpoint_confirm: node._iseqConfirmMemory.serialize() }
+            : {}),
           ...extra,
         },
         node,
@@ -2899,6 +2963,8 @@ export function registerQueuerLogic(nodeType) {
 
     const emitCheckpointResume = (ckpt, total, extra = {}) => {
       markExplicitCheckpointResume(node, ckpt);
+      // Frozen member params land before progress restore and section writes.
+      applyCheckpointMemberParams(node, ckpt);
       const { restoredIdx, restoredCompleted, restoredStep, restoredTotal } =
         applyRestoredSnapshotState(ckpt, total);
       pushView();
@@ -3216,6 +3282,9 @@ export function registerQueuerLogic(nodeType) {
       syncArmMirror();
       if (!useRestoredCheckpoint) node._iseqSnapshotMarkerStep = 0;
       node._setIndex(startIndex, { allowZero: false });
+      // An armed checkpoint resume runs with the frozen member params, even
+      // when Queue All starts it without a fresh flag click.
+      if (useRestoredCheckpoint) applyCheckpointMemberParams(node, savedCkpt);
       beginRunSession();
       pushView();
       persistQueuerSectionSnapshot({ action: "queue_start" });
@@ -3258,6 +3327,11 @@ export function registerQueuerLogic(nodeType) {
     node.onQueueAllClicked = () => {
       const running =
         node._iseqMode === MODE.AUTO_RUNNING || node._iseqMode === MODE.STOPPING;
+      // Unsupported wired slot: warn in the dombox, never queue.
+      if (!running && readQueuerSlotKinds(node).warning) {
+        pushView();
+        return undefined;
+      }
       if (!running && node._iseqQueuePromise) return node._iseqQueuePromise;
       const promise = runQueueAll().finally(() => {
         if (node._iseqQueuePromise === promise) node._iseqQueuePromise = null;
@@ -3457,7 +3531,8 @@ export function registerQueuerLogic(nodeType) {
       if (Number.isFinite(Number(rawTotal)) && Number(rawTotal) > 0) {
         node._iseqTotal = Math.floor(Number(rawTotal));
       }
-      const rawCap = Array.isArray(message.max_total) ? message.max_total[0] : message.max_total;
+      const capValue = message.total ?? message.max_total;
+      const rawCap = Array.isArray(capValue) ? capValue[0] : capValue;
       if (Number.isFinite(Number(rawCap))) {
         node._iseqMaxTotalLimit = Math.max(0, Math.floor(Number(rawCap)));
       }
@@ -3469,7 +3544,7 @@ export function registerQueuerLogic(nodeType) {
         ? message.slot_counts[0]
         : message.slot_counts;
       if (Array.isArray(rawSlotCounts) && rawSlotCounts.length > 0) {
-        node._iseqSlotCounts = [0, 1, 2].map((i) =>
+        node._iseqSlotCounts = [0, 1, 2, 3, 4].map((i) =>
           Math.max(0, Math.floor(Number(rawSlotCounts[i]) || 0)),
         );
       }
@@ -3647,9 +3722,10 @@ export function registerQueuerLogic(nodeType) {
     return ret;
   };
 
-  nodeType.prototype.onConfigure = function () {
+  nodeType.prototype.onConfigure = function (info) {
     markGraphSwitching(this.graph, 2500);
     const ret = origConfigure ? origConfigure.apply(this, arguments) : undefined;
+    migrateLegacyInterface(this, "ImageSeqQueuer", info);
     if (this._iseqQueuerLogicInitialized && !this._iseqDisposed) {
       if (findOtherQueuerInGraph(this)) {
         this._iseqRejectedDuplicate = true;
@@ -3664,7 +3740,7 @@ export function registerQueuerLogic(nodeType) {
       }
       ensureQueuerId(this);
       scheduleGraphIdentityReconcile(this);
-      this._iseqSyncSlotGrey?.();
+      applyQueuerSlotLabels(this);
       this._iseqSyncUniformDependents?.();
       this._iseqAdoptRunSession?.();
       for (const delayMs of [350, 1200]) {
@@ -3680,23 +3756,8 @@ export function registerQueuerLogic(nodeType) {
     return ret;
   };
 
-  // A greyed pair slot refuses the link; swapping sides needs a disconnect
-  // first. Configure-time restore is never refused or disconnected.
-  nodeType.prototype.onConnectInput = function (targetSlot) {
-    const inputs = Array.isArray(this.inputs) ? this.inputs : [];
-    const targetName = inputs[targetSlot]?.name || "";
-    if (
-      this._iseqQueuerLogicInitialized &&
-      !this._iseqDisposed &&
-      !canConnectQueuerInput(inputs, targetName, {
-        configuring: isGraphConfiguring(this),
-      })
-    ) {
-      return false;
-    }
-    return origConnectInput ? origConnectInput.apply(this, arguments) : true;
-  };
-
+  // Mixed slots accept any link; an unsupported source warns in the
+  // dombox and disables Queue all instead of refusing the connection.
   // Connection changes only call node-owned handlers, never closure names from onNodeCreated.
   nodeType.prototype.onConnectionsChange = function (type, slotIndex, connected, linkInfo, ioInfo) {
     const ret = origConnectionsChange
@@ -3705,36 +3766,20 @@ export function registerQueuerLogic(nodeType) {
     if (
       !this._iseqQueuerLogicInitialized ||
       this._iseqDisposed ||
-      this._iseqRejectedDuplicate ||
-      this._iseqConnectionGuard
+      this._iseqRejectedDuplicate
     ) {
       return ret;
     }
-    const inputs = Array.isArray(this.inputs) ? this.inputs : [];
-    const staleIndex = staleQueuerSlotToDisconnect(inputs, {
-      type,
-      slotIndex,
-      connected,
-      ioInfo,
-      configuring: isGraphConfiguring(this),
-    });
-    if (staleIndex >= 0 && typeof this.disconnectInput === "function") {
-      this._iseqConnectionGuard = true;
-      try {
-        this.disconnectInput(staleIndex);
-      } catch (_) {
-      } finally {
-        this._iseqConnectionGuard = false;
-      }
-    }
-    this._iseqSyncSlotGrey?.();
+    applyQueuerSlotLabels(this);
+    // Kinds and the unsupported warning follow the wiring immediately;
+    // counts resync debounced below.
+    if (!isGraphConfiguring(this)) this._pushView?.();
     if (this._iseqConnectionSyncTimer) clearTimeout(this._iseqConnectionSyncTimer);
     this._iseqConnectionSyncTimer = setTimeout(() => {
       this._iseqConnectionSyncTimer = null;
       if (!this._iseqDisposed && typeof this._iseqSyncSequence === "function") {
         this._iseqSyncSequence({ allowPendingReload: false, persistLoader: true });
       }
-      this._iseqSyncSlotGrey?.();
     }, 50);
     return ret;
   };

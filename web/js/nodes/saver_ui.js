@@ -2,7 +2,7 @@
 // web/js/nodes/saver_ui.js
 // View layer for ImageSeqSaver with Image, Status, and History tabs plus a path preview.
 // @layer ui
-// @version v1.0.3.20261220.9 | @date 2026-12-20 | History time always HH:MM:SS
+// @version v1.0.5.20261222.5 | @date 2026-12-22 | Tab restore ignores frozen checkpoint tab
 
 import {
   createNodeUIDOMBox,
@@ -13,8 +13,25 @@ import {
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
 // Tab area fits the Image six rows / Status five rows; History scrolls inside.
-const INITIAL_NODE_H = 596;
-const INITIAL_NODE_H_LEGACY = 536;
+export const SAVER_INITIAL_NODE_H = 636;
+export const SAVER_INITIAL_NODE_H_LEGACY = SAVER_INITIAL_NODE_H;
+const INITIAL_NODE_H = SAVER_INITIAL_NODE_H;
+const INITIAL_NODE_H_LEGACY = SAVER_INITIAL_NODE_H_LEGACY;
+// An empty STRING widget row grows tall in Nodes 2.0; directory stays one row.
+export const SINGLE_LINE_WIDGET_H = 36;
+export function pinSingleLineWidget(widget) {
+  if (!widget || typeof widget !== "object") return false;
+  widget.computeLayoutSize = undefined;
+  widget.computeSize = (width) => [
+    Number.isFinite(width) && width > 0 ? width : INITIAL_NODE_WIDTH,
+    SINGLE_LINE_WIDGET_H,
+  ];
+  widget.options = widget.options || {};
+  widget.options.getMinHeight = () => SINGLE_LINE_WIDGET_H;
+  widget.options.getMaxHeight = () => SINGLE_LINE_WIDGET_H;
+  widget.options.getHeight = () => SINGLE_LINE_WIDGET_H;
+  return true;
+}
 export const EMBED_TEXT_ROW_H = 30;
 export const EMBED_TEXT_TOOLTIP =
   "Embedded Description. Vars: %copyright %year %user %date %time %counter %filename %source_folder %index (%user = OS display name)";
@@ -27,6 +44,50 @@ const LEGACY_DOM_TOP_INSET = 10;
 // Legacy positions a DOM element this far below its widget row top; without
 // cancelling it the element spills into the next widget row (the embed
 // editor covered date_override), while the row advance itself stays correct.
+// Focused tab is a view preference: node properties for the saved workflow,
+// plus snapshot (member) / browser storage (general) so an unsaved reopen
+// keeps it too.
+export const SAVER_TAB_PROPERTY = "iseq_saver_active_tab";
+export function normalizeSaverTab(raw) {
+  return raw === "status" || raw === "history" ? raw : "image";
+}
+export function isSaverTab(raw) {
+  return raw === "image" || raw === "status" || raw === "history";
+}
+// Tab restore priority: live snapshot section, then browser storage, then
+// the saved-workflow property. A checkpoint's frozen tab is progress-era
+// view state and never an input here, so a checkpoint load landing after
+// the section restore cannot flip the tab back.
+export function resolveSaverTabRestore({ liveTab = "", storedTab = "", propertyTab = "" } = {}) {
+  if (isSaverTab(liveTab)) return liveTab;
+  if (isSaverTab(storedTab)) return storedTab;
+  if (isSaverTab(propertyTab)) return propertyTab;
+  return "image";
+}
+
+// Last is the most recent saved file name from History, never a transient
+// status string; it is n/a only when nothing has been saved yet.
+export function lastSavedFilename(history) {
+  const list = Array.isArray(history) ? history : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i];
+    if (!entry || entry.status === "skipped") continue;
+    const name = String(entry.fileName || entry.filename || entry.file_name || "").trim()
+      || String(entry.fullPath || entry.full_path || entry.path || "").split("/").pop().trim();
+    if (name) return name;
+  }
+  return "";
+}
+
+// Counter shows the effective next value: the internal next when it has
+// advanced, otherwise the seed (so seed 0 with a widget back at 1 shows 1,
+// exactly what the next save will use).
+export function effectiveSaverCounterNext(internalNext, seed) {
+  const next = Math.max(0, Math.floor(Number(internalNext) || 0));
+  if (next > 0) return next;
+  return Math.max(0, Math.floor(Number(seed) || 0));
+}
+
 export function examplePreviewMarginTop(renderer) {
   return renderer === "legacy" ? -LEGACY_DOM_TOP_INSET : 0;
 }
@@ -219,7 +280,11 @@ export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
       width:100%; height:240px; box-sizing:border-box; resize:vertical;
       border:1px solid #444; border-radius:6px; background:#1c1c1c;
       color:#e8e8e8; font:inherit; line-height:1.45; padding:8px;
+      outline:none;
     `);
+    // Grey thin border only; focus must not add the bright system outline.
+    big.addEventListener("focus", () => { big.style.borderColor = "#555"; });
+    big.addEventListener("blur", () => { big.style.borderColor = "#444"; });
     big.value = area.value;
     const row = embedEl("div", "display:flex; justify-content:flex-end; gap:8px;");
     const modalBtnCss = `
@@ -789,6 +854,7 @@ export function setupSaverUI(nodeType) {
     const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
     // Restored widget values land after creation; mirror them in the editor.
     this._iseqSaverEmbedEditor?.syncFromHost?.();
+    this._iseqSaverApplyTab?.(normalizeSaverTab(this.properties?.[SAVER_TAB_PROPERTY]));
     return ret;
   };
 
@@ -981,6 +1047,7 @@ export function setupSaverUI(nodeType) {
     }
     applyPreviewOffset();
 
+    pinSingleLineWidget((node.widgets || []).find((w) => w?.name === "directory"));
     const dombox = createNodeUIDOMBox(node, {
       widgetName: "iseq_saver_dombox",
       initialWidth: INITIAL_NODE_W,
@@ -1035,10 +1102,13 @@ export function setupSaverUI(nodeType) {
     const historyView = createHistoryView(node);
     lowerDOM.append(imagePanel, statusPanel, historyView.panel);
 
-    let activeTab = "image";
-    const applyTabState = (tabKey) => {
+    let activeTab = normalizeSaverTab(node.properties?.[SAVER_TAB_PROPERTY]);
+    const applyTabState = (tabKey, { notify = true } = {}) => {
       if (node._iseqSaverUiDisposed) return;
-      activeTab = tabKey === "status" || tabKey === "history" ? tabKey : "image";
+      const previousTab = activeTab;
+      activeTab = normalizeSaverTab(tabKey);
+      node.properties = node.properties || {};
+      node.properties[SAVER_TAB_PROPERTY] = activeTab;
       imagePanel.style.display = activeTab === "image" ? "flex" : "none";
       statusPanel.style.display = activeTab === "status" ? "flex" : "none";
       historyView.panel.style.display = activeTab === "history" ? "flex" : "none";
@@ -1046,6 +1116,7 @@ export function setupSaverUI(nodeType) {
       styleTabVisual(statusTab, activeTab === "status");
       styleTabVisual(historyTab, activeTab === "history");
       if (activeTab === "history") historyView.refresh();
+      if (notify && activeTab !== previousTab) node._iseqSaverTabChanged?.(activeTab);
     };
 
     const popup = createFieldPopupMenu(
@@ -1127,7 +1198,7 @@ export function setupSaverUI(nodeType) {
       if (node._iseqSaverUiDisposed) return;
       applyPreviewOffset();
       if (vm.activeTab === "image" || vm.activeTab === "status" || vm.activeTab === "history") {
-        applyTabState(vm.activeTab);
+        applyTabState(vm.activeTab, { notify: false });
       }
       const fallback = textOrFallback(vm.naText, "n/a");
       renderRows(imagePanel, vm.imageItems, fallback);
@@ -1138,7 +1209,8 @@ export function setupSaverUI(nodeType) {
       void activeTab;
     };
 
-    applyTabState("image");
+    node._iseqSaverApplyTab = (tabKey) => applyTabState(tabKey, { notify: false });
+    applyTabState(activeTab, { notify: false });
     node.renderSaverUI({});
     return ret;
   };

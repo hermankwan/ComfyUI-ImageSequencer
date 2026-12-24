@@ -2,19 +2,19 @@
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.0.3.20261221.1 | @date 2026-12-21 | Amber pending-clear checkpoint hint
+// @version v1.0.5.20261222.4 | @date 2026-12-22 | default height matches Loader in both renderers
 
 import { MODE } from "../core/hub.js";
 import {
   createNodeUIDOMBox,
   INITIAL_NODE_WIDTH,
-  LOADER_QUEUER_INITIAL_HEIGHT,
+  QUEUER_INITIAL_HEIGHT,
 } from "../core/dombox.js";
 import { formatQueuerSlotSummary } from "./queuer_total.js";
 
 const STYLE_ID = "iseq-queuer-style";
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
-const INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT;
+const INITIAL_NODE_H = QUEUER_INITIAL_HEIGHT;
 const MONO_FONT =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 
@@ -254,6 +254,8 @@ export function setupQueuerUI(nodeType) {
       widgetName: "iseq_queuer_dombox",
       initialWidth: INITIAL_NODE_W,
       initialHeight: INITIAL_NODE_H,
+      initialHeightVue: INITIAL_NODE_H,
+      initialHeightLegacy: INITIAL_NODE_H,
       upperDOM: { visible: true, flex: false },
       lowerDOM: { visible: true, flex: true },
       // Status and buttons stay visible while slot info scrolls below this floor.
@@ -417,8 +419,10 @@ export function setupQueuerUI(nodeType) {
       summaryEl.textContent =
         vm.summaryText || `• ${formatQueuerSlotSummary()}\n• Index: 0`;
 
-      const hintText = !isMismatch ? String(vm.checkpointHint || "") : "";
-      const alertText = isMismatch ? String(vm.mismatchMessage || "") : hintText;
+      const hintText = !isMismatch && !vm.slotWarning ? String(vm.checkpointHint || "") : "";
+      const alertText = isMismatch
+        ? String(vm.mismatchMessage || "")
+        : String(vm.slotWarning || "") || hintText;
       warningBox.classList.toggle("hint", Boolean(hintText));
       warningIcon.textContent = hintText ? "ⓘ" : "⚠";
       warningBox.style.display = alertText ? "flex" : "none";
@@ -441,6 +445,7 @@ export function setupQueuerUI(nodeType) {
       checkpointMismatch: false,
       mismatchMessage: "",
       checkpointHint: "",
+      slotWarning: "",
       queueBtnLabel: "Queue all",
       queueBtnDisabled: true,
       prevDisabled: true,

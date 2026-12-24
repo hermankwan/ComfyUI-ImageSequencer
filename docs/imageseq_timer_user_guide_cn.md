@@ -63,3 +63,4 @@
 ### 4.2 与一般图生图工作流的通用性与兼容性
 * **无需 `ImageSeq Queuer` 也能用：** 在标准图生图、文生图或第三方工作流中，它自动挂接 ComfyUI 的 `executing`、`execution_success`、`execution_error`、`execution_interrupted` 事件并辅以 `/prompt` 轮询。
 * **非侵入放置：** 不要求连接 `IMAGE` 线，可直接放进现有图生图图里而不改采样或图像连线；也可把任意连线经 `passthrough` → `PASSTHROUGH` 串过 Timer 放在链条中间。
+* **成员参数进快照：** 成员 Timer 按定义即由 Queuer `MAX_TOTAL` 连入 `total_images`，而连线 total 永不存入快照，因此成员期间 Timer 没有参数以快照为准，分母跟随 Queuer 的有效总数。你手动设的 `total_images` 值留在 widget 中作断开回落，通用模式下保持 ComfyUI 原生语义。无连线直跑时 total 为 0 跳 `1` 的既定例外不变。

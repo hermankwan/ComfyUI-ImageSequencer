@@ -2,7 +2,7 @@
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.0.3.20261221.1 | @date 2026-12-21 | Scoped-upload rescan never double-prefixes the source folder
+// @version v1.0.5.20261223.3 | @date 2026-12-23 | clearer subfolder warning wording
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -22,18 +22,25 @@ import {
   getWorkflowRestoreMode,
   loadCheckpointSnapshot,
   notifyUploadCleanupFailure,
+  attachMemberParamWatchers,
   readSnapshotSectionState,
+  syncMemberParams,
   reconcileGraphIdentity,
   resolveWorkflowIdentity,
   scheduleGraphIdentityReconcile,
   writeSnapshotSectionState,
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
+import {
+  migrateLegacyInterface,
+  migrateLoaderWidgetValues,
+} from "../core/interface_migration.js";
 import { LOADER_DROPZONE_EMPTY_TEXT } from "../core/dombox.js";
 import {
   CHECKPOINT_SEQUENCE_NOT_FOUND,
   canonicalUploadedPath,
   checkpointLoaderEntry,
+  checkpointLoaderNeedsManifestRestore,
   directoryInUploadScope,
   gradedMatch,
   loaderSectionToSequence,
@@ -41,12 +48,15 @@ import {
   parseUploadScope,
   planCheckpointLoaderRestore,
   planLoaderClearUploadCleanup,
+  planUnreferencedUploadCleanup,
   uploadCleanupFailureDetail,
 } from "../core/snapshot.js";
 import {
+  canConnectLoaderOutput,
   computeMembers,
   connectedLoaderSlot,
   isMemberNode,
+  loaderOutputDisabledState,
   memberTargetUids,
 } from "../core/membership.js";
 import { decideNativePickError, decideNativePickOutcome } from "./loader_pick.js";
@@ -65,6 +75,8 @@ const DIMENSION_PROBE_BATCH_SIZE = 24;
 const RESOLUTION_MISMATCH_TEXT =
   "Resolution mismatch detected. Use SEQUENCE instead or resize before loading.";
 const NO_IMAGES_IN_FOLDER_TEXT = "No images found in selected folder.";
+const subfolderImagesText = (count) =>
+  `No images in the folder root. ${count} image(s) found in subfolders.`;
 
 function sequenceEnginePathOf(entry) {
   if (typeof entry === "string") return entry;
@@ -581,6 +593,139 @@ function getLoaderStateKey(node) {
   return buildNodeStateKey(node, HUB_SECTIONS.LOADER);
 }
 
+const LOADER_SLOT_GREY_COLOR = "#4a4a4a";
+
+// Grey the output_method-inactive IMAGE/SEQUENCE output in both renderers;
+// an already-connected inactive output stays usable for disconnecting.
+function syncLoaderOutputGrey(node) {
+  const outputs = Array.isArray(node?.outputs) ? node.outputs : [];
+  if (!outputs.length) return;
+  const method = String(
+    (node.widgets || []).find((w) => w?.name === "output_method")?.value || "sequence",
+  ).toLowerCase();
+  const state = loaderOutputDisabledState(outputs, method);
+  node._iseqLoaderSlotOrigColors = node._iseqLoaderSlotOrigColors || {};
+  for (const slot of outputs) {
+    const name = String(slot?.name || "").toUpperCase();
+    if (!(name in state)) continue;
+    if (!node._iseqLoaderSlotOrigColors[name]) {
+      node._iseqLoaderSlotOrigColors[name] = {
+        color_on: slot.color_on === LOADER_SLOT_GREY_COLOR ? undefined : slot.color_on,
+        color_off: slot.color_off === LOADER_SLOT_GREY_COLOR ? undefined : slot.color_off,
+        disabled: slot.disabled === true ? undefined : slot.disabled,
+      };
+    }
+    const orig = node._iseqLoaderSlotOrigColors[name];
+    const disabled = state[name];
+    const next = {
+      disabled: disabled ? true : orig.disabled,
+      color_off: disabled ? LOADER_SLOT_GREY_COLOR : orig.color_off,
+      color_on: disabled ? LOADER_SLOT_GREY_COLOR : orig.color_on,
+    };
+    for (const [key, value] of Object.entries(next)) {
+      if (slot[key] !== value) { slot[key] = value; node._iseqLoaderGreyDirty = true; }
+    }
+  }
+  const host = node?._iseqUIDOMBox?.domboxEl;
+  const nodeEl = host?.closest?.(".lg-node, [data-node-id]");
+  if (nodeEl?.querySelectorAll) {
+    const rows = [...nodeEl.querySelectorAll(".lg-slot--output, [data-slot-name]")];
+    for (const [name, disabled] of Object.entries(state)) {
+      const matches = rows.filter((row) => {
+        const declared = row.dataset?.slotName || row.getAttribute?.("data-slot-name");
+        if (declared) return String(declared).toUpperCase() === name;
+        return new RegExp(`(^|[^a-z0-9_])${name}([^a-z0-9_]|$)`).test(
+          String(row.textContent || ""),
+        );
+      });
+      if (matches.length !== 1) continue;
+      const row = matches[0];
+      // Idempotent writes only: the observer below re-syncs after host
+      // re-renders, and writing an unchanged value would retrigger it.
+      const opacity = disabled ? "0.45" : "";
+      const pointerEvents = disabled ? "none" : "";
+      if (row.style.opacity !== opacity) row.style.opacity = opacity;
+      if (row.style.pointerEvents !== pointerEvents) {
+        row.style.pointerEvents = pointerEvents;
+      }
+      if (disabled && row.dataset.iseqSlotDisabled !== "1") {
+        row.dataset.iseqSlotDisabled = "1";
+      } else if (!disabled && row.dataset.iseqSlotDisabled) {
+        delete row.dataset.iseqSlotDisabled;
+      }
+    }
+    ensureLoaderGreyObserver(node, nodeEl);
+  }
+  if (node._iseqLoaderGreyDirty) {
+    node._iseqLoaderGreyDirty = false;
+    node.graph?.setDirtyCanvas?.(true, true);
+  }
+}
+
+// True when a host re-render wiped or inverted the inline grey, so the
+// observer only re-syncs on real drift, not every DOM update in the node.
+function loaderGreyDrifted(node, nodeEl) {
+  const outputs = Array.isArray(node?.outputs) ? node.outputs : [];
+  const method = String(
+    (node.widgets || []).find((w) => w?.name === "output_method")?.value || "sequence",
+  ).toLowerCase();
+  const state = loaderOutputDisabledState(outputs, method);
+  const rows = [...nodeEl.querySelectorAll(".lg-slot--output, [data-slot-name]")];
+  for (const [name, disabled] of Object.entries(state)) {
+    const matches = rows.filter((row) => {
+      const declared = row.dataset?.slotName || row.getAttribute?.("data-slot-name");
+      if (declared) return String(declared).toUpperCase() === name;
+      return new RegExp(`(^|[^a-z0-9_])${name}([^a-z0-9_]|$)`).test(
+        String(row.textContent || ""),
+      );
+    });
+    if (matches.length !== 1) continue;
+    if ((matches[0].style.opacity === "0.45") !== disabled) return true;
+  }
+  return false;
+}
+
+// Nodes 2.0 re-renders slot rows on run, interrupt, and state changes,
+// wiping the inline grey; watch the node element and re-apply whenever
+// the host rebuilds or restyles rows. Sync writes are idempotent, so
+// our own mutations settle after one extra pass instead of looping.
+function ensureLoaderGreyObserver(node, nodeEl) {
+  if (typeof MutationObserver === "undefined" || !nodeEl) return;
+  if (node._iseqLoaderGreyObserverEl === nodeEl) return;
+  node._iseqLoaderGreyObserver?.disconnect?.();
+  const observer = new MutationObserver(() => {
+    if (node._iseqDisposed || node._iseqLoaderGreySyncing) return;
+    if (!loaderGreyDrifted(node, nodeEl)) return;
+    node._iseqLoaderGreySyncing = true;
+    try {
+      syncLoaderOutputGrey(node);
+    } finally {
+      node._iseqLoaderGreySyncing = false;
+    }
+  });
+  observer.observe(nodeEl, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "class"],
+  });
+  node._iseqLoaderGreyObserver = observer;
+  node._iseqLoaderGreyObserverEl = nodeEl;
+}
+
+// Nodes 2.0 slot rows mount after creation/configure, and the legacy
+// migration retry clears grey marks; re-sync on a short ladder so a fresh
+// Loader shows the inactive output greyed without any user action.
+function scheduleLoaderOutputGrey(node) {
+  syncLoaderOutputGrey(node);
+  for (const timer of node._iseqLoaderGreyTimers || []) clearTimeout(timer);
+  node._iseqLoaderGreyTimers = [0, 50, 250, 1000].map((ms) =>
+    setTimeout(() => {
+      if (!node._iseqDisposed) syncLoaderOutputGrey(node);
+    }, ms),
+  );
+}
+
 function getConnectedOutputFlags(node) {
   let image = false;
   let sequence = false;
@@ -859,11 +1004,37 @@ export function registerLoaderLogic(nodeType) {
   const origOnExecuted = nodeType.prototype.onExecuted;
   const origOnConnectionsChange = nodeType.prototype.onConnectionsChange;
   const origOnRemoved = nodeType.prototype.onRemoved;
+  const origConnectOutput = nodeType.prototype.onConnectOutput;
 
-  nodeType.prototype.onConfigure = function () {
+  // The output_method-inactive output refuses new links; configure-time
+  // restore is never refused and existing links are never disconnected.
+  nodeType.prototype.onConnectOutput = function (outputSlot) {
+    const outputs = Array.isArray(this.outputs) ? this.outputs : [];
+    const targetName = outputs[outputSlot]?.name || "";
+    const method = String(
+      (this.widgets || []).find((w) => w?.name === "output_method")?.value || "sequence",
+    ).toLowerCase();
+    const configuring = Boolean(
+      app?.configuringGraph || this.graph?._iseqLoadingWorkflow ||
+      this.graph?._iseqSwitchingWorkflow,
+    );
+    if (!this._iseqDisposed && !canConnectLoaderOutput(outputs, targetName, method, { configuring })) {
+      return false;
+    }
+    return origConnectOutput ? origConnectOutput.apply(this, arguments) : true;
+  };
+
+  nodeType.prototype.onConfigure = function (info) {
+    // Positional widget values rotate to output_method-first before the
+    // host assigns them, so legacy values land on their named widgets.
+    migrateLoaderWidgetValues(info);
     const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    // Legacy IMAGE-first outputs remap by name onto SEQUENCE, IMAGE,
+    // TOTAL, DIRECTORY before grey sync reads the rows.
+    migrateLegacyInterface(this, "ImageSeqLoader", info);
     captureLegacyLoaderState(this);
     scheduleGraphIdentityReconcile(this);
+    scheduleLoaderOutputGrey(this);
     if (this._iseqLoaderLogicInitialized && !this._iseqDisposed) {
       if (this._iseqLoaderInitTimer) {
         clearTimeout(this._iseqLoaderInitTimer);
@@ -890,6 +1061,8 @@ export function registerLoaderLogic(nodeType) {
     if (this._iseqLoaderLogicInitialized && !this._iseqDisposed) {
       // The graph is known by connection time; settle any late UID here too.
       scheduleGraphIdentityReconcile(this);
+      syncLoaderOutputGrey(this);
+      void syncMemberParams(this, HUB_SECTIONS.LOADER);
       this._iseqSyncDiagnostics?.();
     }
     return ret;
@@ -906,6 +1079,7 @@ export function registerLoaderLogic(nodeType) {
           ? String(output.error[0])
           : "";
       this._iseqSyncDiagnostics?.();
+      scheduleLoaderOutputGrey(this);
     }
     return ret;
   };
@@ -1206,6 +1380,67 @@ export function registerLoaderLogic(nodeType) {
       );
       return true;
     };
+    // Root empty but subfolders hold images: one click turns the setting on
+    // (explicit user action) and reloads the same folder selection.
+    let pendingSubfolderReload = null;
+    const clearSubfolderReloadOffer = () => {
+      pendingSubfolderReload = null;
+      node.setSubfolderReloadAvailable?.(0);
+    };
+    const offerSubfolderReload = (count, retry) => {
+      const n = Math.max(0, Math.floor(Number(count) || 0));
+      if (n === 0 || typeof retry !== "function") { clearSubfolderReloadOffer(); return false; }
+      pendingSubfolderReload = retry;
+      node._iseqFolderWarning = subfolderImagesText(n);
+      node.setSubfolderReloadAvailable?.(n);
+      syncDiagnostics();
+      return true;
+    };
+    node.onIncludeSubfoldersReloadClicked = async () => {
+      const retry = pendingSubfolderReload;
+      if (!retry || node._iseqDisposed) return;
+      clearSubfolderReloadOffer();
+      setWidgetValueSilent("include_subfolders", true);
+      await retry();
+    };
+
+    // Delete scoped uploads no longer referenced after an explicit reload.
+    // Exact own scope only; pending-clear files stay referenced. Housekeeping
+    // failure is silent and left to orphan/startup cleanup.
+    const cleanupUnreferencedScopedUploads = async (dir, referencedPaths, opId = null) => {
+      const workflowUid = readWorkflowUid(node.graph);
+      const loaderUid = readNodeUid(node, "loader");
+      if (!dir || !directoryInUploadScope(dir, workflowUid, loaderUid)) return;
+      try {
+        const res = await requestListImages({
+          dir, types: "all", subdirs: true, sort: "natural",
+        });
+        if (opId != null && isStale(opId)) return;
+        const all = filterVisibleEntries(
+          Array.isArray(res?.items) && res.items.length > 0 ? res.items : res?.files,
+        ).map((ent) => sequenceEngine.getEntryPath(ent));
+        const pending = getPendingClearRecord()?.sequence;
+        const referenced = [
+          ...(Array.isArray(referencedPaths) ? referencedPaths : []),
+          ...(pending?.files || []),
+          ...(pending?.uploadedFiles || []),
+          ...(pending?.items || []).map((it) => sequenceEngine.getEntryPath(it)),
+        ];
+        const stale = planUnreferencedUploadCleanup({
+          allFiles: all, referencedFiles: referenced, workflowUid, loaderUid,
+        });
+        if (stale.length > 0) {
+          await requestDeleteUploadedFiles(
+            stale,
+            { workflowUid, nodeUid: loaderUid, nodeId: node.id, sourceFolder: dir.split("/").filter(Boolean).pop() || "" },
+            "reload_unreferenced_uploads",
+          );
+        }
+      } catch (err) {
+        console.info(`[ImageSequencer] unreferenced upload cleanup deferred detail=${err?.message || err}`);
+      }
+    };
+
     node.onAddMaterialRootClicked = async () => {
       const dir = String(node._iseqOutsideRootDir || "");
       if (!dir || node._iseqDisposed) return;
@@ -1261,6 +1496,7 @@ export function registerLoaderLogic(nodeType) {
 
     const syncDiagnostics = ({ flushToast = false } = {}) => {
       if (node._iseqDisposed) return;
+      syncLoaderOutputGrey(node);
       const outputMethod = String(findWidgetValue("output_method") || "sequence").toLowerCase();
       const connected = getConnectedOutputFlags(node);
       const connMismatchMsg = sequenceEngine.detectOutputMethodMismatch(outputMethod, connected);
@@ -1339,6 +1575,7 @@ export function registerLoaderLogic(nodeType) {
     };
 
     const resetSelectionScope = async () => {
+      clearSubfolderReloadOffer();
       node._iseqClearedCount = 0;
       node._iseqRuntimeError = "";
       node._iseqFolderWarning = "";
@@ -1731,6 +1968,28 @@ export function registerLoaderLogic(nodeType) {
         node._iseqExplicitMismatch =
           typeof res.resolution_mismatch === "boolean" ? res.resolution_mismatch : null;
         node._iseqFolderWarning = normalizedEntries.length === 0 ? NO_IMAGES_IN_FOLDER_TEXT : "";
+        if (normalizedEntries.length === 0 && cleanList.length === 0 && !includeSubfolders && !restoreValidate) {
+          // Probe subfolders so the offer button only appears when useful.
+          try {
+            const probe = await requestListImages({
+              dir: rawDir,
+              types: findWidgetValue("file_types") || "all",
+              subdirs: true,
+              sort: findWidgetValue("sort_order") || "natural",
+            });
+            if (isStale(activeOp)) return;
+            const subCount = filterVisibleEntries(
+              Array.isArray(probe?.items) && probe.items.length > 0 ? probe.items : probe?.files,
+            ).length;
+            if (subCount > 0) {
+              offerSubfolderReload(subCount, () =>
+                syncDataAndUI(0, 0, activeSourceType, null, beginOp(), "include_subfolders_reload"),
+              );
+            } else clearSubfolderReloadOffer();
+          } catch (_) { clearSubfolderReloadOffer(); }
+        } else if (normalizedEntries.length > 0) {
+          clearSubfolderReloadOffer();
+        }
         await commitSnapshotAndNotify(
           sequenceEngine.buildSequenceSnapshot({
             dir: effectiveDir,
@@ -1742,6 +2001,16 @@ export function registerLoaderLogic(nodeType) {
           notifyReason,
           extraDetail,
         );
+        if (
+          includeSubfolders &&
+          ["rescanned", "widget:include_subfolders", "include_subfolders_reload"].includes(notifyReason)
+        ) {
+          await cleanupUnreferencedScopedUploads(
+            effectiveDir,
+            normalizedEntries.map((ent) => sequenceEngine.getEntryPath(ent)),
+            activeOp,
+          );
+        }
       } catch (err) {
         if (isStale(activeOp)) return;
         const outside = outsideRootsInfo(err);
@@ -1857,6 +2126,46 @@ export function registerLoaderLogic(nodeType) {
         hasSequencePayload(currentSnap) ? currentSnap : null,
         pending?.sequence || null,
       );
+      // Frozen params already restored include_subfolders silently, but no
+      // widget callback rescans. An active list emptied by toggling it off
+      // is rebuilt from the frozen manifest, then validated by a rescan of
+      // the scoped upload directory so display and Queuer agree.
+      if (checkpointLoaderNeedsManifestRestore(expected, currentSnap, {
+        hasPending: Boolean(pending?.sequence),
+        clearedCount: node._iseqClearedCount,
+      })) {
+        syncSubfoldersToWidget();
+        clearSubfolderReloadOffer();
+        applySequenceToNode(loaderSectionToSequence(expected));
+        const restoredSnap = node.getSequenceSnapshot();
+        if (getSnapshotEntryCount(restoredSnap) > 0) {
+          node._iseqFolderWarning = "";
+          syncDiagnostics();
+          pushStatus(
+            loaderStatusEngine.loadedState(restoredSnap.directory, restoredSnap.total),
+            node._iseqOpSeq,
+          );
+          void writeLoaderSnapshotPayload({ sequence: node._iseqSequenceRecord });
+          dispatchSequenceChanged("checkpoint_manifest_restored", {});
+          void syncDataAndUI(
+            0,
+            0,
+            restoredSnap.sourceType,
+            restoredSnap,
+            beginOp(),
+            "checkpoint_manifest_validate",
+            { restoreValidate: true },
+          );
+          return {
+            ok: true,
+            status: "reloaded_sequence",
+            canResumeImmediately: true,
+            waitForQueueAll: false,
+            sequence: restoredSnap,
+            message: "Checkpoint sequence restored from the frozen manifest.",
+          };
+        }
+      }
       if (plan.action === "blocked") return mismatch(plan.reason);
       if (plan.decisions[0]?.source === "active") {
         syncSubfoldersToWidget();
@@ -2190,6 +2499,7 @@ export function registerLoaderLogic(nodeType) {
       );
 
       if (imageEntries.length === 0) {
+        const scopedDirBefore = sequenceEngine.normalizePath(findWidgetValue("directory") || "");
         const hadPriorFolderCache =
           Array.isArray(node._iseqLastFolderEntries) && node._iseqLastFolderEntries.length > 0;
         if (!hadPriorFolderCache) {
@@ -2202,6 +2512,18 @@ export function registerLoaderLogic(nodeType) {
         node._iseqSequenceRecord = null;
         node._iseqExplicitMismatch = null;
         node._iseqFolderWarning = NO_IMAGES_IN_FOLDER_TEXT;
+        if (isFolderSelection && !includeSubfolders && allImageEntries.length > 0) {
+          offerSubfolderReload(allImageEntries.length, () =>
+            handleFileOrDropEntries(rawEntries, { isFolderSelection: true }),
+          );
+          // Folder entries stay in hand, so stale scoped copies can go now;
+          // the button re-uploads instead of accumulating another copy.
+          if (hadPriorFolderCache) {
+            await cleanupUnreferencedScopedUploads(scopedDirBefore, [], opId);
+          }
+        } else {
+          clearSubfolderReloadOffer();
+        }
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: "local_path" });
         await writeLoaderSnapshotPayload({ sequence: null, pendingClear: null });
         syncDiagnostics();
@@ -2438,8 +2760,20 @@ export function registerLoaderLogic(nodeType) {
             parseUploadScope(path)?.workflowUid === uploadScope.workflowUid,
         );
         if (staleUploaded.length > 0) {
-          await requestDeleteUploadedFiles(staleUploaded, uploadScope, "upload_replace_stale")
-            .catch((err) => notifyUploadCleanupFailure({ error: err?.message }));
+          // Replacement already succeeded; stale-file cleanup is housekeeping.
+          // A transient lock must not toast as if the swap failed: retry once
+          // deferred, then leave it to orphan/startup cleanup, silently.
+          const cleanStale = () =>
+            requestDeleteUploadedFiles(staleUploaded, uploadScope, "upload_replace_stale");
+          cleanStale().catch(() => {
+            setTimeout(() => {
+              cleanStale().catch((err) =>
+                console.info(
+                  `[ImageSequencer] stale upload cleanup deferred count=${staleUploaded.length} detail=${err?.message || err}`,
+                ),
+              );
+            }, 5000);
+          });
         }
       } catch (err) {
         if (!isStale(opId)) pushStatus(loaderStatusEngine.networkErrorState(err?.message), opId);
@@ -2733,7 +3067,10 @@ export function registerLoaderLogic(nodeType) {
       };
     }
 
+    attachMemberParamWatchers(node, HUB_SECTIONS.LOADER);
+    node._iseqOnMemberParamsApplied = () => syncDiagnostics();
     syncDiagnostics();
+    scheduleLoaderOutputGrey(node);
     node._iseqLoaderInitTimer = setTimeout(() => {
       node._iseqLoaderInitTimer = null;
       if (!node._iseqDisposed) node._iseqRestoreLoaderSequence({ syncAfter: true });
@@ -2754,6 +3091,11 @@ export function registerLoaderLogic(nodeType) {
       clearTimeout(this._iseqLoaderInitTimer);
       this._iseqLoaderInitTimer = null;
     }
+    for (const timer of this._iseqLoaderGreyTimers || []) clearTimeout(timer);
+    this._iseqLoaderGreyTimers = null;
+    this._iseqLoaderGreyObserver?.disconnect?.();
+    this._iseqLoaderGreyObserver = null;
+    this._iseqLoaderGreyObserverEl = null;
     this._iseqCleanupBusListeners?.();
     this._iseqCleanupBusListeners = null;
     this._iseqLoaderUiCleanup?.();

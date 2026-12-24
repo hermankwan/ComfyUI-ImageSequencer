@@ -2,7 +2,7 @@
 // web/js/nodes/viewer_ui.js
 // View and UI layer for ImageSeqViewer (Stage + Filmstrip + A/B Wipe/Toggle + High-Res Zoom/Pan).
 // @layer ui
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage info shows original dimensions
+// @version v1.0.5.20261221.1 | @date 2026-12-21 | Filmstrip thumb failure fallback and retry
 
 import { createNodeUIDOMBox, VIEWER_INITIAL_NODE_WIDTH } from "../core/dombox.js";
 import { hasBothABInputsConnected } from "./viewer_inputs.js";
@@ -47,6 +47,28 @@ export function formatImageSpec(width, height, sizeBytes) {
 export function formatStageSpecLabel(side, width, height, sizeBytes) {
   const spec = formatImageSpec(width, height, sizeBytes);
   return spec ? `${side}: ${spec}` : "";
+}
+
+// Filmstrip thumbnail candidates in fallback order: A first, then B.
+export function thumbCandidates(img) {
+  const out = [];
+  for (const raw of [img?.thumbUrl, img?.compareThumbUrl]) {
+    const src = String(raw || "").trim();
+    if (src && !out.includes(src)) out.push(src);
+  }
+  return out;
+}
+
+// The first candidate that has not failed; "" means show the placeholder.
+export function resolveThumbSrc(candidates, failedSrcs) {
+  const failed = failedSrcs instanceof Set ? failedSrcs : new Set(failedSrcs || []);
+  return (candidates || []).find((src) => src && !failed.has(src)) || "";
+}
+
+export function cacheBustThumbSrc(src, token) {
+  const clean = String(src || "");
+  if (!clean) return "";
+  return `${clean}${clean.includes("?") ? "&" : "?"}iseq_retry=${encodeURIComponent(String(token))}`;
 }
 
 // --- Stylesheet Injection ---
@@ -1169,14 +1191,7 @@ export function setupViewerUI(nodeType) {
 
     // --- Filmstrip (Thumbnail-Only), Stage Spec Labels & Filename Info Bar Rendering ---
 
-    const getThumbnailOnlySrc = (img) => {
-      if (!img) return "";
-      const thumbA = String(img.thumbUrl || "").trim();
-      if (thumbA) return thumbA;
-      const thumbB = String(img.compareThumbUrl || "").trim();
-      if (thumbB) return thumbB;
-      return "";
-    };
+    const getThumbnailOnlySrc = (img) => thumbCandidates(img)[0] || "";
 
     const syncThumbBadge = (cardObj, flag) => {
       const fMeta = FLAG_META[flag] || FLAG_META.none;
@@ -1207,7 +1222,8 @@ export function setupViewerUI(nodeType) {
         const step = Math.max(1, Math.floor(Number(img.step) || i + 1));
         const sub = Math.max(0, Math.floor(Number(img.sub) || 0));
         const key = `${step}:${sub}`;
-        const thumbSrc = getThumbnailOnlySrc(img);
+        const candidates = thumbCandidates(img);
+        const thumbSrc = candidates[0] || "";
         let cardObj = thumbCards[i];
         if (!cardObj || cardObj.key !== key) {
           cardObj?.cleanup?.();
@@ -1218,20 +1234,11 @@ export function setupViewerUI(nodeType) {
           const tImg = document.createElement("img");
           tImg.loading = "lazy";
           tImg.decoding = "async";
-          if (thumbSrc) {
-            tImg.src = thumbSrc;
-          } else {
-            tImg.removeAttribute("src");
-          }
           tImg.alt = img.sourceName || img.filename || `Frame ${step}.${sub}`;
           const placeholderEl = document.createElement("span");
           placeholderEl.className = "iseq-v-thumb-placeholder";
           placeholderEl.textContent = "Preview unavailable";
           btn.append(tImg, placeholderEl);
-          tImg.addEventListener("error", () => {
-            tImg.style.display = "none";
-            placeholderEl.style.display = "flex";
-          });
           const idxCopy = i;
           const onThumbClick = (e) => {
             if (node._iseqViewerUiDisposed) return;
@@ -1244,34 +1251,98 @@ export function setupViewerUI(nodeType) {
             btn,
             imgEl: tImg,
             placeholderEl,
-            lastThumbSrc: thumbSrc,
+            candidates,
+            currentSrc: "",
+            // A transient thumb failure is remembered per source so later
+            // syncs keep the fallback or placeholder instead of reviving
+            // the broken image element.
+            failedSrcs: new Set(),
+            retriedSrcs: new Set(),
+            retryTimer: null,
             badgeEl: null,
             lastFlag: null,
-            cleanup: () => btn.removeEventListener("click", onThumbClick),
+            cleanup: () => {
+              btn.removeEventListener("click", onThumbClick);
+              if (cardObj.retryTimer) clearTimeout(cardObj.retryTimer);
+              cardObj.retryTimer = null;
+            },
           };
+          const showThumb = (src) => {
+            cardObj.currentSrc = src;
+            if (src) {
+              if (tImg.getAttribute("src") !== src) tImg.src = src;
+              tImg.style.display = "block";
+              placeholderEl.style.display = "none";
+            } else {
+              tImg.style.display = "none";
+              placeholderEl.style.display = "flex";
+            }
+          };
+          cardObj.showThumb = showThumb;
+          tImg.addEventListener("load", () => {
+            // A cache-busted retry that loads heals the original source.
+            for (const src of [...cardObj.failedSrcs]) {
+              if (cardObj.currentSrc.startsWith(src)) cardObj.failedSrcs.delete(src);
+            }
+            showThumb(cardObj.currentSrc);
+          });
+          tImg.addEventListener("error", () => {
+            const failed = cardObj.currentSrc;
+            if (!failed) {
+              showThumb("");
+              return;
+            }
+            const original = cardObj.candidates.find((src) => failed.startsWith(src)) || failed;
+            cardObj.failedSrcs.add(original);
+            const fallback = resolveThumbSrc(cardObj.candidates, cardObj.failedSrcs);
+            if (fallback) {
+              showThumb(fallback);
+              return;
+            }
+            showThumb("");
+            // One delayed cache-busted retry of the original A thumb: the
+            // failure window (owner check, cancelled request) is transient
+            // and the cached file itself is usually fine.
+            const primary = cardObj.candidates[0] || "";
+            if (primary && !cardObj.retriedSrcs.has(primary) && !node._iseqViewerUiDisposed) {
+              cardObj.retriedSrcs.add(primary);
+              cardObj.retryTimer = setTimeout(() => {
+                cardObj.retryTimer = null;
+                if (node._iseqViewerUiDisposed || !cardObj.btn.isConnected) return;
+                if (resolveThumbSrc(cardObj.candidates, cardObj.failedSrcs)) return;
+                showThumb(cacheBustThumbSrc(primary, Date.now()));
+              }, 1500);
+            }
+          });
           thumbCards[i] = cardObj;
           if (upperDOMFilmstrip.children[i]) {
             upperDOMFilmstrip.insertBefore(btn, upperDOMFilmstrip.children[i]);
           } else {
             upperDOMFilmstrip.appendChild(btn);
           }
-        } else if (cardObj.lastThumbSrc !== thumbSrc) {
-          cardObj.lastThumbSrc = thumbSrc;
-          if (thumbSrc) {
-            cardObj.imgEl.src = thumbSrc;
-          } else {
-            cardObj.imgEl.removeAttribute("src");
-          }
         }
+        cardObj.candidates = candidates;
         if (cardObj.placeholderEl) {
-          cardObj.placeholderEl.style.display = thumbSrc ? "none" : "flex";
           cardObj.placeholderEl.textContent = img.cacheError
             ? "Cache failed"
             : img.evicted
               ? "Cache evicted"
               : "Preview unavailable";
         }
-        if (cardObj.imgEl) cardObj.imgEl.style.display = thumbSrc ? "block" : "none";
+        // Respect recorded failures across syncs: never reset display back
+        // to a failed source or hide the placeholder behind a broken img.
+        const desiredSrc = resolveThumbSrc(candidates, cardObj.failedSrcs);
+        const retryInFlight = cardObj.currentSrc &&
+          candidates.some((src) => cardObj.currentSrc.startsWith(src) && cardObj.currentSrc !== src);
+        if (desiredSrc) {
+          if (cardObj.currentSrc !== desiredSrc) cardObj.showThumb(desiredSrc);
+          else {
+            cardObj.imgEl.style.display = "block";
+            cardObj.placeholderEl.style.display = "none";
+          }
+        } else if (!retryInFlight) {
+          cardObj.showThumb("");
+        }
         const flag = img.flag || "none";
         if (cardObj.lastFlag !== flag) {
           cardObj.lastFlag = flag;

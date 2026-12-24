@@ -10,17 +10,18 @@
 ## 2. Interface, Slots, and Parameters
 
 ### 2.1 Output Slots
-* **IMAGE (`IMAGE`):** Outputs image tensors when `output_method` is set to image mode; requires consistent image resolution across loaded items (a red warning is shown if a resolution mismatch is detected, recommending `SEQUENCE` or resizing before loading).
 * **SEQUENCE (`STRING`):** JSON-encoded list of sequence item objects containing `index`, `path`, `source_dir`, `filename`, `source_type`, and `size_bytes` (used by default with no `IMAGE` output unless configured otherwise).
+* **IMAGE (`IMAGE`):** Outputs image tensors when `output_method` is set to image mode; requires consistent image resolution across loaded items (a red warning is shown if a resolution mismatch is detected, recommending `SEQUENCE` or resizing before loading).
 * **TOTAL (`INT`):** Total number of matched images in the current sequence. Wiring it directly to an ImageSeq Timer `total_images` makes the Timer follow this count (see the Timer guide).
 * **DIRECTORY (`STRING`):** Normalized target directory path using forward slashes (`/`).
 
 ### 2.2 Parameters (Widgets)
+* **output_method (Dropdown):** `sequence` (default) or `image`. The inactive `IMAGE`/`SEQUENCE` output is greyed and refuses new links, so the wrong output cannot be wired for the mode; switching the method never disconnects an existing link, and a still-connected inactive output blocks the run with an explicit error until disconnected or the method is switched back.
 * **directory (`STRING`):** Target directory path; can be typed directly, populated via folder selection/browsing, set after uploading files/folders, or combined using `@` path syntax.
 * **include_subfolders (`BOOLEAN`):** Controls whether subfolders are scanned recursively; defaults to `false`.
+  * If the folder root has no images but subfolders do and `include_subfolders` is off, the Loader warns `No images in the folder root. N image(s) found in subfolders.` and shows an **Include subfolders & reload** button; clicking it turns `include_subfolders` on and reloads the same folder. Unreferenced scoped uploads are cleaned up on reload so `input/iseq` does not accumulate stale copies.
 * **file_types (Dropdown):** Filters image files by extension: `all`, `png`, `jpg`, `webp`, `bmp`, `gif`, `tiff` (default: `all`).
 * **sort_order (Dropdown):** Controls image ordering: `natural`, `name`, `type`, `size`, `modified_time` (default: `natural`).
-* **output_method (Dropdown):** `sequence` (default) or `image`. Wiring the wrong output for the mode blocks the run with an explicit error instead of producing a black placeholder.
 
 ### 2.3 Custom Controls and Status Area
 * **On-node introduction:**
@@ -54,4 +55,6 @@
 * **Resolution Consistency for `IMAGE` Output:** `IMAGE` output requires consistent resolution across loaded images; if a resolution mismatch is detected, use `SEQUENCE` instead or resize images before loading.
 * **Uploads & Remote Sessions:** `Select files...`, `Select folder...`, and drag-and-drop upload files into the server's `input` directory; remote browser sessions cannot directly read arbitrary local client paths, and `Select Native folder...` falls back to server directory browsing (with the reason shown) in remote environments, while `Select Server folder...` opens that browser directly.
 * **Member vs generic:** A Loader wired into a Queuer slot is a member node and its list/pending state lives in the snapshot. An unconnected Loader is generic: it rescans its `directory` widget after reload and stores no file list in the workflow file, so shared workflows carry no paths.
+* **Member parameters in the snapshot:** When this node is a member, `directory`, `include_subfolders`, `file_types`, `sort_order`, and `output_method` are stored in its snapshot section and the snapshot is authoritative. Editing one writes the live snapshot (text edits are coalesced), so reopening an unsaved workflow restores your last values instead of the widget values saved in the workflow file. Saving a checkpoint (💾) freezes a copy; editing afterwards changes only the live values, and loading the checkpoint (🚩) restores the frozen ones. Reset clears the snapshot and returns authority to the current widget values. A generic (unconnected) node never reads or writes these snapshot parameters and keeps native ComfyUI widget behaviour. Disconnecting stops snapshot writes and keeps the last value; reconnecting as a member makes the snapshot authoritative again. Linked inputs always win and are never stored.
+* **Checkpoint sequence restore:** Loading a checkpoint (🚩) restores the frozen parameters and, if the live sequence was emptied (for example by accidentally turning `include_subfolders` off for a subfolder sequence), rebuilds the sequence from the frozen checkpoint manifest and revalidates it against the folder, so the Loader shows the sequence again instead of reporting none while the Queuer shows the checkpoint ready.
 * **Change Detection Granularity:** `IS_CHANGED` hashes `directory`, `include_subfolders`, `file_types`, `sort_order`, and the target directory's `st_mtime_ns` and top-level entry count; deep subfolder changes may require clicking `Rescan`.

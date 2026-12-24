@@ -10,17 +10,18 @@
 ## 2. 界面、槽位与参数详解
 
 ### 2.1 输出槽位（Outputs）
-* **IMAGE（`IMAGE`）：** 当 `output_method` 设为输出图像模式时输出的图像张量序列/批次；使用该输出时需保证图像分辨率一致（若检测到分辨率不一致，会显示红色警告提示，建议改用 `SEQUENCE` 或在加载前统一尺寸）。
 * **SEQUENCE（`STRING`）：** JSON 格式的图像序列条目列表，每条记录包含 `index`、`path`、`source_dir`、`filename`、`source_type` 与 `size_bytes`（默认使用此输出，无 `IMAGE` 输出，除非另行配置）。
+* **IMAGE（`IMAGE`）：** 当 `output_method` 设为输出图像模式时输出的图像张量序列/批次；使用该输出时需保证图像分辨率一致（若检测到分辨率不一致，会显示红色警告提示，建议改用 `SEQUENCE` 或在加载前统一尺寸）。
 * **TOTAL（`INT`）：** 当前序列匹配到的图像总数量。将其直连 ImageSeq Timer 的 `total_images`，Timer 会跟随此数量计数（见 Timer 指南）。
 * **DIRECTORY（`STRING`）：** 规范化后的当前目标目录路径（使用正斜杠 `/` 分隔）。
 
 ### 2.2 输入参数（Widgets）
+* **output_method（下拉选择）：** `sequence`（默认）或 `image`。未激活的 `IMAGE`/`SEQUENCE` 输出会变灰并拒绝新连线，连错模式的输出无法接上；切换方法永不自动断开已有连线，仍连着未激活输出时会以明确错误阻止运行，断开或切回方法即可。
 * **directory（`STRING`）：** 目标目录路径，可手动输入、通过文件夹选择/浏览填入，或在上传文件/文件夹后自动指向上传目录；支持使用 `@` 符号进行路径拼接/引用组合。
 * **include_subfolders（`BOOLEAN`）：** 是否递归扫描子文件夹中的图片，默认为 `false`。
+  * 若文件夹根目录没有图片、子文件夹有图片且 `include_subfolders` 关闭，Loader 会提示 `No images in the folder root. N image(s) found in subfolders.` 并显示 **Include subfolders & reload** 按钮；点击后自动开启 `include_subfolders` 并重新载入同一文件夹。重新载入时会清理不再引用的 scoped 上传文件，避免 `input/iseq` 累积旧副本。
 * **file_types（下拉选择）：** 按文件扩展名筛选图像，可选项包括 `all`、`png`、`jpg`、`webp`、`bmp`、`gif`、`tiff`，默认 `all`。
 * **sort_order（下拉选择）：** 序列排序方式，可选项包括 `natural`（自然排序）、`name`（名称排序）、`type`（类型排序）、`size`（大小排序）、`modified_time`（修改时间排序），默认 `natural`。
-* **output_method（下拉选择）：** `sequence`（默认）或 `image`。连错模式的输出会以明确错误阻止运行，而不是产生黑色占位图。
 
 ### 2.3 自定义交互面板与状态区
 * **节点简介（原文）：**
@@ -54,4 +55,6 @@
 * **IMAGE 输出分辨率一致性限制：** 使用 `IMAGE` 输出时需确保加载的图像具有一致的分辨率；若检测到分辨率不一致，会弹出红色警告提示，建议改用 `SEQUENCE` 或在加载前调整尺寸。
 * **上传与远端访问限制：** `Select files...`、`Select folder...` 与拖放会把文件写入服务端 `input` 目录；在远端浏览器访问时无法直接读取客户端本地任意磁盘路径，且 `Select Native folder...` 在远端环境下会回退到服务端目录浏览并说明原因，`Select Server folder...` 则直接打开该浏览器。
 * **成员 vs 通用：** 连到 Queuer 槽位的 Loader 是成员节点，其清单/pending 状态存于快照。未连线的 Loader 是通用节点：重载后按 `directory` widget 重新扫描，工作流文件不存文件清单，分享的工作流不带路径。
+* **成员参数进快照：** 本节点为成员时，`directory`、`include_subfolders`、`file_types`、`sort_order` 与 `output_method` 存入其快照 section，并以快照为准。修改任一参数即写入 live 快照（文本输入合并写入），因此未保存工作流重开时恢复的是你最后改的值，而不是工作流文件里存的 widget 值。保存断点（💾）时冻结一份副本；之后再改只改 live 值，载入断点（🚩）则恢复冻结值。Reset 清除快照，参数权威回到当前 widget 值。通用（未连线）节点永不读写这些快照参数，保持 ComfyUI 原生 widget 语义。断线后停止写快照并保留最后的值；重新连上成为成员时再以快照为准。连线输入永远优先，且永不存入快照。
+* **断点序列恢复：** 载入断点（🚩）会恢复冻结参数；若 live 序列已被清空（例如误关子目录序列的 `include_subfolders`），还会以冻结的断点清单重建序列并重新校验文件夹，使 Loader 重新显示序列，而不是 Queuer 显示断点就绪、Loader 却报告无序列。
 * **目录扫描与缓存依赖：** `IS_CHANGED` 基于规范化目录、`include_subfolders`、`file_types`、`sort_order` 以及目录 `stat`（`st_mtime_ns` 与顶层条目数）生成摘要；若仅深层子目录发生变化，可能需要手动点击 `Rescan` 刷新。

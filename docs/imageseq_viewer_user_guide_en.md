@@ -4,7 +4,7 @@
 
 ## 1. Role and Core Functionality
 
-**ImageSeq Viewer** (node `ImageSeq Viewer`, category `image/sequencer`, `OUTPUT_NODE = True`) is the image preview, A/B comparison, and frame review node in **ComfyUI-ImageSequencer**. It passes through the primary image and path while providing an interactive preview stage, filmstrip thumbnails, A/B split/toggle comparison, Follow/Locked navigation, per-frame review flags, and a hover tooltip showing full path, resolution, and file size.
+**ImageSeq Viewer** (node `ImageSeq Viewer`, category `image/sequencer`, `OUTPUT_NODE = True`) is the image preview, A/B comparison, and frame review node in **ComfyUI-ImageSequencer**. It passes through the primary image (`image_a`) only—there is no path pass-through output—while providing an interactive preview stage, filmstrip thumbnails, A/B split/toggle comparison, Follow/Locked navigation, per-frame review flags, and a hover tooltip showing full path, resolution, and file size.
 
 ## 2. Interface, Slots, and Parameters
 
@@ -18,13 +18,12 @@
 
   * **image_b (`IMAGE`):** Secondary comparison image tensor. The `A/B` mode button is enabled only when both `image_a` and `image_b` are connected.
 
-  * **image_path (`STRING`, forceInput):** Optional image file path used to display the source filename, directory, and full-path tooltip.
+  * **directory (`STRING`, forceInput):** Optional source directory, normally wired from the Loader `DIRECTORY` output, used to display the source filename, directory, and full-path tooltip. A member Viewer resolves the current frame file itself, so wiring the Loader `DIRECTORY` here still shows the source side's real file size; a generated side has no source file and shows dimensions only.
 
 ### 2.2 Output Slots
 
 * **IMAGE (`IMAGE`):** Passes through the input `image_a` tensor unchanged.
 
-* **IMAGE_PATH (`STRING`):** Passes through the normalized (`/`-separated) `image_path` string.
 
 ### 2.3 Custom Controls and Status Area
 
@@ -72,11 +71,11 @@
 
 * Suppresses ComfyUI's built-in image/text preview widgets to avoid overlapping the custom stage and filmstrip.
 
-* Only images with no readable source file are cached, as display copies (long side ≤ 2048, JPEG q90) under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion; a frame pixel-identical to `image_path` (either side) is read in place via that path. Frame step is assigned internally from the Queuer run (member) or an internal counter (generic); there is no `step` input. Quotas evict unreferenced frames first and flagged/checkpoint frames last, leaving placeholders instead of broken images. Right-click offers clear-this-Viewer and clear-all-cache; Queuer Reset clears member Viewers only.
+* Only images with no readable source file are cached, as display copies (long side ≤ 2048, JPEG q90) under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion; a frame pixel-identical to the resolved source file (either side) is read in place via that path. Frame step is assigned internally from the Queuer run (member) or an internal counter (generic); there is no `step` input. Quotas evict unreferenced frames first and flagged/checkpoint frames last, leaving placeholders instead of broken images. Right-click offers clear-this-Viewer and clear-all-cache; Queuer Reset clears member Viewers only.
 
 ### 3.2 Third-Party Compatibility
 
-* Accepts standard ComfyUI `IMAGE` tensors on `image_a` / `image_b` and `STRING` on `image_path`, and outputs standard `IMAGE` and `IMAGE_PATH` for downstream save or third-party nodes.
+* Accepts standard ComfyUI `IMAGE` tensors on `image_a` / `image_b` and `STRING` on `directory`, and outputs standard `IMAGE` for downstream save or third-party nodes.
 
 * Works standalone with any upstream `IMAGE` nodes even without `ImageSeq Queuer`, including at the very end of a chain: a finished batch still expands into the filmstrip with A/B comparison available.
 
@@ -84,6 +83,7 @@
 
 * **Dual-Input Requirement for A/B:** Both `image_a` and `image_b` must be connected to use `Wipe` or `Toggle` modes; disconnecting either input disables A/B comparison.
 
-* **Reset on Graph Configure:** On `onConfigure`, `compareMode` resets to `off` (while `splitRatio` restores from local storage if available, defaulting to `0.5`).
+* **A/B mode restore:** A member Viewer's A/B mode (`Off` / `Wipe` / `Toggle`) restores from the snapshot (see below); a generic Viewer starts at `Off` on configure (`splitRatio` restores from local storage if available, defaulting to `0.5`).
+* **Member parameters in the snapshot:** When this node is a member, its A/B compare mode (`Off` / `Wipe` / `Toggle`) is stored in its snapshot section and the snapshot is authoritative. Cycling the mode writes the live snapshot, so reopening an unsaved workflow restores the mode you last set instead of the value saved in the workflow file. Saving a checkpoint (💾) freezes a copy; changing the mode afterwards changes only the live value, and loading the checkpoint (🚩) restores the frozen one. Reset clears the stored mode with the snapshot section, so it no longer restores from the snapshot. A generic (unconnected) Viewer never reads or writes this snapshot parameter. Disconnecting stops snapshot writes and keeps the current mode; reconnecting as a member makes the snapshot authoritative again.
 
 * **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags drive the UI button and thumbnail badges in the active session rather than writing external sidecar files on their own.

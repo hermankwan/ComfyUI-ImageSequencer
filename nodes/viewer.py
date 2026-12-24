@@ -2,7 +2,7 @@
 # nodes/viewer.py
 # A/B image preview node; sourceless frames cache as scoped display copies.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Original dimensions and source-only file size
+# @version v1.0.5.20261222.1 | @date 2026-12-22 | directory input; IMAGE_PATH output removed
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import torch
 from PIL import Image
 
 from ..modules import cache_store
+from ..modules.member_source import resolve_source_path
 from ..modules.path_registry import register_sources
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -147,8 +148,8 @@ def _next_scope_step(workflow_uid: str, viewer_uid: str) -> int:
 class ImageSeqViewer:
     CATEGORY = "image/sequencer"
     FUNCTION = "view"
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("IMAGE", "IMAGE_PATH")
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("IMAGE",)
     OUTPUT_NODE = True
 
     @classmethod
@@ -157,7 +158,7 @@ class ImageSeqViewer:
             "required": {"image_a": ("IMAGE",)},
             "optional": {
                 "image_b": ("IMAGE",),
-                "image_path": ("STRING", {"default": "", "forceInput": True}),
+                "directory": ("STRING", {"default": "", "forceInput": True}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -170,7 +171,8 @@ class ImageSeqViewer:
         self,
         image_a: torch.Tensor,
         image_b: torch.Tensor | None = None,
-        image_path: str = "",
+        directory: str = "",
+        image_path: str | None = None,
         unique_id: Any = None,
         prompt: Any = None,
         extra_pnginfo: Any = None,
@@ -180,7 +182,12 @@ class ImageSeqViewer:
 
         workflow_uid, viewer_uid = _identity(extra_pnginfo, unique_id)
         member = _is_member(prompt, unique_id)
-        clean_path = str(image_path or "").strip().replace("\\", "/")
+        # A wired DIRECTORY names no file; member inference resolves the
+        # current frame so the source side can match and show its size.
+        clean_path = resolve_source_path(
+            directory or image_path or "", prompt, unique_id, ("image_a", "image_b"),
+            _member_step(prompt, unique_id),
+        )
         # Step identity is internal: member prompts carry the Queuer index,
         # generic runs append after the scope's last cached frame.
         safe_step = _member_step(prompt, unique_id) or (
@@ -336,7 +343,7 @@ class ImageSeqViewer:
         ui["cache_evicted"] = [evicted]
         if errors:
             ui["cache_error"] = [errors[0]]
-        return {"ui": ui, "result": (image_a, clean_path)}
+        return {"ui": ui, "result": (image_a,)}
 
 
 NODE_CLASS_MAPPINGS = {"ImageSeqViewer": ImageSeqViewer}

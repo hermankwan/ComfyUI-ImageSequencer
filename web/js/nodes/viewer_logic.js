@@ -2,7 +2,7 @@
 // web/js/nodes/viewer_logic.js
 // Engine and controller layer for ImageSeqViewer: playlist, A/B compare, member restore.
 // @layer engine+controller
-// @version v1.0.3.20261220.5 | @date 2026-12-20 | Buffered executed replay after workflow switch
+// @version v1.0.5.20261222.1 | @date 2026-12-22 | Legacy interface migration
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -23,7 +23,9 @@ import {
   findActiveQueuerNode,
   getViewerCacheStats,
   getWorkflowRestoreMode,
+  applyCheckpointMemberParamsToNode,
   loadNodeCheckpointState,
+  notifyMemberParamEdit,
   markExecutedConsumed,
   readReloadTransientState,
   takeBufferedExecuted,
@@ -36,6 +38,7 @@ import {
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { isMemberNode } from "../core/membership.js";
+import { migrateLegacyInterface } from "../core/interface_migration.js";
 import {
   lookupPromptEntryFast,
   promptEntryBelongsToNode,
@@ -1717,6 +1720,7 @@ export function registerViewerLogic(nodeType) {
         const ckptEntry = unwrapViewerSectionEntry(ckptBundle?.entry, node, hubKey);
 
         if (ckpt && ckptEntry && !(secEntry?.frames?.length || secEntry?.images?.length)) {
+          applyCheckpointMemberParamsToNode(node, HUB_SECTIONS.VIEWER, ckptEntry, ckpt.checkpoint_id);
           const applied = applySnapshotData(ckptEntry, ckpt);
           if (applied) {
             syncLocalSnapshotOnly({ immediateRemote: false });
@@ -1757,6 +1761,7 @@ export function registerViewerLogic(nodeType) {
     };
 
     node._pushView = pushState;
+    node._iseqOnMemberParamsApplied = () => pushState();
     node._persistViewerSnapshot = syncLocalSnapshotOnly;
     node._restoreViewerByMode = restoreViewerByMode;
     node._hydrateViewerFromSnapshotFile = hydrateViewerFromSnapshotFile;
@@ -2038,6 +2043,7 @@ export function registerViewerLogic(nodeType) {
       );
       node._viewerState.toggleShowCompareB = false;
       node._viewerState.isDividerDragging = false;
+      notifyMemberParamEdit(node, HUB_SECTIONS.VIEWER);
       syncLocalSnapshotOnly({ immediateRemote: true });
       pushState();
     };
@@ -2849,8 +2855,9 @@ export function registerViewerLogic(nodeType) {
     return ret;
   };
 
-  nodeType.prototype.onConfigure = function () {
+  nodeType.prototype.onConfigure = function (info) {
     const retCfg = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    migrateLegacyInterface(this, "ImageSeqViewer", info);
     if (this._iseqViewerDisposed) return retCfg;
     scheduleGraphIdentityReconcile(this);
     this._iseqViewerEpoch = (this._iseqViewerEpoch || 0) + 1;

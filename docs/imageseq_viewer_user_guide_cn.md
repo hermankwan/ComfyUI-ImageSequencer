@@ -3,7 +3,7 @@
 ![ImageSeq Viewer 节点界面](../assets/imgseq_viewer_ui.png)
 
 ## 1. 节点定位与核心功能
-**ImageSeq Viewer**（节点名 `ImageSeq Viewer`，分类 `image/sequencer`，输出节点 `OUTPUT_NODE = True`）是 **ComfyUI-ImageSequencer** 的图像预览、A/B 对比与审阅标记节点。它在工作流中透传主图像与路径，同时在节点面板中提供预览舞台、胶片缩略图条、A/B 对比（分屏拖拽与点击切换）、跟随/锁定模式以及帧审阅标记，并在悬停提示中完整呈现路径、分辨率与文件大小。
+**ImageSeq Viewer**（节点名 `ImageSeq Viewer`，分类 `image/sequencer`，输出节点 `OUTPUT_NODE = True`）是 **ComfyUI-ImageSequencer** 的图像预览、A/B 对比与审阅标记节点。它在工作流中只透传主图像（`image_a`），没有路径透传输出；同时在节点面板中提供预览舞台、胶片缩略图条、A/B 对比（分屏拖拽与点击切换）、跟随/锁定模式以及帧审阅标记，并在悬停提示中完整呈现路径、分辨率与文件大小。
 
 ---
 
@@ -14,11 +14,10 @@
   * **image_a（`IMAGE`）：** 主预览与透传图像张量。
 * **可选输入：**
   * **image_b（`IMAGE`）：** 对比图像张量（当 `image_a` 与 `image_b` 同时连接时，底部的 `A/B` 对比按钮才会解锁）。
-  * **image_path（`STRING`，强制连线）：** 图像文件路径字符串，用于辅助显示原始文件名、目录与完整路径提示。
+  * **directory（`STRING`，强制连线）：** 源目录字符串，通常接 Loader 的 `DIRECTORY` 输出，用于辅助显示原始文件名、目录与完整路径提示。成员 Viewer 会自行推断当前帧文件，把 Loader 的 `DIRECTORY` 接到这里，源图一侧仍显示真实文件大小；生成图一侧无源文件，只显示尺寸。
 
 ### 2.2 输出槽位（Outputs）
 * **IMAGE（`IMAGE`）：** 透传输入的 `image_a` 图像张量（不做缩放或修改）。
-* **IMAGE_PATH（`STRING`）：** 透传并规范化（正斜杠 `/`）后的 `image_path` 字符串。
 
 ### 2.3 自定义交互面板与按钮说明
 * **主图像舞台（Stage）：**
@@ -47,13 +46,14 @@
 
 ### 3.1 包内专用性
 * 节点会自动屏蔽 ComfyUI 原生图像/文本预览组件，避免与自定义舞台及胶片条重叠。
-* 只有无来源可重读的图才缓存为显示副本（长边 ≤2048、JPEG q90），存于 `.iseq_cache/v2/<workflowUid>/<viewerUid>/` 并以 owner 校验删除；与 `image_path` 像素一致的帧（A、B 都比对同一路径）经该路径直读。帧步数内部赋值：成员取 Queuer 运行状态、通用内部递增，无 `step` 输入。配额淘汰先未引用帧、Flag/断点帧最后，被淘汰帧显示占位不破图。右键可清本节点或全局缓存；Queuer Reset 只清成员 Viewer。
+* 只有无来源可重读的图才缓存为显示副本（长边 ≤2048、JPEG q90），存于 `.iseq_cache/v2/<workflowUid>/<viewerUid>/` 并以 owner 校验删除；与推断出的源文件像素一致的帧（A、B 都比对同一路径）经该路径直读。帧步数内部赋值：成员取 Queuer 运行状态、通用内部递增，无 `step` 输入。配额淘汰先未引用帧、Flag/断点帧最后，被淘汰帧显示占位不破图。右键可清本节点或全局缓存；Queuer Reset 只清成员 Viewer。
 
 ### 3.2 第三方节点兼容性
-* `image_a`、`image_b` 为标准 ComfyUI `IMAGE` 张量，`image_path` 为标准 `STRING`，可直接接入任意上游生成/处理节点，输出 `IMAGE` 与 `IMAGE_PATH` 也可直接连入下游保存节点或第三方节点。
+* `image_a`、`image_b` 为标准 ComfyUI `IMAGE` 张量，`directory` 为标准 `STRING`，可直接接入任意上游生成/处理节点，输出 `IMAGE` 也可直接连入下游保存节点或第三方节点。
 * 无需 `ImageSeq Queuer`，可独立接任意上游 `IMAGE` 节点，甚至放在链条最末端：跑完的 batch 仍会完整展开进胶片条并可做 A/B 对比。
 
 ### 3.3 当前已知限制
 * **A/B 对比依赖双输入连线：** 必须同时连接 `image_a` 和 `image_b` 才能启用 `A/B: Wipe` 与 `A/B: Toggle`；断开任一输入即禁用 A/B 对比。
-* **graph configure 时重置：** `onConfigure` 时 `compareMode` 重置为 `off`（`splitRatio` 若有本地记录则恢复，默认 `0.5`）。
+* **A/B 模式恢复：** 成员 Viewer 的 A/B 模式（`Off` / `Wipe` / `Toggle`）从快照恢复（见下）；通用 Viewer 在 configure 时从 `Off` 开始（`splitRatio` 若有本地记录则恢复，默认 `0.5`）。
+* **成员参数进快照：** 本节点为成员时，其 A/B 对比模式（`Off` / `Wipe` / `Toggle`）存入其快照 section，并以快照为准。切换模式即写入 live 快照，因此未保存工作流重开时恢复的是你最后设的模式，而不是工作流文件里存的值。保存断点（💾）时冻结一份副本；之后再改只改 live 值，载入断点（🚩）则恢复冻结值。Reset 随快照 section 一并清除所存模式，此后不再从快照恢复。通用（未连线）Viewer 永不读写这一快照参数。断线后停止写快照并保留当前模式；重新连上成为成员时再以快照为准。
 * **Flag 的会话内范围：** `Keep`、`Rework`、`Reject` 标记驱动当前会话的 UI 按钮与缩略图徽标，本身不写外部 sidecar 文件。

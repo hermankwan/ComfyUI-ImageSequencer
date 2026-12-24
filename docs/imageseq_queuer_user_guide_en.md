@@ -3,7 +3,7 @@
 ![ImageSeq Queuer node UI](../assets/imgseq_queuer_ui.png)
 
 ## 1. Role and Core Functionality
-**ImageSeq Queuer** (node `ImageSeq Queuer`, category `image/sequencer`) is the 3-slot equal-priority sequence scheduler and multi-reference image loader in **ComfyUI-ImageSequencer**. It accepts up to three sequence lists or image inputs, aligns them to the longest connected slot (wrapping shorter slots automatically via modulo indexing), drives sequential ComfyUI prompt execution, and provides progress scrubbing, Hold states, persistent checkpoints, and unified image sizing.
+**ImageSeq Queuer** (node `ImageSeq Queuer`, category `image/sequencer`) is the 5-slot equal-priority sequence scheduler and multi-reference image loader in **ComfyUI-ImageSequencer**. It accepts up to five sequence lists or image inputs, aligns them to the longest connected slot (wrapping shorter slots automatically via modulo indexing), drives sequential ComfyUI prompt execution, and provides progress scrubbing, Hold states, persistent checkpoints, and unified image sizing.
 
 ---
 
@@ -11,29 +11,28 @@
 
 ### 2.1 Input Slots & Widgets
 * **Required Control Widgets:**
-  * **index (`INT`, default `0`, range `0 ~ 999999`):** 1-based step display: `index = N` means frame N is done, and checkpoint resume continues at `N + 1`.
-  * **delay_sec (`FLOAT`, default `0.0`, range `0.0 ~ 60.0`):** Cooling pause between `Queue all` frames only; manual and Hold runs never wait, and it counts toward Timer TOTAL, not COMPUTE.
+  * **index (`INT`, default `1`, range `0 ~ 999999`):** 1-based step display: `index = N` means frame N is done, and checkpoint resume continues at `N + 1`; an idle, not-yet-run sequence still shows `[0/N]`, and Reset returns `index` to `0`.
+  * **delay_sec (`FLOAT`, default `0.0`, range `0.0 ~ 3600.0`):** Cooling pause between `Queue all` frames only; manual and Hold runs never wait, and it counts toward Timer TOTAL, not COMPUTE.
   * **uniform_max_side (`BOOLEAN`, default `false`):** Enables unified max-side resizing across active slots. When `false`, `target_max_side` and `proportional_only` are greyed out and disabled.
   * **target_max_side (`INT`, default `1024`, range `64 ~ 8192`, step `8`):** Target maximum dimension in pixels.
   * **proportional_only (`BOOLEAN`, default `true`):** Sizing behavior toggle (see Section 2.4).
 * **Optional Sequence / Image Inputs:**
-  * **image_1 (`IMAGE`):** Fallback single/batch image input for Slot 1.
-  * **sequence_1 (`STRING`, forceInput):** JSON sequence string for Slot 1 (typically wired from `ImageSeq Loader`'s `SEQUENCE` output).
-  * **image_2 (`IMAGE`):** Fallback image input for Slot 2.
-  * **sequence_2 (`STRING`, forceInput):** JSON sequence string for Slot 2.
-  * **image_3 (`IMAGE`):** Fallback image input for Slot 3.
-  * **sequence_3 (`STRING`, forceInput):** JSON sequence string for Slot 3.
-  * **max_total (Optional Input):** Optional maximum. Unconnected, total is the longest slot automatically; connected, total is `min(longest, max_total)` and the panel shows `(max)`; unconnected it shows `(auto)`. Wiring the longest Loader `TOTAL` here is equivalent to automatic.
+  * **sequence / image_1 (mixed, forceInput):** Slot 1 accepts either a Loader `SEQUENCE` output (JSON sequence) or any `IMAGE` single/batch output; the type is detected automatically from the connected source.
+  * **sequence / image_2 (mixed, forceInput):** Same mixed input for Slot 2.
+  * **sequence / image_3 (mixed, forceInput):** Same mixed input for Slot 3.
+  * **sequence / image_4 (mixed, forceInput):** Same mixed input for Slot 4.
+  * **sequence / image_5 (mixed, forceInput):** Same mixed input for Slot 5.
+  * **Unsupported slot types:** Connecting an unsupported type to any of the five slots (not only Slot 5) shows a warning naming that slot and disables `Queue all` until it is disconnected or replaced.
+  * **total (Optional Input):** Optional maximum. Unconnected, the effective total is the longest slot automatically and the panel shows `(auto)`; connected with a value above `0`, the effective total is `min(longest, total)` and the panel shows `(max)`; a wired `total` of `0` means no cap (unlimited, so the longest slot decides). Wiring the longest Loader `TOTAL` here is equivalent to automatic.
 
 ### 2.2 Output Slots
 * **IMAGE_1 (`IMAGE`):** Resolved and sized image tensor for Slot 1 (outputs a `64x64` zero tensor when Slot 1 is unconnected).
-* **IMAGE_PATH_1 (`STRING`):** Normalized file path for Slot 1 (empty string when using `image_1`).
 * **IMAGE_2 (`IMAGE`):** Resolved and sized image tensor for Slot 2.
-* **IMAGE_PATH_2 (`STRING`):** Normalized file path for Slot 2.
 * **IMAGE_3 (`IMAGE`):** Resolved and sized image tensor for Slot 3.
-* **IMAGE_PATH_3 (`STRING`):** Normalized file path for Slot 3.
+* **IMAGE_4 (`IMAGE`):** Resolved and sized image tensor for Slot 4.
+* **IMAGE_5 (`IMAGE`):** Resolved and sized image tensor for Slot 5.
 * **INDEX (`INT`):** 1-based step being executed; wire it to Saver `index`. Viewer needs no step wiring; its frame position is tracked internally.
-* **MAX_TOTAL (`INT`):** Maximum sequence length across all three slots.
+* **MAX_TOTAL (`INT`):** The effective total: the longest of the five slots, capped by a wired `total` above `0` (a wired `0` or no wire means no cap). It is not simply the longest slot when a cap truncates the run.
 
 ### 2.3 Custom Controls and Status Area
 * **Progress Bar:**
@@ -50,10 +49,10 @@
   * **‹ Prev / Next ›:** Steps `index` backward or forward by one item while idle.
 * **Secondary Action Row:**
   * **Hold:** Single switch locking the current frame for manual parameter tuning: press ComfyUI Queue to re-run the same frame without advancing progress (Viewer replaces in place, Saver overwrites, Timer does not count it). Prev/Next move the locked target; `Queue all` is disabled while held.
-  * **Rescan:** Recalibrates slot counts, total, and index bounds from connected Loaders. It never loads a checkpoint; only the 🚩 button does.
+  * **Rescan:** Recalibrates slot counts, total, and index bounds from every connected slot source—member Loaders and third-party `IMAGE`/sequence inputs alike (a third-party count that cannot be read while idle is corrected by the first executed frame). It never loads a checkpoint; only the 🚩 button does.
   * **Reset:** Clears the checkpoint and member Viewer/Saver/Timer state plus member Viewer cache. It never clears the Loader sequence/pending, generic (unconnected) nodes, other workflows, or Saver output images.
 * **Bottom Summary & Notice Area:**
-  * Line 1 summarizes slot counts, e.g. `Slot: i1/s1=54; i2/s2=0; i3/s3=0 | Total: 54 (max)`—semicolons between slots, `|` before Total, `(auto)` when `max_total` is unconnected and `(max)` when wired. The unconnected pair of a connected `image_N`/`sequence_N` slot is greyed and refuses links; disconnect first to swap sides.
+  * Line 1 summarizes slot counts, e.g. `Slot: s1=54; i2=1; s3=0; s4=0; s5=0 | Total: 54 (max)`—semicolons between slots, `|` before Total, `(auto)` when `total` is unconnected and `(max)` when wired. Each slot prefix follows its connected type in real time: `s` for sequence, `i` for image tensor.
   * Line 2 displays `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear` when a checkpoint is pinned, or a red warning `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.` when the sequence changes beneath an active checkpoint. If any member Loader was only cleared once, whatever its slot size, an amber hint `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].` shows instead and progress stays at the checkpoint; a sequence that changed since the checkpoint hints `Sequence pending, changed since checkpoint. Click 🚩 to review.` (or `Sequence changed since checkpoint. Click 🚩 to review.` when it is still loaded), while a changed image count or a second Clear keeps the red warning.
 
 ### 2.4 Sizing Policy Details (`SizePolicy`)
@@ -66,16 +65,19 @@ When `uniform_max_side = true`, `ImageTransformer.apply_size_policy_tensor` proc
 ## 3. Package Specificity, Third-Party Compatibility, and Limitations
 
 ### 3.1 Package Specificity
-* Multi-slot alignment, sequential `queuePrompt` orchestration with prompt-id claiming, checkpoint persistence, and identity-envelope member events are tailored for **ComfyUI-ImageSequencer** workflows. Only wired nodes are members; unconnected nodes stay generic and untouched.
-* `sequence_1..3` natively consumes `ImageSeq Loader` JSON item arrays and also accepts plain JSON arrays of file path strings.
+* Five-slot alignment, sequential `queuePrompt` orchestration with prompt-id claiming, checkpoint persistence, and identity-envelope member events are tailored for **ComfyUI-ImageSequencer** workflows. Only wired nodes are members; unconnected nodes stay generic and untouched.
+* The mixed slots natively consume `ImageSeq Loader` JSON item arrays and also accept plain JSON arrays of file path strings.
 
 ### 3.2 Third-Party Compatibility
-* **High Output Compatibility:** `IMAGE_1..3` are standard ComfyUI `[B, H, W, C]` float tensors, `IMAGE_PATH_1..3` are standard `STRING` values, and `INDEX` / `MAX_TOTAL` are standard `INT` values, making them directly compatible with any sampler, ControlNet, preprocessor, or saver node.
-* **Direct Image Input Support:** Standard `IMAGE` outputs from any third-party node can be wired into `image_1`, `image_2`, or `image_3` and will automatically wrap across the full sequence length.
+* **High Output Compatibility:** `IMAGE_1..5` are standard ComfyUI `[B, H, W, C]` float tensors and `INDEX` / `MAX_TOTAL` are standard `INT` values, making them directly compatible with any sampler, ControlNet, preprocessor, or saver node.
+* **Direct Image Input Support:** Standard `IMAGE` outputs (single image or batch) from any third-party node can be wired into any `sequence / image_N` slot; a batch counts by its frame count, and shorter slots wrap across the full sequence length.
 
 ### 3.3 Current Limitations
-* **Tiered sequence matching:** Loading a checkpoint compares the frozen file list: identical resumes directly; a moved folder with the same relative list asks, then resumes keeping the original source-folder label; a changed list with the same count warns for confirmation; a different count is refused.
+* **Upgrading:** if you have a saved checkpoint, keep your existing nodes and resume from it as usual — checkpoints carry over. If you have no saved checkpoint, it is strongly recommended to delete the old ImageSequencer nodes and add fresh ones instead of relying on old-workflow migration.
+* **Tiered sequence matching:** Loading a checkpoint compares the frozen file list: identical resumes directly; a moved folder with the same relative list asks, then resumes keeping the original source-folder label; a changed list with the same count warns for confirmation; a different count is refused. A confirmation is stored in the snapshot with the checkpoint and manifest signature, so refreshing or reopening does not ask again for the same sequence; any further change asks again.
 * **Prompt claiming:** `Queue all` advances only on its own claimed prompt ids; manual prompts and other workflows' runs never advance or interrupt it.
 * **Workflow switch:** Switching to another workflow and back mid-run keeps Queue all going: a frame that finishes while switched away is committed on return and dispatch continues to completion. The next frame is never queued into the other workflow, so while you stay switched away the in-flight frame finishes and the following dispatch waits for your return.
 * **Scrubbing Availability:** Clicking or dragging the progress bar is only enabled while `Queue all` is actively running; use `‹ Prev`, `Next ›`, or the `index` widget when idle.
+* **Unsaved workflow cleanup:** Closing a never-saved workflow tab (after the host unsaved-changes prompt) deletes its snapshot, Viewer cache, and scoped uploads; refreshing or crash-restoring keeps them. Snapshots of workflows that were ever saved are always retained, even while closed. The host has no public close hook, so close detection polls the host workflow list; when that list is unavailable, a startup sweep is the fallback and removes never-saved snapshots whose workflow is no longer open, with a 30-day grace period for snapshots written before the ever-saved marker existed.
 * **Save As forks identity:** Saving the workflow under a new name starts a fresh identity without the checkpoint, so Clear/Reset in the copy never affects the original workflow's snapshot or uploads.
+* **Member parameters in the snapshot:** The Queuer is the control centre rather than a member or generic node, and its `delay_sec`, `uniform_max_side`, `target_max_side`, and `proportional_only` values are stored in its snapshot section, with the snapshot authoritative (`index` is progress and `total` is a linked input, so neither is stored). Editing one writes the live snapshot, so reopening an unsaved workflow restores your last values instead of the widget values saved in the workflow file. Saving a checkpoint (💾) freezes a copy; editing afterwards changes only the live values, and loading the checkpoint (🚩) restores the frozen ones. Reset clears the stored parameters with the snapshot and returns authority to the current widget values.

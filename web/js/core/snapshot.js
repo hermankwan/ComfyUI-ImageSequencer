@@ -2,9 +2,10 @@
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core
-// @version v1.0.3.20261221.4 | @date 2026-12-21 | Symmetric per-Loader checkpoint notice
+// @version v1.0.5.20261223.2 | @date 2026-12-23 | checkpoint manifest restore after include-subfolders toggle
 
-import { canonicalNodeUid } from "./identity.js";
+import { canonicalNodeUid, isUnsavedPlaceholderPath, normalizeBoundPath } from "./identity.js";
+import { normalizeMemberParams } from "./member_params.js";
 
 export const SNAPSHOT_SCHEMA = 2;
 export const SNAPSHOT_SECTIONS = Object.freeze(["queuer", "loader", "viewer", "saver", "timer"]);
@@ -40,6 +41,15 @@ const num = (v, fallback = 0) => (Number.isFinite(Number(v)) ? Number(v) : fallb
 const int = (v, fallback = 0) => Math.floor(num(v, fallback));
 const str = (v) => String(v ?? "").trim();
 const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+// Member params ride inside each section; absent in old snapshots, which
+// stay compatible because the key is only emitted when values exist.
+const paramsField = (section, base, fallback = {}) => {
+  const params = {
+    ...normalizeMemberParams(section, fallback),
+    ...normalizeMemberParams(section, base?.params),
+  };
+  return Object.keys(params).length ? { params } : {};
+};
 // saved_at is epoch milliseconds; legacy date strings parse back to ms so
 // History time formatting never falls back to a locale date string.
 const savedAtMs = (v) => {
@@ -153,6 +163,13 @@ export function normalizeLoaderSection(payload = {}) {
       ? Math.max(0, int(base.current_index ?? base.currentIndex ?? active.current_index))
       : 0,
     cleared_count: Math.max(0, int(base.cleared_count ?? base.clearedCount)),
+    ...paramsField("loader", base, hasSequence ? {
+      directory,
+      include_subfolders: Boolean(active.include_subfolders ?? active.includeSubfolders ?? base.include_subfolders ?? false),
+      file_types: str(active.file_types || active.fileTypes || base.file_types || "all") || "all",
+      sort_order: str(active.sort_order || active.sortOrder || base.sort_order || "natural") || "natural",
+      output_method: str(active.output_method || active.outputMethod || base.output_method || "sequence") || "sequence",
+    } : {}),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -235,7 +252,7 @@ export function normalizeQueuerSection(payload = {}) {
   // Completed is a fact of its own; a missing value never borrows the cursor index.
   const completed = Math.max(0, int(base.completed ?? base.completed_count ?? base.completedCount));
   const slotCounts = Array.isArray(base.slot_counts || base.slotCounts)
-    ? [0, 1, 2].map((i) => Math.max(0, int((base.slot_counts || base.slotCounts)[i])))
+    ? [0, 1, 2, 3, 4].map((i) => Math.max(0, int((base.slot_counts || base.slotCounts)[i])))
     : [Math.max(0, int(base.total)), 0, 0];
   const holdMode = str(base.hold_mode || base.holdMode);
   return {
@@ -257,6 +274,21 @@ export function normalizeQueuerSection(payload = {}) {
       ? { active_prompt_id: str(base.active_prompt_id || base.activePromptId) }
       : {}),
     ...(str(base.run_id || base.runId) ? { run_id: str(base.run_id || base.runId) } : {}),
+    // Persisted graded-match confirmation survives refresh and reopen.
+    ...(str(obj(base.checkpoint_confirm || base.checkpointConfirm).checkpoint_id ||
+        obj(base.checkpoint_confirm || base.checkpointConfirm).checkpointId) &&
+      str(obj(base.checkpoint_confirm || base.checkpointConfirm).signature)
+      ? {
+          checkpoint_confirm: {
+            checkpoint_id: str(
+              obj(base.checkpoint_confirm || base.checkpointConfirm).checkpoint_id ||
+              obj(base.checkpoint_confirm || base.checkpointConfirm).checkpointId,
+            ),
+            signature: str(obj(base.checkpoint_confirm || base.checkpointConfirm).signature),
+          },
+        }
+      : {}),
+    ...paramsField("queuer", base),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -303,6 +335,9 @@ export function normalizeViewerSection(payload = {}) {
       : !Boolean(base.follow ?? true),
     frames,
     images: frames,
+    ...paramsField("viewer", base, ["wipe", "toggle"].includes(str(base.compare_mode || base.compareMode))
+      ? { compare_mode: str(base.compare_mode || base.compareMode) }
+      : {}),
     ...(base.checkpoint_id || base.checkpointId
       ? { checkpoint_id: str(base.checkpoint_id || base.checkpointId) }
       : {}),
@@ -380,6 +415,10 @@ export function normalizeSaverSection(payload = {}) {
     ...(base.checkpoint_id || base.checkpointId
       ? { checkpoint_id: str(base.checkpoint_id || base.checkpointId) }
       : {}),
+    ...(["image", "status", "history"].includes(str(base.active_tab || base.activeTab || snap.active_tab))
+      ? { active_tab: str(base.active_tab || base.activeTab || snap.active_tab) }
+      : {}),
+    ...paramsField("saver", Object.keys(obj(base.params)).length ? base : snap),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -407,6 +446,7 @@ export function normalizeTimerSection(payload = {}) {
     ...(Array.isArray(base.active_prompt_ids) && base.active_prompt_ids.length
       ? { active_prompt_ids: base.active_prompt_ids.map((id) => str(id)).filter(Boolean) }
       : {}),
+    ...paramsField("timer", base),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -519,6 +559,16 @@ export function planLoaderClearUploadCleanup({
     return { clearScope: true, reason: "pending_superseded" };
   }
   return { clearScope: false, reason: "pending_kept" };
+}
+
+// Unreferenced scoped uploads: only files inside this Loader's own scope
+// and absent from every referenced list may be deleted on reload.
+export function planUnreferencedUploadCleanup({ allFiles = [], referencedFiles = [], workflowUid = "", loaderUid = "" } = {}) {
+  const norm = (f) => String(f || "").trim().replace(/\\/g, "/");
+  const referenced = new Set((Array.isArray(referencedFiles) ? referencedFiles : []).map((f) => norm(f).toLowerCase()).filter(Boolean));
+  return (Array.isArray(allFiles) ? allFiles : [])
+    .map(norm)
+    .filter((f) => f && !referenced.has(f.toLowerCase()) && directoryInUploadScope(f, workflowUid, loaderUid));
 }
 
 // Reset cleans residual uploads only on the proven-empty delete path.
@@ -772,7 +822,7 @@ function migrateCheckpoint(raw, queuerUid, dropped) {
     completed: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount)),
     completed_count: Math.max(0, int(raw.completed ?? raw.completed_count ?? raw.completedCount)),
     total: Math.max(0, int(raw.total)),
-    slot_counts: [0, 1, 2].map((i) => Math.max(0, int((raw.slot_counts || raw.slotCounts || [])[i]))),
+    slot_counts: [0, 1, 2, 3, 4].map((i) => Math.max(0, int((raw.slot_counts || raw.slotCounts || [])[i]))),
     members,
     source_labels: { ...sourceLabels, ...obj(raw.source_labels) },
     loader: loaders,
@@ -797,7 +847,8 @@ export function emptySnapshotDoc({ workflowUid = "", queuerUid = "", workflowNam
     workflow_uid: workflowUid,
     queuer_uid: queuerUid,
     workflow_name: workflowName,
-    bound_path: boundPath,
+    bound_path: normalizeBoundPath(boundPath),
+    ever_saved: Boolean(normalizeBoundPath(boundPath)),
     version: 0,
     updated_at: Date.now(),
     members: normalizeMembers(),
@@ -821,7 +872,11 @@ export function migrateSnapshotDoc(raw, { workflowUid = "", queuerUid = "", work
   doc.workflow_uid = workflowUid || rawWf;
   doc.queuer_uid = queuerUid || rawQ;
   doc.workflow_name = workflowName || str(raw.workflow_name);
-  doc.bound_path = boundPath || str(raw.bound_path);
+  doc.bound_path = normalizeBoundPath(boundPath) || normalizeBoundPath(raw.bound_path);
+  // A placeholder bound path proves never-saved, even if an older build
+  // wrongly stamped ever_saved from it; a real bound path proves saved.
+  const placeholderBound = isUnsavedPlaceholderPath(boundPath) || isUnsavedPlaceholderPath(raw.bound_path);
+  doc.ever_saved = Boolean(doc.bound_path || (raw.ever_saved && !placeholderBound));
   doc.version = Math.max(0, int(raw.version));
   doc.updated_at = int(raw.updated_at, Date.now()) || Date.now();
   doc.members = normalizeMembers(raw.members);
@@ -1004,12 +1059,29 @@ export function planCheckpointLoaderRestore(checkpoint, loaderStates = []) {
   };
 }
 
+// Toggling include_subfolders off on a root-empty folder empties the active
+// list while the directory and checkpoint manifest remain. After the user
+// confirms resume, the frozen manifest is the sequence to restore; a pending
+// clear or a permanent clear must never be resurrected this way.
+export function checkpointLoaderNeedsManifestRestore(expectedRaw, currentRaw, {
+  hasPending = false,
+  clearedCount = 0,
+} = {}) {
+  if (hasPending || Number(clearedCount) > 0) return false;
+  const expected = normalizeLoaderSection(expectedRaw || {});
+  const current = normalizeLoaderSection(currentRaw || {});
+  if (expected.files.length === 0 || current.files.length > 0) return false;
+  const expectedDir = normalizePath(expected.directory).toLowerCase();
+  const currentDir = normalizePath(current.directory).toLowerCase();
+  return Boolean(expectedDir && (!currentDir || currentDir === expectedDir));
+}
+
 // Display notice only, decided per member Loader from the restore plan
 // decisions, never from the effective total: clearing any Loader once leaves
 // a pending list the flag can reload, so it hints the same whether that slot
 // set the max total or not. The caller's validate result is only a fallback
 // when every Loader matches but the run bounds still reject the checkpoint
-// (for example a max_total cap). Execution gating stays with validate.
+// (for example a total cap). Execution gating stays with validate.
 export function checkpointDisplayNotice({ check, plan, checkpoint, confirmed = false } = {}) {
   const decisions = Array.isArray(plan?.decisions) ? plan.decisions : [];
   const blocked = decisions.find((decision) => !decision.ok);
@@ -1116,6 +1188,20 @@ export class CheckpointConfirmMemory {
   clear() {
     this.checkpointId = "";
     this.signature = "";
+  }
+
+  // Snapshot form; empty when nothing was confirmed.
+  serialize() {
+    return this.checkpointId && this.signature
+      ? { checkpoint_id: this.checkpointId, signature: this.signature }
+      : null;
+  }
+
+  restore(saved) {
+    const confirm = obj(saved);
+    this.checkpointId = str(confirm.checkpoint_id || confirm.checkpointId);
+    this.signature = str(confirm.signature);
+    return Boolean(this.checkpointId && this.signature);
   }
 }
 
@@ -1256,8 +1342,8 @@ export function queuerRestoreWouldRegress(existing = {}, incoming = null) {
 }
 
 // Rescan only calibrates queue bounds; it never loads a checkpoint.
-export function calibrateRescan({ slotCounts = [0, 0, 0], total = 0, index = 0, completed = 0 } = {}) {
-  const slots = [0, 1, 2].map((i) => Math.max(0, int(slotCounts[i])));
+export function calibrateRescan({ slotCounts = [0, 0, 0, 0, 0], total = 0, index = 0, completed = 0 } = {}) {
+  const slots = [0, 1, 2, 3, 4].map((i) => Math.max(0, int(slotCounts[i])));
   const safeTotal = Math.max(0, int(total)) || Math.max(0, ...slots);
   return {
     slotCounts: slots,

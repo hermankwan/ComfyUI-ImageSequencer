@@ -2,7 +2,7 @@
 // web/js/core/envelope.js
 // Pure event envelope and prompt-claim logic shared by all ImageSequencer nodes.
 // @layer core
-// @version v1.0.3.20261220.5 | @date 2026-12-20 | Queuer run session registry survives workflow switch
+// @version v1.0.5.20261222.1 | @date 2026-12-22 | Queuer run session registry survives workflow switch; five mixed slots
 
 import { generateUid, peekGraphSession, readNodeUid, readWorkflowUid } from "./identity.js";
 
@@ -364,8 +364,8 @@ export class QueuerRunSessionRegistry {
       mode: String(session.mode || "AUTO_RUNNING"),
       total: Math.max(0, Math.floor(Number(session.total) || 0)),
       slotCounts: Array.isArray(session.slotCounts)
-        ? [0, 1, 2].map((i) => Math.max(0, Math.floor(Number(session.slotCounts[i]) || 0)))
-        : [0, 0, 0],
+        ? [0, 1, 2, 3, 4].map((i) => Math.max(0, Math.floor(Number(session.slotCounts[i]) || 0)))
+        : [0, 0, 0, 0, 0],
       index: Math.max(0, Math.floor(Number(session.index) || 0)),
       completed: Math.max(0, Math.floor(Number(session.completed) || 0)),
       activePromptId: "",
@@ -395,7 +395,7 @@ export class QueuerRunSessionRegistry {
       }
     }
     if (Array.isArray(patch.slotCounts)) {
-      record.slotCounts = [0, 1, 2].map((i) =>
+      record.slotCounts = [0, 1, 2, 3, 4].map((i) =>
         Math.max(0, Math.floor(Number(patch.slotCounts[i]) || 0)),
       );
     }

@@ -2,9 +2,61 @@
 // web/js/core/membership.js
 // Pure topology membership: connected nodes are Queuer members, others are generic.
 // @layer core
-// @version v1.0.3.20261220.8 | @date 2026-12-20 | Loader membership follows passthrough chains into Queuer slots
+// @version v1.0.5.20261222.3 | @date 2026-12-22 | Queuer mixed sequence/image slots; Loader output order; five mixed slots
 
 import { nodeRole, readNodeUid, readWorkflowUid } from "./identity.js";
+
+// --- Queuer Mixed Slot Names ---
+
+// One mixed slot per position: internal name sequence_image_N, display
+// label sequence / image_N. Either a sequence list or an image batch
+// may feed it; the payload kind is classified from the wired source.
+export function queuerSlotInputName(slot) {
+  return `sequence_image_${slot}`;
+}
+
+export function queuerSlotInputLabel(slot) {
+  return `sequence / image_${slot}`;
+}
+
+// Display labels live on the input rows; internal names never change.
+export function applyQueuerSlotLabels(node) {
+  let changed = false;
+  for (const input of Array.isArray(node?.inputs) ? node.inputs : []) {
+    const match = /^sequence_image_([1-5])$/.exec(String(input?.name || ""));
+    if (!match) continue;
+    const label = queuerSlotInputLabel(match[1]);
+    if (input.label !== label) { input.label = label; changed = true; }
+    if (input.localized_name !== label) { input.localized_name = label; changed = true; }
+  }
+  return changed;
+}
+
+// Classify one wired mixed slot from its source. An own Loader is read by
+// the connected output name, falling back to output_method while the
+// output rows are still restoring. A third-party source is read by its
+// declared output type; anything but IMAGE/STRING is unsupported. An
+// undeclared or ANY type stays unknown: no warning, count by fallback.
+export function classifyQueuerSlotSource({
+  ownLoader = false,
+  outputName = "",
+  outputType = "",
+  outputMethod = "",
+} = {}) {
+  const name = String(outputName || "").toUpperCase();
+  const type = String(outputType || "").toUpperCase();
+  if (ownLoader) {
+    if (name === "SEQUENCE") return { kind: "sequence", unsupportedType: "" };
+    if (name === "IMAGE") return { kind: "image", unsupportedType: "" };
+    if (name) return { kind: "unsupported", unsupportedType: type || name };
+    const method = String(outputMethod || "sequence").toLowerCase();
+    return { kind: method === "image" ? "image" : "sequence", unsupportedType: "" };
+  }
+  if (type === "IMAGE") return { kind: "image", unsupportedType: "" };
+  if (type === "STRING") return { kind: "sequence", unsupportedType: "" };
+  if (!type || type === "*") return { kind: "unknown", unsupportedType: "" };
+  return { kind: "unsupported", unsupportedType: type };
+}
 
 // --- Graph Access Helpers ---
 
@@ -156,17 +208,16 @@ export function computeMembers(graph, queuerNode) {
   };
 
   // Loaders feeding a Queuer slot input are members, keyed by slot number.
-  for (let slot = 1; slot <= 3; slot += 1) {
-    for (const inputName of [`sequence_${slot}`, `image_${slot}`]) {
-      const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
-      if (!upstream || nodeRole(upstream.node) !== "loader") continue;
-      const uid = addMember(upstream.node, "loader");
-      if (!uid) continue;
-      if (!result.loaders.has(slot)) {
-        result.loaders.set(slot, { node: upstream.node, nodeUid: uid, slot, inputName });
-      }
-      if (!result.loaderNodes.includes(upstream.node)) result.loaderNodes.push(upstream.node);
+  for (let slot = 1; slot <= 5; slot += 1) {
+    const inputName = queuerSlotInputName(slot);
+    const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
+    if (!upstream || nodeRole(upstream.node) !== "loader") continue;
+    const uid = addMember(upstream.node, "loader");
+    if (!uid) continue;
+    if (!result.loaders.has(slot)) {
+      result.loaders.set(slot, { node: upstream.node, nodeUid: uid, slot, inputName });
     }
+    if (!result.loaderNodes.includes(upstream.node)) result.loaderNodes.push(upstream.node);
   }
 
   // Timers fed by the Queuer MAX_TOTAL output are members.
@@ -278,68 +329,40 @@ export function describeMembers(members) {
 export function connectedLoaderSlot(graph, queuerNode, loaderNode) {
   if (!graph || !queuerNode || !loaderNode) return null;
   if (nodeRole(loaderNode) !== "loader" || isDisposed(loaderNode)) return null;
-  for (let slot = 1; slot <= 3; slot += 1) {
-    for (const inputName of [`sequence_${slot}`, `image_${slot}`]) {
-      const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
-      if (upstream?.node === loaderNode) return { slot, inputName };
-    }
+  for (let slot = 1; slot <= 5; slot += 1) {
+    const inputName = queuerSlotInputName(slot);
+    const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
+    if (upstream?.node === loaderNode) return { slot, inputName };
   }
   return null;
 }
 
-const QUEUER_PAIR_RE = /^(image|sequence)_([1-3])$/;
-
-// Grey state per Queuer slot input: the unconnected pair of a connected
-// slot is disabled; both-connected (restored) slots stay enabled so the
-// user can still disconnect either side.
-export function queuerSlotDisabledState(inputs) {
-  const list = Array.isArray(inputs) ? inputs : [];
+// Loader IMAGE/SEQUENCE outputs are mutually exclusive by output_method:
+// the inactive output is greyed and refuses new links. An already-connected
+// inactive output stays enabled so the user can disconnect it; switching
+// the method never disconnects a restored or existing link by itself.
+export function loaderOutputDisabledState(outputs, outputMethod = "sequence") {
+  const list = Array.isArray(outputs) ? outputs : [];
+  const active = String(outputMethod || "sequence").toLowerCase() === "image"
+    ? "IMAGE" : "SEQUENCE";
   const state = {};
-  for (let slot = 1; slot <= 3; slot += 1) {
-    const image = list.find((s) => s?.name === `image_${slot}`);
-    const sequence = list.find((s) => s?.name === `sequence_${slot}`);
-    state[`image_${slot}`] = Boolean(sequence?.link != null && image?.link == null);
-    state[`sequence_${slot}`] = Boolean(image?.link != null && sequence?.link == null);
+  for (const name of ["IMAGE", "SEQUENCE"]) {
+    const slot = list.find((s) => String(s?.name || "").toUpperCase() === name);
+    const connected = Boolean(
+      slot && ((Array.isArray(slot.links) && slot.links.length > 0) || slot.link != null),
+    );
+    state[name] = name !== active && !connected;
   }
   return state;
 }
 
-// A greyed pair slot refuses new connections; configure-time restore and
-// replacing a link on the same slot are never refused.
-export function canConnectQueuerInput(inputs, targetName, { configuring = false } = {}) {
+export function canConnectLoaderOutput(outputs, targetName, outputMethod = "sequence", { configuring = false } = {}) {
   if (configuring) return true;
-  const match = QUEUER_PAIR_RE.exec(String(targetName || ""));
-  if (!match) return true;
-  const list = Array.isArray(inputs) ? inputs : [];
-  const target = list.find((s) => s?.name === targetName);
-  if (!target || target.link != null) return true;
-  const pairName = `${match[1] === "image" ? "sequence" : "image"}_${match[2]}`;
-  const pair = list.find((s) => s?.name === pairName);
-  return !(pair && pair.link != null);
-}
-
-// Queuer image_N and sequence_N are mutually exclusive, but the stale side
-// may only be disconnected for a proven user connection outside graph
-// configure. Configure-time and output-side events can alias slot indices
-// (IMAGE_1 output is slot 0, like the image_1 input); trusting the event
-// alone disconnects a restored SEQUENCE link on every workflow switch.
-export function staleQueuerSlotToDisconnect(inputs, event = {}) {
-  const list = Array.isArray(inputs) ? inputs : [];
-  const { type, slotIndex, connected, configuring, ioInfo } = event;
-  if (configuring || !connected) return -1;
-  const isInputChange = type === 1 || type === "input";
-  if (!isInputChange) return -1;
-  const changedName = String(ioInfo?.name || list[slotIndex]?.name || "");
-  const match = /^(image|sequence)_([1-3])$/.exec(changedName);
-  if (!match) return -1;
-  const changedSlot = list.find((slot) => slot?.name === changedName);
-  // The changed input itself must hold the new link; an aliased event for an
-  // unconnected input must never disconnect its pair.
-  if (!changedSlot || changedSlot.link == null) return -1;
-  const staleName = `${match[1] === "image" ? "sequence" : "image"}_${match[2]}`;
-  const staleIndex = list.findIndex((slot) => slot?.name === staleName);
-  if (staleIndex < 0 || list[staleIndex]?.link == null) return -1;
-  return staleIndex;
+  const name = String(targetName || "").toUpperCase();
+  if (name !== "IMAGE" && name !== "SEQUENCE") return true;
+  const active = String(outputMethod || "sequence").toLowerCase() === "image"
+    ? "IMAGE" : "SEQUENCE";
+  return name === active;
 }
 
 // Snapshot sections exist only for member state; universal nodes never write.

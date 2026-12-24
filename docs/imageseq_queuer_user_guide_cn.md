@@ -3,7 +3,7 @@
 ![ImageSeq Queuer 节点界面](../assets/imgseq_queuer_ui.png)
 
 ## 1. 节点定位与核心功能
-**ImageSeq Queuer**（节点名 `ImageSeq Queuer`，分类 `image/sequencer`）是 **ComfyUI-ImageSequencer** 的三槽等优先级序列调度器与多参考图加载节点。它支持同时接入最多三路序列列表或单张图像输入，按最大序列长度自动对齐并循环补齐较短槽位（wrap），驱动 ComfyUI 逐帧自动排队执行，并提供进度拖拽、Hold 锁定、断点保存/恢复以及统一的尺寸归一化策略。
+**ImageSeq Queuer**（节点名 `ImageSeq Queuer`，分类 `image/sequencer`）是 **ComfyUI-ImageSequencer** 的五槽等优先级序列调度器与多参考图加载节点。它支持同时接入最多五路序列列表或图像（单图 / batch）输入，按最长槽位自动对齐并循环补齐较短槽位（wrap，batch 按其张数计数），驱动 ComfyUI 逐帧自动排队执行，并提供进度拖拽、Hold 锁定、断点保存/恢复以及统一的尺寸归一化策略。
 
 ---
 
@@ -11,29 +11,28 @@
 
 ### 2.1 输入槽位（Inputs）
 * **必选控制参数（Widgets）：**
-  * **index（`INT`，默认 `0`，范围 `0 ~ 999999`）：** 已完成步数显示：`index = N` 表示第 N 帧已完成，断点续跑从 `N + 1` 继续。
-  * **delay_sec（`FLOAT`，默认 `0.0`，范围 `0.0 ~ 60.0`）：** 仅 `Queue all` 帧间冷却暂停；手动与 Hold 运行不等待；计入 Timer 的 TOTAL，不计 COMPUTE。
+  * **index（`INT`，默认 `1`，范围 `0 ~ 999999`）：** 已完成步数显示：`index = N` 表示第 N 帧已完成，断点续跑从 `N + 1` 继续；尚未运行的空闲序列仍显示 `[0/N]`，Reset 后 `index` 回到 `0`。
+  * **delay_sec（`FLOAT`，默认 `0.0`，范围 `0.0 ~ 3600.0`）：** 仅 `Queue all` 帧间冷却暂停；手动与 Hold 运行不等待；计入 Timer 的 TOTAL，不计 COMPUTE。
   * **uniform_max_side（`BOOLEAN`，默认 `false`）：** 是否开启统一最大边尺寸策略；关闭时下方的 `target_max_side` 与 `proportional_only` 会自动置灰禁用。
   * **target_max_side（`INT`，默认 `1024`，范围 `64 ~ 8192`，步进 `8`）：** 目标最大边像素值。
   * **proportional_only（`BOOLEAN`，默认 `true`）：** 尺寸调整模式开关（详见 2.4 节）。
 * **可选序列/图像输入（Optional Inputs）：**
-  * **image_1（`IMAGE`）：** 第 1 槽位的单张/批次备用图像输入。
-  * **sequence_1（`STRING`，强制连线）：** 第 1 槽位的序列 JSON 字符串（通常连接自 `ImageSeq Loader` 的 `SEQUENCE` 输出）。
-  * **image_2（`IMAGE`）：** 第 2 槽位的备用图像输入。
-  * **sequence_2（`STRING`，强制连线）：** 第 2 槽位的序列 JSON 字符串。
-  * **image_3（`IMAGE`）：** 第 3 槽位的备用图像输入。
-  * **sequence_3（`STRING`，强制连线）：** 第 3 槽位的序列 JSON 字符串。
-  * **max_total（可选输入）：** 可选上限。不连线时总数自动取最长槽位并显示 `(auto)`；连线时总数为 `min(最长槽位, max_total)` 并显示 `(max)`。把最长 Loader 的 `TOTAL` 连到这里等效于自动。
+  * **sequence / image_1（混接，强制连线）：** 第 1 槽位可接 Loader `SEQUENCE` 输出（JSON 序列）或任意 `IMAGE` 单图/批次输出，类型按来源自动判定。
+  * **sequence / image_2（混接，强制连线）：** 第 2 槽位同上。
+  * **sequence / image_3（混接，强制连线）：** 第 3 槽位同上。
+  * **sequence / image_4（混接，强制连线）：** 第 4 槽位同上。
+  * **sequence / image_5（混接，强制连线）：** 第 5 槽位同上。
+  * **不支持的槽位类型：** 五个槽位中任一槽位（不只是第 5 槽）连入不支持的类型，都会显示指明该槽位的警告并禁用 `Queue all`，断开或换成支持的类型后恢复。
+  * **total（可选输入）：** 可选上限。不连线时有效总数自动取最长槽位并显示 `(auto)`；连线且值大于 `0` 时有效总数为 `min(最长槽位, total)` 并显示 `(max)`；连线值为 `0` 表示无上限（不限，由最长槽位决定）。把最长 Loader 的 `TOTAL` 连到这里等效于自动。
 
 ### 2.2 输出槽位（Outputs）
 * **IMAGE_1（`IMAGE`）：** 第 1 槽位当前索引解析并应用尺寸策略后的图像张量（未连接时输出 `64x64` 全零占位图）。
-* **IMAGE_PATH_1（`STRING`）：** 第 1 槽位当前图像的规范化文件路径（若使用 `image_1` 图像输入则为空字符串）。
 * **IMAGE_2（`IMAGE`）：** 第 2 槽位当前解析后的图像张量。
-* **IMAGE_PATH_2（`STRING`）：** 第 2 槽位当前图像的路径字符串。
 * **IMAGE_3（`IMAGE`）：** 第 3 槽位当前解析后的图像张量。
-* **IMAGE_PATH_3（`STRING`）：** 第 3 槽位当前图像的路径字符串。
+* **IMAGE_4（`IMAGE`）：** 第 4 槽位当前解析后的图像张量。
+* **IMAGE_5（`IMAGE`）：** 第 5 槽位当前解析后的图像张量。
 * **INDEX（`INT`）：** 当前执行步数（从 1 起）；可接 Saver 的 `index`。Viewer 无需接步数，帧位置内部跟踪。
-* **MAX_TOTAL（`INT`）：** 三个槽位中有效序列的最大总长度。
+* **MAX_TOTAL（`INT`）：** 有效总数：五个槽位中的最长者，并受连线 `total`（大于 `0` 时）的上限截断；连线值为 `0` 或未连线表示无上限。上限截断运行时，它并不等于最长槽位长度。
 
 ### 2.3 自定义交互面板与按钮说明
 * **进度条（Progress Bar）：**
@@ -50,10 +49,10 @@
   * **‹ Prev / Next ›：** 空闲状态下手动向前或向后单步切换 `index`。
 * **辅助控制行：**
   * **Hold：** 单开关锁定当前帧供手动调参：按 ComfyUI Queue 重跑同一帧不推进进度（Viewer 原地替换、Saver 覆盖同名、Timer 不计完成）；Prev/Next 移动锁定目标，Hold 期间 Queue All 禁用。
-  * **Rescan：** 从已连接的 Loader 重新校准槽位计数、total 与 index 边界。它永不载入断点；只有 🚩 按钮才载入。
+  * **Rescan：** 从每一个已连接的槽位来源重新校准槽位计数、total 与 index 边界，成员 Loader 与第三方 `IMAGE`/序列输入都包括在内（第三方计数空闲时读不到的，由首个执行帧校正）。它永不载入断点；只有 🚩 按钮才载入。
   * **Reset：** 清除断点与成员 Viewer/Saver/Timer 状态及成员 Viewer 缓存。它永不清 Loader 序列/pending、通用（未连线）节点、其他工作流或 Saver 输出图。
 * **底部状态摘要与提示区：**
-  * 第一行显示各槽位长度，例如 `Slot: i1/s1=54; i2/s2=0; i3/s3=0 | Total: 54 (max)`——槽位间分号、Total 前 `|`，`max_total` 未连线显示 `(auto)`、连线显示 `(max)`。已连 `image_N`/`sequence_N` 的未连配对槽位会变灰且拒绝连接，换接需先断开。
+  * 第一行显示各槽位长度，例如 `Slot: s1=54; i2=1; s3=0; s4=0; s5=0 | Total: 54 (max)`——槽位间分号、Total 前 `|`，`total` 未连线显示 `(auto)`、连线显示 `(max)`。每槽前缀按连入类型实时显示：序列 `s`、图像 tensor `i`。
   * 第二行在存在断点时显示 `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear`；在序列变化导致断点不匹配时显示红色警告 `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.`。若任一成员 Loader 只是 Clear 一次（不论槽位大小），则显示琥珀色提示 `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].`，进度保持断点位置；序列已与断点不同时提示 `Sequence pending, changed since checkpoint. Click 🚩 to review.`（仍载入时为 `Sequence changed since checkpoint. Click 🚩 to review.`），图片数量改变或第二次 Clear 则保持红色警告。
 
 ### 2.4 尺寸归一化策略（SizePolicy）细节
@@ -66,16 +65,19 @@
 ## 3. 专用性、第三方节点兼容性与当前限制
 
 ### 3.1 包内专用性
-* 三槽对齐、带 prompt-id claiming 的顺序 `queuePrompt` 编排、断点持久化与 identity-envelope 成员事件专为 **ComfyUI-ImageSequencer** 工作流设计。只有连线的节点是成员；未连线节点保持通用、不受影响。
-* `sequence_1..3` 优先识别 `ImageSeq Loader` 输出的结构化 JSON 序列，也可兼容包含文件路径字符串的 JSON 数组。
+* 五槽对齐、带 prompt-id claiming 的顺序 `queuePrompt` 编排、断点持久化与 identity-envelope 成员事件专为 **ComfyUI-ImageSequencer** 工作流设计。只有连线的节点是成员；未连线节点保持通用、不受影响。
+* 混接槽位优先识别 `ImageSeq Loader` 输出的结构化 JSON 序列，也可兼容包含文件路径字符串的 JSON 数组。
 
 ### 3.2 第三方节点兼容性
-* **输出兼容性极高：** `IMAGE_1..3` 为标准 ComfyUI `[B, H, W, C]` 浮点图像张量，`IMAGE_PATH_1..3` 为标准 `STRING`，`INDEX` 与 `MAX_TOTAL` 为标准 `INT`，可直接连接任意第三方采样器、ControlNet、图像预处理或保存节点。
-* **单图备用兼容：** 即使不连接 `ImageSeq Loader`，也可以直接将任意第三方图像节点接入 `image_1`、`image_2` 或 `image_3` 参与批量循环复用（`wrap`）。
+* **输出兼容性极高：** `IMAGE_1..5` 为标准 ComfyUI `[B, H, W, C]` 浮点图像张量，`INDEX` 与 `MAX_TOTAL` 为标准 `INT`，可直接连接任意第三方采样器、ControlNet、图像预处理或保存节点。
+* **直接图像输入支持：** 即使不连接 `ImageSeq Loader`，也可以直接将任意第三方图像节点的 `IMAGE` 输出（单图或 batch）接入任一 `sequence / image_N` 槽位；batch 按其张数计数，较短的槽位在整个序列长度内循环复用（`wrap`）。
 
 ### 3.3 当前已知限制
-* **分级序列匹配：** 载入断点时比对冻结的文件清单：清单相同直接续跑；目录搬移但相对清单相同则先询问，确认后续跑并保留原源文件夹标签；数量相同但清单变化则警告待确认；数量不同则拒绝。
+* **升级提示：**若已有保存的断点，保留现有节点、照常载入断点续跑即可，断点会保留；若没有保存的断点，强烈建议删掉旧的 ImageSequencer 节点、换上新节点，不要依赖旧工作流迁移。
+* **分级序列匹配：** 载入断点时比对冻结的文件清单：清单相同直接续跑；目录搬移但相对清单相同则先询问，确认后续跑并保留原源文件夹标签；数量相同但清单变化则警告待确认；数量不同则拒绝。确认结果会连同断点与清单签名存入快照，刷新或重开同一序列不再重复询问；清单再变化则重新询问。
 * **Prompt claiming：** `Queue all` 只按自己 claim 的 prompt id 推进；手动 prompt 和其他工作流的运行永不推进或中断它。
 * **切流续跑：** 运行中切到其它工作流再切回，`Queue all` 不停摆：切走期间完成的帧在切回时提交并继续派发到完成；下一帧绝不会误排进其它工作流，因此停留在其它工作流期间，在飞帧会跑完、后续派发等你切回再继续。
 * **进度条拖拽限制：** 进度条点击与拖拽仅在 `Queue all` 运行期间激活，空闲状态下请使用 `‹ Prev`、`Next ›` 或直接修改 `index` 控件调整位置。
+* **未存盘工作流清理：** 关闭从未存盘的工作流标签（宿主未存盘提示确认后）会删除其快照、Viewer 缓存与 scoped 上传；刷新或崩溃恢复则保留。曾经存盘过的工作流快照永远保留，即使工作流已关闭。宿主没有公开的关闭钩子，关闭检测靠轮询宿主工作流列表；该列表不可用时以启动清理兜底，删除工作流已不再打开的从未存盘快照，其中 ever-saved 标记出现之前写入的旧快照有 30 天宽限期。
 * **Save As 即 fork：** 另存为新工作流会建立新身份、不继承断点，在副本里 Clear/Reset 不会影响原工作流的快照与上传文件。
+* **成员参数进快照：** Queuer 是控制中心，本身不分成员与通用；其 `delay_sec`、`uniform_max_side`、`target_max_side` 与 `proportional_only` 存入其快照 section，并以快照为准（`index` 是进度、`total` 是连线输入，两者都不存）。修改任一参数即写入 live 快照，因此未保存工作流重开时恢复的是你最后改的值，而不是工作流文件里存的 widget 值。保存断点（💾）时冻结一份副本；之后再改只改 live 值，载入断点（🚩）则恢复冻结值。Reset 随快照一并清除所存参数，参数权威回到当前 widget 值。

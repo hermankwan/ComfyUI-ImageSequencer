@@ -2,7 +2,7 @@
 # modules/upload_store.py
 # Scoped upload store: exact workflow/loader upload deletion under input/iseq.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Delete reason recorded in results
+# @version v1.0.5.20261222.1 | @date 2026-12-22 | Transient-lock retry; already-gone counts as deleted
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import stat
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,25 @@ def _remove_file(path: Path) -> None:
         os.remove(path)
 
 
+def _remove_file_retry(path: Path) -> bool:
+    # Windows locks (interrupted prompt, indexer) clear after a short delay;
+    # a file gone by recheck is a success, never a false failure.
+    for delay in (0, 0.1, 0.3, 0.6):
+        if delay:
+            time.sleep(delay)
+        if not os.path.lexists(path):
+            return True
+        try:
+            _remove_file(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if not os.path.lexists(path):
+                return True
+    return not os.path.lexists(path)
+
+
 def _remove_empty_dir(path: Path) -> None:
     try:
         os.rmdir(path)
@@ -91,18 +111,18 @@ def delete_uploaded_files(
         cleaned = unicodedata.normalize("NFC", rel).replace("\\", "/").lstrip("/")
         # A Windows drive path keeps its drive after slash normalization.
         candidate = Path(cleaned) if os.path.isabs(cleaned) else Path(input_dir) / cleaned
-        if (
-            not _within(candidate, scope)
-            or Path(os.path.realpath(candidate)) == real_scope
-            or not candidate.is_file()
-            or _is_link(candidate)
-        ):
+        if not _within(candidate, scope) or Path(os.path.realpath(candidate)) == real_scope:
+            rejected.append(rel)
+            continue
+        if not os.path.lexists(candidate):
+            # Already deleted (concurrent cleanup or delayed removal): goal met.
+            deleted += 1
+            continue
+        if not candidate.is_file() or _is_link(candidate):
             rejected.append(rel)
             continue
         parent = Path(os.path.realpath(candidate)).parent
-        try:
-            _remove_file(candidate)
-        except OSError:
+        if not _remove_file_retry(candidate):
             failed.append(rel)
             continue
         deleted += 1
@@ -181,10 +201,9 @@ def clear_upload_scope(
         root_path = Path(root)
         for name in names:
             target = root_path / name
-            try:
-                _remove_file(target)
+            if _remove_file_retry(target):
                 deleted += 1
-            except OSError:
+            else:
                 failed.append(str(target))
         for name in dirs:
             target = root_path / name

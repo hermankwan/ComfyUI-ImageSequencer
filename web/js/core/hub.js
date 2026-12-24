@@ -2,7 +2,7 @@
 // web/js/core/hub.js
 // Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
 // @layer core
-// @version v1.0.3.20261221.1 | @date 2026-12-21 | Never delete the live snapshot; heal after file loss
+// @version v1.0.5.20261222.4 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -25,6 +25,7 @@ import {
   isImageSeqNode,
   canonicalNodeUid,
   nodeRole,
+  isUnsavedPlaceholderPath,
   normalizeBoundPath,
   peekGraphSession,
   readNodeUid,
@@ -61,6 +62,7 @@ import {
   normalizeWorkflowName as normalizeSnapshotWorkflowName,
   parseLegacySectionKey,
   readCheckpointEntry,
+  sectionHasSnapshotContent,
   uploadCleanupFailureDetail,
 } from "./snapshot.js";
 import {
@@ -74,6 +76,14 @@ import {
   registerComfyFetchApi,
 } from "./api.js";
 import { pruneLegacyGraphExtra, purgeLegacyStorage } from "./legacy.js";
+import {
+  ParamEditScheduler,
+  applyMemberParams,
+  collectMemberParams,
+  memberParamKeys,
+  normalizeMemberParams,
+  resolveMemberParams,
+} from "./member_params.js";
 import {
   canWriteSnapshotSection,
   computeMembers,
@@ -716,7 +726,7 @@ export function inspectSavedWorkflowInfo(node = null) {
   const rawPath = String(
     pathCandidates.find((c) => {
       const text = String(c || "").trim();
-      return text && /[\\/]/.test(text) && !/^unsaved\s+workflow$/i.test(text);
+      return text && /[\\/]/.test(text) && !isUnsavedPlaceholderPath(text);
     }) || "",
   ).trim();
   const titleCandidates = [
@@ -899,6 +909,7 @@ function registerGraphWithForkCheck(graph, boundPath) {
 const _watchedGraphs = new Set();
 let _pathWatchTimer = null;
 function watchWorkflowPath(graph) {
+  startOrphanWatch();
   if (!graph || typeof setInterval !== "function") return;
   for (const entry of _watchedGraphs) {
     if (entry.ref?.deref() === graph) return;
@@ -931,6 +942,82 @@ function watchWorkflowPath(graph) {
   _pathWatchTimer?.unref?.();
 }
 
+
+
+// --- Orphan Snapshot Cleanup ---
+// No public host close hook exists; the host itself prompts on unsaved close,
+// and removal from the workflow list is the discard signal. Page unload
+// (F5/crash) never deletes: restored workflows reappear in the list.
+const _trackedWorkflows = new Map();
+let _orphanWatchTimer = null;
+let _orphanStartupDone = false;
+let _orphanStablePolls = 0;
+let _orphanPollsSinceSweep = 0;
+let _orphanLastOpenKey = "";
+function collectOpenWorkflows() {
+  const comfyApp = typeof window !== "undefined" && window.app ? window.app : app;
+  const wm = comfyApp?.extensionManager?.workflow || comfyApp?.workflowManager || null;
+  if (!Array.isArray(wm?.workflows)) return null;
+  const open = new Map();
+  for (const wf of wm.workflows) {
+    const graph = wf?.graph;
+    if (!graph) continue;
+    const uid = readWorkflowUid(graph);
+    if (!uid) continue;
+    const queuer = findActiveQueuerNode({ graph });
+    const info = inspectSavedWorkflowInfo({ graph });
+    open.set(uid, {
+      workflow_uid: uid,
+      queuer_id: queuer ? readNodeUid(queuer, "queuer") : "",
+      is_saved: Boolean(info.is_saved || (wf?.isPersisted && normalizeBoundPath(wf?.path || ""))),
+    });
+  }
+  return open;
+}
+export function diffClosedUnsavedWorkflows(tracked, open) {
+  const closed = [];
+  for (const [uid, entry] of tracked || []) {
+    if (!open?.has(uid) && !entry.is_saved && entry.queuer_id) closed.push(entry);
+  }
+  return closed;
+}
+function startOrphanWatch() {
+  if (_orphanWatchTimer || typeof setInterval !== "function") return;
+  _orphanWatchTimer = setInterval(async () => {
+    if (_pageUnloadingFlag) return;
+    const open = collectOpenWorkflows();
+    if (!open) return;
+    for (const [uid, entry] of open) {
+      const prev = _trackedWorkflows.get(uid);
+      _trackedWorkflows.set(uid, { ...entry, is_saved: Boolean(entry.is_saved || prev?.is_saved), queuer_id: entry.queuer_id || prev?.queuer_id || "" });
+    }
+    const openKey = [...open.keys()].sort().join(",");
+    _orphanStablePolls = openKey === _orphanLastOpenKey ? _orphanStablePolls + 1 : 0;
+    _orphanLastOpenKey = openKey;
+    _orphanPollsSinceSweep += 1;
+    if (_orphanStablePolls >= 5 && (!_orphanStartupDone || _orphanPollsSinceSweep >= 70)) {
+      _orphanStartupDone = true;
+      _orphanPollsSinceSweep = 0;
+      // Startup sweep, repeated past the backend grace window so a quick
+      // restart cannot strand an orphan: never-saved snapshots whose
+      // workflow is not open or restorable (restored tabs are listed).
+      postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+        action: "cleanup_orphans",
+        open_workflow_uids: [...open.keys()],
+      }).catch(() => {});
+    }
+    for (const entry of diffClosedUnsavedWorkflows(_trackedWorkflows, open)) {
+      _trackedWorkflows.delete(entry.workflow_uid);
+      await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+        action: "discard_workflow",
+        workflow_uid: entry.workflow_uid,
+        queuer_id: entry.queuer_id,
+        reason: "discard_unsaved_workflow",
+      }).catch(() => null);
+    }
+  }, 1000);
+  _orphanWatchTimer?.unref?.();
+}
 
 // --- Bound-Path Snapshot Adoption ---
 
@@ -1484,6 +1571,7 @@ function identityMeta(id) {
     name_code: id.name_code || id.checksum || "",
     file_path: id.file_path || "",
     bound_path: id.workflow_path || "",
+    is_saved: Boolean(id.is_saved || id.workflow_path),
     writer_id: _snapshotWriterId,
   };
 }
@@ -1638,7 +1726,7 @@ function buildV2Checkpoint(snapshot, queuerNode) {
     completed: Number(snapshot.completed ?? snapshot.completed_count) || 0,
     snapshot_step: Number(snapshot.snapshot_step) || 0,
     total: Number(snapshot.total) || 0,
-    slot_counts: Array.isArray(snapshot.slot_counts) ? [...snapshot.slot_counts] : [0, 0, 0],
+    slot_counts: Array.isArray(snapshot.slot_counts) ? [...snapshot.slot_counts] : [0, 0, 0, 0, 0],
     members,
     source_labels: snapshot.source_labels || {},
     loader: loaderMap,
@@ -1807,6 +1895,26 @@ export async function saveCheckpointSnapshot(snapshot, queuerNode = null) {
   if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return null;
   const checkpoint = buildV2Checkpoint(snapshot, queuerNode);
   if (!checkpoint) return null;
+  // Freeze each member's current parameters with the checkpoint; later live
+  // edits write the live section only and never touch this copy.
+  const freezeParams = (entry, memberNode, section) => {
+    if (!entry || typeof entry !== "object" || !memberNode) return;
+    const collected = collectMemberParams(memberNode, section);
+    if (Object.keys(collected).length) entry.params = collected;
+  };
+  freezeParams(checkpoint.queuer, queuerNode, HUB_SECTIONS.QUEUER);
+  const freezeMembers = computeMembers(queuerNode.graph, queuerNode);
+  const freezeGroups = [
+    [HUB_SECTIONS.LOADER, freezeMembers.loaderNodes, checkpoint.loader],
+    [HUB_SECTIONS.VIEWER, freezeMembers.viewerNodes, checkpoint.viewers],
+    [HUB_SECTIONS.SAVER, freezeMembers.saverNodes, checkpoint.savers],
+    [HUB_SECTIONS.TIMER, freezeMembers.timerNodes, checkpoint.timers],
+  ];
+  for (const [section, nodes, bucket] of freezeGroups) {
+    for (const memberNode of nodes) {
+      freezeParams(bucket?.[readNodeUid(memberNode, section)], memberNode, section);
+    }
+  }
   const context = captureIdentityContext(queuerNode.graph, queuerNode);
   const persisted = await requestCheckpointStore("save", checkpoint, {
     ...identityMeta(id),
@@ -1865,6 +1973,12 @@ export async function deleteWorkflowSnapshotFile(queuerNode = null, { force = fa
   await waitForSnapshotIdentity(queuerNode);
   const id = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
   if (!id.workflow_uid || !id.queuer_id || identityPending(queuerNode) || identityWriteBlocked(queuerNode.graph)) return false;
+  // Reset returns parameter authority to the widgets; pending param writes
+  // must not resurrect the deleted snapshot.
+  for (const graphNode of queuerNode.graph?._nodes || []) {
+    const role = nodeRole(graphNode);
+    if (role) forgetMemberParams(graphNode, role);
+  }
   return _snapshotWriteQueue.enqueue(async () => {
     const result = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
       action: "delete_file",
@@ -2042,6 +2156,167 @@ export async function syncViewerCacheRefs({ workflowUid = "", viewerUid = "", re
   });
 }
 
+// --- Member Parameters (#8) ---
+// Member params are snapshot-authoritative: a user edit debounce-writes the
+// live section, reopen applies the live section, and the flag applies the
+// frozen checkpoint copy. General nodes never write or read params.
+
+const _paramEditScheduler = new ParamEditScheduler();
+const _lastSectionStates = new Map();
+
+function memberParamsKey(node, section, uid) {
+  const wf = resolveWorkflowIdentity(node, { createIfMissing: false }).workflow_uid || "";
+  return `${wf}:${section}:${uid}`;
+}
+
+function rememberSectionState(node, section, uid, state) {
+  if (!uid || !state || typeof state !== "object") return;
+  _lastSectionStates.set(memberParamsKey(node, section, uid), state);
+}
+
+function isParamsMember(node, section) {
+  if (!node || nodeRole(node) !== section) return false;
+  return section === HUB_SECTIONS.QUEUER ? isQueuerNodeInstance(node) : isMemberNode(node);
+}
+
+function afterMemberParamsApplied(node, section, applied) {
+  if (!applied.length) return;
+  try {
+    node._iseqOnMemberParamsApplied?.(section, applied);
+  } catch (_) {}
+}
+
+// Live section params win over the widget on reopen; keys the snapshot does
+// not carry yet seed from the widget and are written back once. A node whose
+// checkpoint params were just applied keeps the frozen values until the user
+// edits a parameter again.
+function applyLiveMemberParams(node, section, state) {
+  if (!state || typeof state !== "object" || !isParamsMember(node, section)) return;
+  if (node._iseqParamsCheckpointId) return;
+  const uid = readNodeUid(node, section);
+  const widgetParams = collectMemberParams(node, section);
+  const { params, missingKeys } = resolveMemberParams(section, {
+    live: state.params,
+    widget: widgetParams,
+  });
+  node._iseqParamsSynced = true;
+  afterMemberParamsApplied(node, section, applyMemberParams(node, section, params));
+  if (missingKeys.length && uid && (sectionHasSnapshotContent(section, state) || Object.keys(normalizeMemberParams(section, state.params)).length)) {
+    const key = memberParamsKey(node, section, uid);
+    _paramEditScheduler.schedule(`seed:${key}`, () => {
+      if (!isParamsMember(node, section) || node._iseqParamsCheckpointId) return;
+      const latest = _lastSectionStates.get(key) || state;
+      const merged = {
+        ...normalizeMemberParams(section, latest.params),
+        ...collectMemberParams(node, section),
+      };
+      const queuer = section === HUB_SECTIONS.QUEUER ? node : findActiveQueuerNode(node);
+      if (queuer) {
+        void writeSnapshotSectionState(queuer, section, uid, { ...latest, params: merged }, node);
+      }
+    });
+  }
+}
+
+// Frozen checkpoint params for one node entry; used by the flag load and by
+// fallbacks that restore from the checkpoint because no live section exists.
+export function applyCheckpointMemberParamsToNode(node, section, entry, checkpointId = "") {
+  if (!node || !entry || typeof entry !== "object" || nodeRole(node) !== section) return [];
+  const { params } = resolveMemberParams(section, {
+    checkpoint: entry.params,
+    widget: collectMemberParams(node, section),
+  });
+  node._iseqParamsSynced = true;
+  node._iseqParamsCheckpointId = String(checkpointId || entry.checkpoint_id || "checkpoint");
+  const applied = applyMemberParams(node, section, params);
+  afterMemberParamsApplied(node, section, applied);
+  return applied;
+}
+
+// The flag load applies every member's frozen params before members restore
+// their progress, so the whole resumed batch keeps the frozen settings.
+export function applyCheckpointMemberParams(queuerNode, ckpt) {
+  if (!queuerNode?.graph || !ckpt || typeof ckpt !== "object") return;
+  const checkpointId = String(ckpt.checkpoint_id || "");
+  applyCheckpointMemberParamsToNode(queuerNode, HUB_SECTIONS.QUEUER, ckpt.queuer, checkpointId);
+  const members = computeMembers(queuerNode.graph, queuerNode);
+  const groups = [
+    [HUB_SECTIONS.LOADER, members.loaderNodes],
+    [HUB_SECTIONS.VIEWER, members.viewerNodes],
+    [HUB_SECTIONS.SAVER, members.saverNodes],
+    [HUB_SECTIONS.TIMER, members.timerNodes],
+  ];
+  for (const [section, nodes] of groups) {
+    for (const memberNode of nodes) {
+      const uid = readNodeUid(memberNode, section);
+      const entry = extractNodeSectionFromCheckpoint(ckpt, section, memberNode.id, uid);
+      if (entry) applyCheckpointMemberParamsToNode(memberNode, section, entry, checkpointId);
+    }
+  }
+}
+
+// A user parameter edit writes the live section only; a frozen checkpoint
+// keeps its copy until the next checkpoint save. Running edits behave the
+// same, so a resumed batch never sees half-edited settings.
+export function notifyMemberParamEdit(node, section) {
+  if (!node || node._iseqApplyingMemberParams || !isParamsMember(node, section)) return;
+  // Widget callbacks also fire while the host configures a loaded workflow;
+  // those values come from the workflow file, not a user edit, and must not
+  // clear a frozen checkpoint or schedule a live-section write.
+  if (app?.configuringGraph || node.graph?._iseqLoadingWorkflow || node.graph?._iseqSwitchingWorkflow) return;
+  node._iseqParamsSynced = true;
+  node._iseqParamsCheckpointId = "";
+  const uid = readNodeUid(node, section);
+  if (!uid) return;
+  const key = memberParamsKey(node, section, uid);
+  _paramEditScheduler.schedule(`edit:${key}`, async () => {
+    if (!isParamsMember(node, section)) return;
+    const queuer = section === HUB_SECTIONS.QUEUER ? node : findActiveQueuerNode(node);
+    if (!queuer) return;
+    let latest = _lastSectionStates.get(key);
+    if (!latest) latest = await readSnapshotSectionState(node, section, uid).catch(() => null);
+    if (!isParamsMember(node, section)) return;
+    const base = latest && typeof latest === "object" ? latest : {};
+    await writeSnapshotSectionState(
+      queuer, section, uid,
+      { ...base, params: collectMemberParams(node, section) },
+      node,
+    );
+  });
+}
+
+// Wraps each parameter widget callback once, chaining the node's own handler.
+export function attachMemberParamWatchers(node, section) {
+  if (!node || !Array.isArray(node.widgets)) return;
+  for (const name of memberParamKeys(section)) {
+    const widget = node.widgets.find((w) => w && w.name === name);
+    if (!widget || widget._iseqParamWatched) continue;
+    widget._iseqParamWatched = true;
+    const origCallback = widget.callback;
+    widget.callback = function () {
+      const result = origCallback ? origCallback.apply(this, arguments) : undefined;
+      notifyMemberParamEdit(node, section);
+      return result;
+    };
+  }
+}
+
+// Reset and section clears return authority to the widget values: pending
+// param writes are cancelled and the next section write re-seeds from them.
+export function forgetMemberParams(node, section) {
+  if (!node) return;
+  node._iseqParamsSynced = false;
+  node._iseqParamsCheckpointId = "";
+  const uid = readNodeUid(node, section);
+  if (uid) {
+    const key = memberParamsKey(node, section, uid);
+    _paramEditScheduler.cancel(`edit:${key}`);
+    _paramEditScheduler.cancel(`seed:${key}`);
+    _lastSectionStates.delete(key);
+  }
+}
+
+
 export async function readSnapshotSectionState(node, section, nodeKey = "", _opts = {}) {
   if (!section || !node?.graph) return null;
   await waitForSnapshotIdentity(node);
@@ -2060,7 +2335,12 @@ export async function readSnapshotSectionState(node, section, nodeKey = "", _opt
   if (!doc) return null;
   rememberSnapshotVersion(id, doc.version ?? 0);
   const state = doc.sections?.[sec]?.[uid];
-  return state && typeof state === "object" ? { ...state, node_uid: uid } : null;
+  if (state && typeof state === "object") {
+    rememberSectionState(node, sec, uid, state);
+    applyLiveMemberParams(node, sec, state);
+    return { ...state, node_uid: uid };
+  }
+  return null;
 }
 
 function snapshotWriteAllowed(activeQueuer, section, targetNode) {
@@ -2093,10 +2373,34 @@ export async function writeSnapshotSectionState(
   // The target node's current UID wins over a pre-adoption key.
   const uid = readNodeUid(effectiveTarget, sec) || normalizeSectionStateKey(sec, nodeKey);
   if (!uid) return false;
-  // Empty state is a legal write; clearing must reach disk.
+  // Empty state is a legal write; clearing must reach disk. Explicit empty
+  // params clear the stored member params with the section.
+  let payload = statePayload;
+  // Omitted confirmation/tab fields keep their stored values; an explicit
+  // null in the payload is the only way a progress write clears them.
+  if (Object.keys(payload).length > 0) {
+    const last = _lastSectionStates.get(memberParamsKey(effectiveTarget, sec, uid));
+    if (last && typeof last === "object") {
+      for (const field of ["checkpoint_confirm", "active_tab"]) {
+        if (payload[field] === undefined && last[field]) {
+          payload = { ...payload, [field]: last[field] };
+        }
+      }
+    }
+  }
+  if (
+    Object.keys(payload).length > 0 &&
+    payload.params === undefined &&
+    effectiveTarget._iseqParamsSynced &&
+    isParamsMember(effectiveTarget, sec)
+  ) {
+    const collected = collectMemberParams(effectiveTarget, sec);
+    if (Object.keys(collected).length) payload = { ...payload, params: collected };
+  }
   const state = Object.keys(statePayload).length === 0
-    ? { ...emptySection(sec), node_uid: uid }
-    : normalizeSectionPayload(sec, statePayload, effectiveTarget, uid);
+    ? { ...emptySection(sec), params: {}, node_uid: uid }
+    : normalizeSectionPayload(sec, payload, effectiveTarget, uid);
+  rememberSectionState(effectiveTarget, sec, uid, state);
   const context = captureIdentityContext(activeQueuer.graph, activeQueuer);
   return _snapshotWriteQueue.enqueue(async () => {
     // The guard is read at execution time so writes queued behind a deletion stay deleted.
@@ -2127,6 +2431,13 @@ export async function writeSnapshotSectionState(
     commitSnapshotPath(activeQueuer, id, result.data?.file_path);
     return true;
   });
+}
+
+// Reconnecting as a member re-applies the snapshot params over any values
+// edited while the node was general; disconnecting keeps the last value.
+export async function syncMemberParams(node, section) {
+  if (!isParamsMember(node, section)) return null;
+  return readSnapshotSectionState(node, section, readNodeUid(node, section));
 }
 
 // --- Per-Section Read/Write Convenience Helpers ---
@@ -2213,7 +2524,10 @@ export async function clearSnapshotSectionState(
         uid = readNodeUid(target, sec) || uid;
       }
     }
-    if (target) return writeSnapshotSectionState(activeQueuer, sec, uid, {}, target);
+    if (target) {
+      forgetMemberParams(target, sec);
+      return writeSnapshotSectionState(activeQueuer, sec, uid, {}, target);
+    }
     return _snapshotWriteQueue.enqueue(async () => {
       if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return true;
       await ensureVersionKnown(id);
@@ -2224,7 +2538,7 @@ export async function clearSnapshotSectionState(
         ...identityMeta(id),
         expected_version: expectedSnapshotVersion(id),
         members: membersPayload(activeQueuer),
-        state: { ...emptySection(sec), node_uid: uid },
+        state: { ...emptySection(sec), params: {}, node_uid: uid },
       });
       _snapshotHealCache.forgetSection(snapshotVersionKey(id), sec, uid);
       return handleWriteResult(id, result, { expectedVersion: expectedSnapshotVersion(id) });
@@ -2389,6 +2703,11 @@ export const checkpointHub = Object.freeze({
   readSaverSection: readSaverSectionState,
   writeSaverSection: writeSaverSectionState,
 
+  attachParamWatchers: attachMemberParamWatchers,
+  notifyParamEdit: notifyMemberParamEdit,
+  applyCheckpointParams: applyCheckpointMemberParams,
+  forgetParams: forgetMemberParams,
+  syncParams: syncMemberParams,
   clearSection: clearSnapshotSectionState,
   clearNodeKeys: clearNodeSnapshotKeys,
   cleanupRemovedNode: cleanupRemovedNodeSnapshot,

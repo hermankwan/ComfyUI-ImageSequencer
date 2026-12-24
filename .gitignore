@@ -46,3 +46,5 @@ config/*.json
 # Local-only (never commit)
 tests/
 eslint.config.mjs
+docs/ARCHITECTURE.md
+docs/imageseq_queuer_snapshot_architecture.md

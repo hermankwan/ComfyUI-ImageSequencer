@@ -2,7 +2,7 @@
 // web/js/core/identity.js
 // Pure identity layer: workflow/node UIDs, runtime sessions, fork detection, async context checks.
 // @layer core
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Save As path tracking and destructive settlement decision
+// @version v1.0.5.20261222.1 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
 
 // --- Constants ---
 
@@ -101,6 +101,13 @@ export function canonicalNodeUid(raw, role = "") {
   return sanitizeUidSegment(text, "");
 }
 
+// Host placeholder for a never-saved workflow, e.g. workflows/Unsaved Workflow.json.
+export function isUnsavedPlaceholderPath(raw) {
+  const base = String(raw || "").trim().replace(/\\/g, "/").replace(/\/+$/g, "")
+    .split("/").pop().trim().replace(/^\*+|\*+$/g, "").trim().replace(/\.json$/i, "").trim();
+  return /^unsaved workflow(?: \(\d+\))?$/i.test(base);
+}
+
 export function normalizeBoundPath(raw) {
   let text = String(raw || "")
     .trim()
@@ -110,6 +117,7 @@ export function normalizeBoundPath(raw) {
   const marker = "/user/default/workflows/";
   const idx = text.toLowerCase().indexOf(marker);
   if (idx >= 0) text = `workflows/${text.slice(idx + marker.length)}`;
+  if (isUnsavedPlaceholderPath(text)) return "";
   return text;
 }
 

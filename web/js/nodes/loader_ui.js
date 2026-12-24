@@ -2,7 +2,7 @@
 // web/js/nodes/loader_ui.js
 // Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
 // @layer ui
-// @version v1.0.3.20261220.1 | @date 2026-12-20 | flowing hint paragraphs, Herman casing and 10px
+// @version v1.0.5.20261223.2 | @date 2026-12-23 | warning box natural height, button never squeezed
 
 import {
   createNodeUIDOMBox,
@@ -10,11 +10,11 @@ import {
   LOADER_DROPZONE_EMPTY_TEXT,
   LOADER_QUEUER_INITIAL_HEIGHT,
 } from "../core/dombox.js";
+import { pinSingleLineWidget } from "./saver_ui.js";
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
-// Taller than Queuer so the three hint paragraphs plus the warning
-// reserve below them fit at initial size without a scrollbar.
-export const LOADER_INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT + 60;
+// Same initial height as Queuer (Herman 2026-12-22 alignment).
+export const LOADER_INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT;
 const INITIAL_NODE_H = LOADER_INITIAL_NODE_H;
 
 // Browse menu labels in click-handler order: files, folder, native, server.
@@ -28,6 +28,7 @@ const DEFAULT_BROWSE_DIR = "";
 const MONO_FONT =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 const RESOLUTION_MISMATCH_TEXT = "Resolution mismatch: use SEQUENCE or resize first.";
+export const LOADER_SUBFOLDER_RELOAD_LABEL = "Include subfolders & reload";
 
 // Status tones are the single color source for the first frame and later renders.
 export const LOADER_STATUS_COLORS = Object.freeze({
@@ -177,6 +178,7 @@ export function setupLoaderUI(nodeType) {
     node._iseqLoaderUiInitialized = true;
     node._iseqLoaderUiDisposed = false;
 
+    pinSingleLineWidget((node.widgets || []).find((w) => w?.name === "directory"));
     const dombox = createNodeUIDOMBox(node, {
       widgetName: "iseq_loader_dombox",
       initialWidth: INITIAL_NODE_W,
@@ -397,9 +399,9 @@ export function setupLoaderUI(nodeType) {
     browseMenu.style.cssText = `
       display: none;
       position: fixed;
-      background: #3a3a3a;
-      border: 1px solid #666;
-      border-radius: 3px;
+      background: #000000;
+      border: 1px solid #444;
+      border-radius: 6px;
       flex-direction: column;
       padding: 3px 0;
       z-index: 9999;
@@ -428,7 +430,7 @@ export function setupLoaderUI(nodeType) {
         white-space: nowrap;
       `;
       const onEnter = () => {
-        btn.style.background = "#4d78a8";
+        btn.style.background = "#2a2a2a";
         btn.style.color = "#ffffff";
       };
       const onLeave = () => {
@@ -531,12 +533,14 @@ export function setupLoaderUI(nodeType) {
     lowerDOMWarnZone.className = "iseq-loader-warn-zone";
     lowerDOMWarnZone.style.cssText = `
       flex: 1 1 auto;
-      min-height: 46px;
+      min-height: 68px;
       width: 100%;
       min-width: 0;
       margin-top: 6px;
       display: flex;
+      flex-direction: column;
       align-items: flex-start;
+      gap: 5px;
       box-sizing: border-box;
     `;
 
@@ -545,12 +549,14 @@ export function setupLoaderUI(nodeType) {
     lowerDOMErrorBox.style.cssText = `
       display: flex;
       visibility: hidden;
-      flex: 1 1 auto;
+      flex: 0 1 auto;
       align-items: flex-start;
       gap: 6px;
       width: 100%;
+      min-height: 22px;
       max-height: 100%;
       overflow-y: auto;
+      scrollbar-width: thin;
       padding: 4px 7px;
       background: rgba(245, 190, 24, 0.08);
       border-left: 2px solid #e0b238;
@@ -593,7 +599,24 @@ export function setupLoaderUI(nodeType) {
       line-height: 1.35;
     `;
 
-    lowerDOMWarnZone.appendChild(lowerDOMErrorBox);
+    const lowerDOMBtnSubfolderReload = document.createElement("button");
+    lowerDOMBtnSubfolderReload.type = "button";
+    lowerDOMBtnSubfolderReload.textContent = LOADER_SUBFOLDER_RELOAD_LABEL;
+    lowerDOMBtnSubfolderReload.className = "iseq-btn iseq-loader-subfolder-reload-btn";
+    lowerDOMBtnSubfolderReload.style.cssText = `
+      display: none;
+      flex: 0 0 auto;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-family: inherit;
+      cursor: pointer;
+      background: #333;
+      border: 1px solid #555;
+      color: #ccc;
+      border-radius: 3px;
+      white-space: nowrap;
+    `;
+    lowerDOMWarnZone.append(lowerDOMErrorBox, lowerDOMBtnSubfolderReload);
     lowerDOM.append(
       lowerDOMHintWrap,
       lowerDOMWarnZone,
@@ -689,6 +712,21 @@ export function setupLoaderUI(nodeType) {
         ? `Add as material root and retry: ${cleanDir}`
         : "";
     };
+    // Shown only when the folder root is empty but subfolders hold images.
+    node.setSubfolderReloadAvailable = function (count = 0) {
+      if (node._iseqLoaderUiDisposed) return;
+      const n = Math.max(0, Math.floor(Number(count) || 0));
+      lowerDOMBtnSubfolderReload.style.display = n > 0 ? "" : "none";
+      lowerDOMBtnSubfolderReload.title = n > 0
+        ? `${n} image(s) in subfolders; turn on include_subfolders and reload this folder`
+        : "";
+    };
+    const onSubfolderReloadClick = (e) => {
+      e.stopPropagation();
+      node.onIncludeSubfoldersReloadClicked?.();
+    };
+    lowerDOMBtnSubfolderReload.addEventListener("click", onSubfolderReloadClick);
+
     const onAddRootClick = (e) => {
       e.stopPropagation();
       node.onAddMaterialRootClicked?.();
@@ -1094,6 +1132,7 @@ export function setupLoaderUI(nodeType) {
       upperDOMBtnRescan.removeEventListener("click", onRescanClick);
       upperDOMBtnClear.removeEventListener("click", onClearClick);
       upperDOMBtnAddRoot.removeEventListener("click", onAddRootClick);
+      lowerDOMBtnSubfolderReload.removeEventListener("click", onSubfolderReloadClick);
       upperDOMFileInput.removeEventListener("change", onFileInputChange);
       upperDOMDirInput.removeEventListener("change", onDirInputChange);
       upperDOMDropZone.removeEventListener("dragover", onDragOver);

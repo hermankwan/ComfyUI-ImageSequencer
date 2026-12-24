@@ -2,7 +2,7 @@
 # routes.py
 # HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
 # @layer backend
-# @version v1.0.3.20261221.1 | @date 2026-12-21 | delete_file refuses name mismatch with live snapshot
+# @version v1.0.5.20261222.3 | @date 2026-12-22 | Unsaved Workflow placeholder never marks ever_saved
 
 from __future__ import annotations
 
@@ -39,6 +39,9 @@ import folder_paths
 from .modules.image_processor import ImageScanner, ImageSorter, ImageValidator
 from .modules.snapshot_store import (
     SnapshotStore,
+    cleanup_orphan_snapshots,
+    is_unsaved_placeholder_path,
+    real_bound_path,
     delete_snapshot_files,
     find_adoption_candidates,
     find_identity_snapshot_file,
@@ -1258,8 +1261,12 @@ def _queuer_checkpoint_sync(payload: dict[str, Any]) -> web.Response:
                 doc["members"] = members
             if wf_name:
                 doc["workflow_name"] = wf_name
-            if bound_path:
-                doc["bound_path"] = bound_path
+            real_bound = real_bound_path(bound_path)
+            if real_bound:
+                doc["bound_path"] = real_bound
+                doc["ever_saved"] = True
+            elif (payload.get("is_saved") or payload.get("ever_saved")) and not is_unsaved_placeholder_path(bound_path):
+                doc["ever_saved"] = True
 
         doc, version, rejected = _SNAPSHOT_STORE.mutate(
             target_file, expected_version, apply,
@@ -1300,8 +1307,40 @@ async def iseq_snapshot_state(request: web.Request) -> web.Response:
 
 def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
     action = str(payload.get("action") or "get").strip().lower()
-    if action not in ("get", "save", "clear", "delete_file", "adopt_lookup"):
+    if action not in ("get", "save", "clear", "delete_file", "adopt_lookup", "cleanup_orphans", "discard_workflow"):
         return _json_error("Unknown action", status=400)
+
+    if action in ("cleanup_orphans", "discard_workflow"):
+        open_uids = payload.get("open_workflow_uids") if isinstance(payload.get("open_workflow_uids"), list) else []
+        if action == "discard_workflow":
+            uid = _sanitize_token(str(payload.get("workflow_uid") or "").strip())
+            qid = _sanitize_token(str(payload.get("queuer_id") or "").strip())
+            if not uid or not qid:
+                return _json_error("Missing workflow identity; nothing was deleted.", status=400)
+            with _SNAPSHOT_STORE.lock:
+                removed = cleanup_orphan_snapshots(_get_snapshots_dir(), [], grace_ms=0, legacy_grace_ms=0, only_workflow_uid=uid, only_queuer_uid=qid)
+            for entry in removed:
+                if entry["viewers"]:
+                    try: cache_store.clear_scopes(None, entry["workflow_uid"], entry["viewers"])
+                    except Exception: pass
+                _root, input_dir = _get_comfy_root_and_input()
+                for loader_uid in entry["loaders"]:
+                    try: upload_store.clear_upload_scope(input_dir, entry["workflow_uid"], loader_uid, "discard_unsaved_workflow")
+                    except Exception: pass
+            return web.json_response({"ok": True, "removed": removed})
+        with _SNAPSHOT_STORE.lock:
+            removed = cleanup_orphan_snapshots(_get_snapshots_dir(), open_uids)
+        for entry in removed:
+            if entry["viewers"]:
+                try: cache_store.clear_scopes(None, entry["workflow_uid"], entry["viewers"])
+                except Exception: pass
+            _root, input_dir = _get_comfy_root_and_input()
+            for loader_uid in entry["loaders"]:
+                try: upload_store.clear_upload_scope(input_dir, entry["workflow_uid"], loader_uid, "orphan_cleanup")
+                except Exception: pass
+        if removed:
+            _LOG.info("iseq orphan snapshot cleanup removed=%s", [r["file_name"] for r in removed])
+        return web.json_response({"ok": True, "removed": removed})
     if action == "adopt_lookup":
         # Adoption lookup only lists candidates; the frontend decision stays pure.
         found = find_adoption_candidates(
@@ -1411,6 +1450,27 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
 
         def apply(doc: dict[str, Any]) -> None:
             if action == "save":
+                # A write that omits params keeps the stored member params;
+                # an explicit params object (even empty) replaces them, so
+                # clearing a section still clears its params.
+                if (
+                    isinstance(state_payload, dict)
+                    and state_payload
+                    and "params" not in state_payload
+                    and normalized is not None
+                    and "params" not in normalized
+                ):
+                    existing = doc["sections"].get(section, {}).get(node_uid)
+                    if isinstance(existing, dict) and isinstance(existing.get("params"), dict) and existing["params"]:
+                        normalized["params"] = existing["params"]
+                # Same preservation for the persisted checkpoint confirmation
+                # and the Saver focused tab: omitted keeps, explicit clears.
+                if isinstance(state_payload, dict) and state_payload and normalized is not None:
+                    existing = doc["sections"].get(section, {}).get(node_uid)
+                    if isinstance(existing, dict):
+                        for field in ("checkpoint_confirm", "active_tab"):
+                            if field not in state_payload and field not in normalized and existing.get(field):
+                                normalized[field] = existing[field]
                 doc["sections"].setdefault(section, {})[node_uid] = normalized
             elif clear_section_flag:
                 doc["sections"][section] = {}
@@ -1422,8 +1482,12 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
                 doc["members"] = members
             if wf_name:
                 doc["workflow_name"] = wf_name
-            if bound_path:
-                doc["bound_path"] = bound_path
+            real_bound = real_bound_path(bound_path)
+            if real_bound:
+                doc["bound_path"] = real_bound
+                doc["ever_saved"] = True
+            elif (payload.get("is_saved") or payload.get("ever_saved")) and not is_unsaved_placeholder_path(bound_path):
+                doc["ever_saved"] = True
 
         doc, version, rejected = _SNAPSHOT_STORE.mutate(
             target_file, expected_version, apply,

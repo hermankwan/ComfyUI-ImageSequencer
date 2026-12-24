@@ -2,7 +2,7 @@
 // web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 // @layer core
-// @version v1.0.3.20261220.1 | @date 2026-12-20 | onRendererChange callback for hot-switch relayout
+// @version v1.0.5.20261222.2 | @date 2026-12-22 | Loader/Queuer/Saver width 370; Queuer height matches Loader
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
 const DEFAULT_SIDE_GAP = 10;
@@ -10,14 +10,15 @@ const DEFAULT_BOTTOM_GAP = 24;
 const VUE_BOTTOM_PAD = 10;
 const VUE_NODES_SETTING_ID = "Comfy.VueNodes.Enabled";
 
-// One initial width for every node, set by the Queuer; the Viewer keeps a
+// Loader, Queuer and Saver share one initial width; the Viewer keeps a
 // wider stage because it displays images, not just controls.
-export const INITIAL_NODE_WIDTH = 360;
+export const INITIAL_NODE_WIDTH = 370;
 export const VIEWER_INITIAL_NODE_WIDTH = 500;
 // The Timer is a compact clock, so it starts narrower than the other nodes.
 export const TIMER_INITIAL_NODE_WIDTH = 280;
-// Loader and Queuer start at one shared height in both renderers.
+// Loader and Queuer start at the same height in both renderers.
 export const LOADER_QUEUER_INITIAL_HEIGHT = 520;
+export const QUEUER_INITIAL_HEIGHT = LOADER_QUEUER_INITIAL_HEIGHT;
 // One empty dropzone line shared by the Loader view and its status engine.
 export const LOADER_DROPZONE_EMPTY_TEXT = "Drag & drop folder / files here";
 
@@ -402,7 +403,7 @@ function wrapMethod(target, methodName, wrapper) {
 export function createNodeUIDOMBox(node, options = {}) {
   const {
     widgetName,
-    initialWidth = 360,
+    initialWidth = INITIAL_NODE_WIDTH,
     initialHeight = 420,
     initialHeightVue = null,
     initialHeightLegacy = null,
@@ -843,7 +844,7 @@ export function createNodeUIDOMBox(node, options = {}) {
       const targetW =
         typeof initialWidth === "number" && initialWidth > 0
           ? initialWidth
-          : Number(node.size?.[0]) || 360;
+          : Number(node.size?.[0]) || INITIAL_NODE_WIDTH;
       const resolvedInitialHeight = resolveInitialHeight();
       const targetH =
         typeof resolvedInitialHeight === "number" && resolvedInitialHeight > 0

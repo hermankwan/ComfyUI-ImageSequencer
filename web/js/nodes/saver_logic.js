@@ -2,7 +2,7 @@
 // web/js/nodes/saver_logic.js
 // State merge, widget sync, field config, and member snapshot restore for ImageSeqSaver.
 // @layer engine+controller
-// @version v1.0.3.20261220.9 | @date 2026-12-20 | Claim step authority; history merge on restore; no phantom backfill
+// @version v1.0.5.20261222.2 | @date 2026-12-22 | Tab restore wins over frozen checkpoint tab
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -20,6 +20,8 @@ import {
   findActiveQueuerNode,
   getWorkflowRestoreMode,
   loadCheckpointSnapshot,
+  applyCheckpointMemberParamsToNode,
+  attachMemberParamWatchers,
   loadNodeCheckpointState,
   markExecutedConsumed,
   promptBelongsToNode,
@@ -27,6 +29,7 @@ import {
   promptClaims,
   unwrapEnvelope,
   readSnapshotSectionState,
+  syncMemberParams,
   resolveWorkflowIdentity,
   scheduleGraphIdentityReconcile,
   restoreSavedWorkflowViewState,
@@ -35,6 +38,7 @@ import {
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { isMemberNode } from "../core/membership.js";
+import { migrateLegacyInterface } from "../core/interface_migration.js";
 import {
   lookupPromptEntryFast,
   promptEntryBelongsToNode,
@@ -43,6 +47,11 @@ import {
 import { apiPost, comfyGetJson, saverExists, saverInfofields, saverOpenFolder } from "../core/api.js";
 import {
   EMBED_TEXT_TOOLTIP,
+  SAVER_TAB_PROPERTY,
+  effectiveSaverCounterNext,
+  lastSavedFilename,
+  normalizeSaverTab,
+  resolveSaverTabRestore,
   setupSaverUI,
 } from "./saver_ui.js";
 
@@ -257,21 +266,6 @@ function formatFileCountOrNA(count, naText = "n/a") {
   return n === 1 ? "1 file" : `${n} files`;
 }
 
-function formatSavedDisplayText(rawStatus, count, naText = "n/a") {
-  const s = String(rawStatus || "").trim();
-  if (!s || /^n\/a$/i.test(s) || /^ready$/i.test(s)) {
-    return formatFileCountOrNA(count, naText);
-  }
-  const stripped = s.replace(/^saved\s*:\s*/i, "").replace(/^saved\s+/i, "").trim();
-  if (!stripped) return formatFileCountOrNA(count, naText);
-
-  const matchSingle = stripped.match(/^(\d+)\s*files?(\(s\))?$/i);
-  if (matchSingle) return formatFileCountOrNA(Number(matchSingle[1]), naText);
-
-  return stripped
-    .replace(/\b1\s*file\(s\)\b/gi, "1 file")
-    .replace(/\b(\d+)\s*file\(s\)\b/gi, (_, num) => formatFileCountOrNA(Number(num), naText));
-}
 
 function inferFileTypeFromName(name, naText = "n/a") {
   const clean = String(name || "").trim();
@@ -487,9 +481,7 @@ export class SaverStateEngine {
       file_size: s.fileSize || naText,
       created: s.created || naText,
       color_mode: s.colorMode || naText,
-      status_text: s.statusText && s.statusText !== naText
-        ? formatSavedDisplayText(s.statusText, s.savedCount ?? 0, naText)
-        : naText,
+      status_text: s.statusText && s.statusText !== naText ? s.statusText : naText,
       saved_count: String(Math.max(0, Math.floor(Number(s.savedCount) || 0))),
       skipped_count: String(Math.max(0, Math.floor(Number(s.skippedCount) || 0))),
       completed_count: String(completedCount),
@@ -525,6 +517,9 @@ export class SaverStateEngine {
     );
     const normalizedState = {
       ...state,
+      // Last derives from the History tail so a restored Status tab shows
+      // the last saved file instead of a dropped transient status string.
+      statusText: lastSavedFilename(history) || naText,
       history,
       historyByIndex: historyByIndexFromList(history),
       totalBatchCount,
@@ -672,6 +667,7 @@ export class SaverStateEngine {
       stateKey: extra.stateKey || s.stateKey || "",
       checkpointId: extra.checkpointId || s.checkpointId || "",
       isCheckpointResume: Boolean(extra.isCheckpointResume ?? s.isCheckpointResume),
+      active_tab: normalizeSaverTab(extra.activeTab || s.activeTab),
       output_dir: dir,
       outputDir: dir,
       source_label: s.sourceLabel || s.sourceFolder || "",
@@ -1213,14 +1209,11 @@ export class SaverStateEngine {
         ? counterNext
         : counterUsed > 0 ? counterUsed + Math.max(1, entries.length) : 0;
     const sourceFolder = this.readText(src, "source_folder") || this.readText(src, "source_label") || base.sourceFolder || "";
-    const statusText = entries.length && entries.every((e) => e.status === "skipped")
-      ? `Skipped ${entries.length} file${entries.length === 1 ? "" : "s"}`
-      : formatSavedDisplayText(this.readText(src, "status_text"), entries.filter((e) => e.status === "saved").length, naText);
+    // Last is derived from the History tail in withItems, not status text.
     return this.withItems({
       ...base,
       naText,
       history,
-      statusText,
       savedCount,
       skippedCount,
       completedCount,
@@ -1419,7 +1412,10 @@ async function readHubSaverSnapshot(node, stateKey = "") {
     const section = await readSnapshotSectionState(node, HUB_SECTIONS.SAVER, resolvedKey);
     if (!section || typeof section !== "object") return null;
     cacheSnapshotWorkflowName(node, section);
-    if (!hasMeaningfulSnapshotData(section)) return { _iseqEmptySection: true };
+    if (!hasMeaningfulSnapshotData(section)) {
+      // A tab-only section still carries the focused tab.
+      return { _iseqEmptySection: true, active_tab: section.active_tab || section.activeTab || "" };
+    }
     return normalizeCandidateSnapshotObject(section);
   } catch (_) {
     return null;
@@ -1466,6 +1462,7 @@ export function registerSaverLogic(nodeType) {
   const origOnConfigure = nodeType.prototype.onConfigure;
   const origGetExtraMenuOptions = nodeType.prototype.getExtraMenuOptions;
   const origOnExecuted = nodeType.prototype.onExecuted;
+  const origOnConnectionsChange = nodeType.prototype.onConnectionsChange;
   const origOnRemoved = nodeType.prototype.onRemoved;
 
 
@@ -1524,11 +1521,10 @@ export function registerSaverLogic(nodeType) {
   };
 
   // An uninitialized internal counter falls back to the seed, never the reverse.
-  const internalCounterNext = (node) => {
-    const next = Math.max(0, Math.floor(Number(node._saverState?.counter) || 0));
-    if (next > 0) return next;
-    return Math.max(0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0));
-  };
+  const internalCounterNext = (node) => effectiveSaverCounterNext(
+    node._saverState?.counter,
+    widgetOf(node, "counter")?.value,
+  );
 
   // Backend rendering reads per-node config from properties and the state_json widget.
   const syncBackendProperties = (node) => {
@@ -1655,6 +1651,50 @@ export function registerSaverLogic(nodeType) {
     try { await navigator.clipboard?.writeText(path); } catch (_) {}
   };
 
+  // Focused tab survives an unsaved reopen: member Savers carry it in the
+  // snapshot section, general Savers in browser storage keyed by workflow
+  // and node identity. Properties remain the saved-workflow copy.
+  const saverTabStorageKey = (node) => {
+    const workflowUid = resolveWorkflowIdentity(node, { createIfMissing: false }).workflow_uid;
+    const saverUid = readNodeUid(node, "saver");
+    return workflowUid && saverUid ? `iseq_saver_tab_v1:${workflowUid}:${saverUid}` : "";
+  };
+  const readStoredSaverTab = (node) => {
+    try {
+      const key = saverTabStorageKey(node);
+      const raw = key && typeof window !== "undefined"
+        ? window.localStorage?.getItem(key)
+        : "";
+      return raw ? normalizeSaverTab(raw) : "";
+    } catch (_) {
+      return "";
+    }
+  };
+  const writeStoredSaverTab = (node, tab) => {
+    try {
+      const key = saverTabStorageKey(node);
+      if (key && typeof window !== "undefined") {
+        window.localStorage?.setItem(key, normalizeSaverTab(tab));
+      }
+    } catch (_) {}
+  };
+  // liveTab is only ever the live section tab; checkpoint callers pass
+  // nothing, so storage/property decide and the frozen tab is ignored.
+  // The resolved tab is written back to storage so every later restore
+  // path (checkpoint event, section read, reopen) agrees on one value.
+  const applyStoredSaverTab = (node, liveTab = "") => {
+    const next = resolveSaverTabRestore({
+      liveTab,
+      storedTab: readStoredSaverTab(node),
+      propertyTab: node.properties?.[SAVER_TAB_PROPERTY],
+    });
+    node.properties = node.properties || {};
+    node.properties[SAVER_TAB_PROPERTY] = next;
+    writeStoredSaverTab(node, next);
+    node._iseqSaverApplyTab?.(next);
+    return next;
+  };
+
   const persistViewCaches = (node, { immediateRemote = false } = {}) => {
     if (!node || node._iseqSaverDisposed || !node._saverState) return;
     if (!hasMeaningfulSnapshotData(node._saverState)) return;
@@ -1667,6 +1707,7 @@ export function registerSaverLogic(nodeType) {
       stateKey: key,
       checkpointId: node.properties?.checkpointId || node._saverState.checkpointId || "",
       isCheckpointResume: Boolean(node._saverState.isCheckpointResume),
+      activeTab: node.properties?.[SAVER_TAB_PROPERTY],
     });
     if (!isMemberNode(node)) {
       if (node.properties) {
@@ -1695,8 +1736,17 @@ export function registerSaverLogic(nodeType) {
     }
     syncBackendProperties(node);
     const preview = buildPathPreview(values, node._saverState);
+    // Status Counter is the effective next value, matching the preview and
+    // the next save, even when the stored internal next is still 0.
+    const displayState = !widgetLinked(node, "counter") &&
+        values.counter !== node._saverState.counter
+      ? saverEngine.withItems(
+        { ...node._saverState, counter: values.counter },
+        node._iseqSaverFieldCfg,
+      )
+      : node._saverState;
     node.renderSaverUI?.({
-      ...node._saverState,
+      ...displayState,
       history: normalizeHistoryList(node._saverState.history),
       previewPath: preview.path,
       previewTooltip: preview.tooltip,
@@ -1719,6 +1769,7 @@ export function registerSaverLogic(nodeType) {
       stateKey: key,
       checkpointId: node.properties?.checkpointId || node._saverState.checkpointId || "",
       isCheckpointResume: Boolean(node._saverState.isCheckpointResume),
+      activeTab: node.properties?.[SAVER_TAB_PROPERTY],
     });
     node._saverState = saverEngine.withItems(
       { ...node._saverState, stateKey: key, history: snap.history, historyByIndex: snap.historyByIndex },
@@ -1810,7 +1861,7 @@ export function registerSaverLogic(nodeType) {
     return cfg;
   };
 
-  const applySnapshotObject = (node, snapObj, { isCheckpointResume = false } = {}) => {
+  const applySnapshotObject = (node, snapObj, { isCheckpointResume = false, applyTab = true } = {}) => {
     if (!snapObj || typeof snapObj !== "object") return false;
     cacheSnapshotWorkflowName(node, snapObj);
     const fromSnap = saverEngine.fromPersistedSnapshot(
@@ -1843,6 +1894,10 @@ export function registerSaverLogic(nodeType) {
     node._iseqSaverCounterSeed = Math.max(
       0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0),
     );
+    // A checkpoint entry's active_tab froze at checkpoint save (and was
+    // always "image" before getSaverSnapshot carried the tab); the live
+    // section and browser storage own the tab, in either arrival order.
+    applyStoredSaverTab(node, applyTab ? (snapObj.active_tab || snapObj.activeTab || "") : "");
     renderNodeState(node);
     checkHistoryExistence(node);
     return true;
@@ -1855,6 +1910,7 @@ export function registerSaverLogic(nodeType) {
     if (ckpt) cacheSnapshotWorkflowName(node, ckpt);
     const entry = ckptBundle?.entry || null;
     if (!ckpt || !entry) return null;
+    applyCheckpointMemberParamsToNode(node, HUB_SECTIONS.SAVER, entry, ckpt.checkpoint_id);
     return normalizeCandidateSnapshotObject(
       {
         ...entry,
@@ -1878,12 +1934,14 @@ export function registerSaverLogic(nodeType) {
     if (!isMemberNode(node)) {
       node._saverState = saverEngine.initialState(node._iseqSaverFieldCfg);
       syncFromWidgets(node, { preserveIndex: true });
+      applyStoredSaverTab(node);
       renderNodeState(node);
       return false;
     }
     const mode = getWorkflowRestoreMode(node);
     if (mode === HUB_RESTORE_MODES.FRESH) {
       node._saverState = saverEngine.initialState(node._iseqSaverFieldCfg);
+      applyStoredSaverTab(node);
       renderNodeState(node);
       return false;
     }
@@ -1892,6 +1950,7 @@ export function registerSaverLogic(nodeType) {
     if (node._iseqSaverDisposed || (epoch !== 0 && epoch !== node._iseqSaverEpoch)) return false;
     if (hubSnap?._iseqEmptySection) {
       node._saverState = saverEngine.initialState(node._iseqSaverFieldCfg);
+      applyStoredSaverTab(node, hubSnap.active_tab || "");
       renderNodeState(node);
       return false;
     }
@@ -1910,7 +1969,10 @@ export function registerSaverLogic(nodeType) {
       }
       return applied;
     }
+    // No section yet (tab clicked before any save): browser storage and
+    // the property still restore the tab.
     node._saverState = saverEngine.initialState(node._iseqSaverFieldCfg);
+    applyStoredSaverTab(node);
     renderNodeState(node);
     return false;
   };
@@ -1920,7 +1982,7 @@ export function registerSaverLogic(nodeType) {
     // Frozen checkpoint values win over live section state.
     const ckptSnap = await loadCheckpointFallbackSnapshot(node, epoch);
     if (node._iseqSaverDisposed || (epoch !== 0 && epoch !== node._iseqSaverEpoch)) return false;
-    if (ckptSnap && applySnapshotObject(node, ckptSnap, { isCheckpointResume: true })) {
+    if (ckptSnap && applySnapshotObject(node, ckptSnap, { isCheckpointResume: true, applyTab: false })) {
       return true;
     }
     return false;
@@ -2085,9 +2147,21 @@ export function registerSaverLogic(nodeType) {
       stateKey: getSaverStateKey(node, "", { createUidIfMissing: false }),
       checkpointId: node._saverState?.checkpointId || "",
       isCheckpointResume: Boolean(node._saverState?.isCheckpointResume),
+      activeTab: node.properties?.[SAVER_TAB_PROPERTY],
     });
 
     node.onSaverHistoryOpen = () => checkHistoryExistence(node, { immediate: true });
+
+    // Tab changes persist beyond properties: browser storage always, and
+    // the member snapshot section whenever it carries meaningful state.
+    node._iseqSaverTabChanged = (tab) => {
+      if (node._iseqSaverDisposed) return;
+      const next = normalizeSaverTab(tab);
+      writeStoredSaverTab(node, next);
+      if (isMemberNode(node) && hasMeaningfulSnapshotData(node._saverState)) {
+        updateLocalSaverCache(node, { immediateRemote: true });
+      }
+    };
 
     node.onSaverHistorySelect = (entry) => {
       if (node._iseqSaverDisposed || !entry) return;
@@ -2097,6 +2171,8 @@ export function registerSaverLogic(nodeType) {
         node._iseqSaverFieldCfg,
       );
       renderNodeState(node, { activeTab: "image" });
+      // The tab now shown is the tab a reopen restores.
+      node._iseqSaverTabChanged?.("image");
     };
 
     node.onSaverHistoryOpenFolder = (entry) => openHistoryFolder(node, entry);
@@ -2407,6 +2483,9 @@ export function registerSaverLogic(nodeType) {
           );
           if (fromDetail) {
             node._saverState = { ...fromDetail, isCheckpointResume: true };
+            // Frozen checkpoint tab never applies; resolve before the
+            // render below persists the section again.
+            applyStoredSaverTab(node);
             restored = true;
           }
         }
@@ -2710,8 +2789,17 @@ export function registerSaverLogic(nodeType) {
     }
 
     const initEpoch = node._iseqSaverEpoch;
+    node._iseqOnMemberParamsApplied = () => {
+      node._iseqSaverEmbedEditor?.syncFromHost?.();
+      // A restored seed is not a user seed edit; keep the internal next.
+      node._iseqSaverCounterSeed = Math.max(
+        0, Math.floor(Number(widgetOf(node, "counter")?.value) || 0),
+      );
+      syncFromWidgets(node, { preserveIndex: true });
+    };
     renderNodeState(node);
     bindWidgetAutoSync(node);
+    attachMemberParamWatchers(node, HUB_SECTIONS.SAVER);
 
     queueMicrotask(() => {
       if (node._iseqSaverDisposed || initEpoch !== node._iseqSaverEpoch) return;
@@ -2740,8 +2828,9 @@ export function registerSaverLogic(nodeType) {
     }
   };
 
-  nodeType.prototype.onConfigure = function () {
+  nodeType.prototype.onConfigure = function (info) {
     const retCfg = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    migrateLegacyInterface(this, "ImageSeqSaver", info);
     if (this._iseqSaverDisposed) return retCfg;
     ensureNodeInstanceUid(this, "saver", { forceNew: false });
     scheduleGraphIdentityReconcile(this);
@@ -2762,6 +2851,16 @@ export function registerSaverLogic(nodeType) {
       }
     }, 0);
     return retCfg;
+  };
+
+  nodeType.prototype.onConnectionsChange = function () {
+    const ret = origOnConnectionsChange
+      ? origOnConnectionsChange.apply(this, arguments)
+      : undefined;
+    if (!this._iseqSaverDisposed && this._iseqSaverLogicInitialized) {
+      void syncMemberParams(this, HUB_SECTIONS.SAVER);
+    }
+    return ret;
   };
 
   nodeType.prototype.onExecuted = function (message) {
