@@ -2,7 +2,7 @@
 // web/js/core/member_params.js
 // Member node parameters in the snapshot: whitelist, collect, silent apply.
 // @layer core
-// @version v1.0.5.20261221.2 | @date 2026-12-21 | Member params snapshot-authoritative (#8); timer binding fix
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Reconnect keeps manual params; release comment polish
 
 export const MEMBER_PARAM_DEBOUNCE_MS = 400;
 
@@ -21,6 +21,7 @@ export const MEMBER_PARAM_SPECS = Object.freeze({
     file_types: { type: "enum", values: ["all", "png", "jpg", "webp", "bmp", "gif", "tiff"] },
     sort_order: { type: "enum", values: ["natural", "name", "type", "size", "modified_time"] },
     output_method: { type: "enum", values: ["sequence", "image"] },
+    prompt_directory: { type: "string", maxLength: 4096 },
   }),
   saver: Object.freeze({
     counter: { type: "int", min: 0, max: 999999 },
@@ -145,14 +146,25 @@ export function applyMemberParams(node, section, params) {
   return applied;
 }
 
-// Priority per key: checkpoint freeze, then live section, then the widget.
+// A manual general-to-member reconnect keeps the current widget values:
+// they are what the user just set and wired. Restore-time connection
+// events (configure/load/switch) keep snapshot authority instead, so an
+// unsaved reopen still recovers the last member values.
+export function memberParamsAuthority({ wasMember, isMember, configuring = false } = {}) {
+  return wasMember === false && isMember === true && !configuring ? "widget" : "snapshot";
+}
+
+// Priority per key: checkpoint freeze, then live section, then the widget;
+// on a manual reconnect the widget wins over the live section instead.
 // Keys missing everywhere in the snapshot seed from the widget value.
-export function resolveMemberParams(section, { checkpoint = null, live = null, widget = null } = {}) {
+export function resolveMemberParams(section, { checkpoint = null, live = null, widget = null, authority = "snapshot" } = {}) {
   const sec = String(section || "").trim().toLowerCase();
   const fromCheckpoint = normalizeMemberParams(sec, checkpoint);
   const fromLive = normalizeMemberParams(sec, live);
   const fromWidget = normalizeMemberParams(sec, widget);
-  const params = { ...fromWidget, ...fromLive, ...fromCheckpoint };
+  const params = authority === "widget"
+    ? { ...fromLive, ...fromWidget, ...fromCheckpoint }
+    : { ...fromWidget, ...fromLive, ...fromCheckpoint };
   const missingKeys = memberParamKeys(sec).filter(
     (key) => !(key in fromCheckpoint) && !(key in fromLive) && key in fromWidget,
   );

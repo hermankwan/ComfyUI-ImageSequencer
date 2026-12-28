@@ -11,7 +11,7 @@
 
 ### 2.1 输入槽位（Inputs）
 * **必选控制参数（Widgets）：**
-  * **index（`INT`，默认 `1`，范围 `0 ~ 999999`）：** 已完成步数显示：`index = N` 表示第 N 帧已完成，断点续跑从 `N + 1` 继续；尚未运行的空闲序列仍显示 `[0/N]`，Reset 后 `index` 回到 `0`。
+  * **index（`INT`，默认 `0`，范围 `0 ~ 999999`）：** 已完成步数显示：`index = N` 表示第 N 帧已完成，断点续跑从 `N + 1` 继续；尚未运行的空闲序列仍显示 `[0/N]`，Reset 后 `index` 回到 `0`。
   * **delay_sec（`FLOAT`，默认 `0.0`，范围 `0.0 ~ 3600.0`）：** 仅 `Queue all` 帧间冷却暂停；手动与 Hold 运行不等待；计入 Timer 的 TOTAL，不计 COMPUTE。
   * **uniform_max_side（`BOOLEAN`，默认 `false`）：** 是否开启统一最大边尺寸策略；关闭时下方的 `target_max_side` 与 `proportional_only` 会自动置灰禁用。
   * **target_max_side（`INT`，默认 `1024`，范围 `64 ~ 8192`，步进 `8`）：** 目标最大边像素值。
@@ -23,6 +23,7 @@
   * **sequence / image_4（混接，强制连线）：** 第 4 槽位同上。
   * **sequence / image_5（混接，强制连线）：** 第 5 槽位同上。
   * **不支持的槽位类型：** 五个槽位中任一槽位（不只是第 5 槽）连入不支持的类型，都会显示指明该槽位的警告并禁用 `Queue all`，断开或换成支持的类型后恢复。
+  * **prompts（可选输入）：** 来自 Loader `PROMPTS` 输出的提示词序列；提示词数量加入最长槽总数，并与图像槽同样 wrap。
   * **total（可选输入）：** 可选上限。不连线时有效总数自动取最长槽位并显示 `(auto)`；连线且值大于 `0` 时有效总数为 `min(最长槽位, total)` 并显示 `(max)`；连线值为 `0` 表示无上限（不限，由最长槽位决定）。把最长 Loader 的 `TOTAL` 连到这里等效于自动。
 
 ### 2.2 输出槽位（Outputs）
@@ -31,6 +32,7 @@
 * **IMAGE_3（`IMAGE`）：** 第 3 槽位当前解析后的图像张量。
 * **IMAGE_4（`IMAGE`）：** 第 4 槽位当前解析后的图像张量。
 * **IMAGE_5（`IMAGE`）：** 第 5 槽位当前解析后的图像张量。
+* **PROMPT（`STRING`）：** 当前帧的提示词文本（从 `prompts` 序列 wrap 取出）；连到文本编码器。
 * **INDEX（`INT`）：** 当前执行步数（从 1 起）；可接 Saver 的 `index`。Viewer 无需接步数，帧位置内部跟踪。
 * **MAX_TOTAL（`INT`）：** 有效总数：五个槽位中的最长者，并受连线 `total`（大于 `0` 时）的上限截断；连线值为 `0` 或未连线表示无上限。上限截断运行时，它并不等于最长槽位长度。
 
@@ -52,7 +54,7 @@
   * **Rescan：** 从每一个已连接的槽位来源重新校准槽位计数、total 与 index 边界，成员 Loader 与第三方 `IMAGE`/序列输入都包括在内（第三方计数空闲时读不到的，由首个执行帧校正）。它永不载入断点；只有 🚩 按钮才载入。
   * **Reset：** 清除断点与成员 Viewer/Saver/Timer 状态及成员 Viewer 缓存。它永不清 Loader 序列/pending、通用（未连线）节点、其他工作流或 Saver 输出图。
 * **底部状态摘要与提示区：**
-  * 第一行显示各槽位长度，例如 `Slot: s1=54; i2=1; s3=0; s4=0; s5=0 | Total: 54 (max)`——槽位间分号、Total 前 `|`，`total` 未连线显示 `(auto)`、连线显示 `(max)`。每槽前缀按连入类型实时显示：序列 `s`、图像 tensor `i`。
+  * 第一行显示各槽位长度与提示词数，例如 `Slot: s1= 54; i2= 1; s3= 0; s4= 0; s5= 0 | Prompts: 6`——槽位间分号。第二行显示 `Index: N | Total: N (auto)`，`total` 连线时显示 `(max)`，因为 Total 包括提示词数量。每槽前缀按连入类型实时显示：序列 `s`、图像 tensor `i`。
   * 第二行在存在断点时显示 `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear`；在序列变化导致断点不匹配时显示红色警告 `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.`。若任一成员 Loader 只是 Clear 一次（不论槽位大小），则显示琥珀色提示 `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].`，进度保持断点位置；序列已与断点不同时提示 `Sequence pending, changed since checkpoint. Click 🚩 to review.`（仍载入时为 `Sequence changed since checkpoint. Click 🚩 to review.`），图片数量改变或第二次 Clear 则保持红色警告。
 
 ### 2.4 尺寸归一化策略（SizePolicy）细节
@@ -81,3 +83,11 @@
 * **未存盘工作流清理：** 关闭从未存盘的工作流标签（宿主未存盘提示确认后）会删除其快照、Viewer 缓存与 scoped 上传；刷新或崩溃恢复则保留。曾经存盘过的工作流快照永远保留，即使工作流已关闭。宿主没有公开的关闭钩子，关闭检测靠轮询宿主工作流列表；该列表不可用时以启动清理兜底，删除工作流已不再打开的从未存盘快照，其中 ever-saved 标记出现之前写入的旧快照有 30 天宽限期。
 * **Save As 即 fork：** 另存为新工作流会建立新身份、不继承断点，在副本里 Clear/Reset 不会影响原工作流的快照与上传文件。
 * **成员参数进快照：** Queuer 是控制中心，本身不分成员与通用；其 `delay_sec`、`uniform_max_side`、`target_max_side` 与 `proportional_only` 存入其快照 section，并以快照为准（`index` 是进度、`total` 是连线输入，两者都不存）。修改任一参数即写入 live 快照，因此未保存工作流重开时恢复的是你最后改的值，而不是工作流文件里存的 widget 值。保存断点（💾）时冻结一份副本；之后再改只改 live 值，载入断点（🚩）则恢复冻结值。Reset 随快照一并清除所存参数，参数权威回到当前 widget 值。
+
+## 提示词槽（文生图）
+
+把 Loader 的 `PROMPTS` 输出连到 `prompts` 输入。提示词数量加入最长槽总数（信息栏第一行末尾显示 `| Prompts: N`，第二行 Total 包括提示词数量），提示词与图像槽同样 wrap，单个 `PROMPT` 输出把当前提示词文本送给文本编码器。纯文生图（无图像槽）、参考图加提示词序列、图像序列加提示词序列都遵循同一 wrap 规则。没有 seed 或负面提示词输出：seed 由你的 seed 节点提供，固定负面提示词用第三方节点，负面序列可用第二个 Loader 自行接线。断点续跑对提示词批次与图像批次同样有效。`Prompts: N` 是 Loader 所选提示词文件夹顶层全部提示词 JSON 的合并总数；将某一个文件选为编辑器当前文件，并不会把序列缩小到该文件，因此互不相关的项目应放在不同提示词文件夹或子文件夹中，运行时选择要用的项目文件夹。
+
+## 全能批量生图场景
+
+图像槽加 `prompts` 槽覆盖纯文生图（无图像槽）、单/多参考图配单提示词或提示词序列、单/多参考图序列配单提示词或提示词序列——九种组合、同一 wrap 规则、同一断点。总数取图像槽与提示词数量的最长者。

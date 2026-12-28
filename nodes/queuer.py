@@ -2,7 +2,7 @@
 # nodes/queuer.py
 # Multi-slot sequence and image queue controller node for ImageSequencer.
 # @layer backend
-# @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed sequence/image slots and total cap; five mixed slots
+# @version v1.1.0.20261227.1 | @date 2026-12-27 | Prompts before total, PROMPT before INDEX/MAX_TOTAL; release comment polish
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import torch
 
 from ..modules.image_processor import ImageLoader, ImageTransformer, SizePolicy
 from ..modules.path_registry import register_sources
+from ..modules.prompt_sequence import PromptFormatError, decode_prompt_sequence
 from ..utils.helpers import clamp
 
 SLOT_COUNT = 5
@@ -85,6 +86,11 @@ def _classify_slot_payload(slot_num: int, payload: Any) -> tuple[str, Any]:
     if isinstance(payload, list):
         items = _sequence_items(payload, slot_num)
         return ("sequence", items) if items else ("empty", None)
+    if isinstance(payload, dict) and payload.get("kind") == "prompt_sequence":
+        raise ValueError(
+            f"ImageSeq Queuer slot {slot_num}: prompts belong in the "
+            "prompts input, not an image slot."
+        )
     if isinstance(payload, dict) and isinstance(payload.get("items"), list):
         items = _sequence_items(payload["items"], slot_num)
         return ("sequence", items) if items else ("empty", None)
@@ -213,14 +219,14 @@ class ImageSeqQueuer:
 
     CATEGORY = "image/sequencer"
     FUNCTION = "step"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "INT", "INT")
-    RETURN_NAMES = ("IMAGE_1", "IMAGE_2", "IMAGE_3", "IMAGE_4", "IMAGE_5", "INDEX", "MAX_TOTAL")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "INT")
+    RETURN_NAMES = ("IMAGE_1", "IMAGE_2", "IMAGE_3", "IMAGE_4", "IMAGE_5", "PROMPT", "INDEX", "MAX_TOTAL")
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "index": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1}),
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
                 "delay_sec": (
                     "FLOAT",
                     {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1},
@@ -260,6 +266,10 @@ class ImageSeqQueuer:
                     "*",
                     {"forceInput": True, "display_name": "sequence / image_5"},
                 ),
+                "prompts": (
+                    "STRING",
+                    {"forceInput": True, "display_name": "prompts"},
+                ),
                 "total": (
                     "INT",
                     {
@@ -287,6 +297,7 @@ class ImageSeqQueuer:
         sequence_image_4: Any = None,
         sequence_image_5: Any = None,
         total: int | None = None,
+        prompts: Any = None,
         **kwargs: Any,
     ) -> float:
         # Legacy image_N/sequence_N/max_total arrive via kwargs; always rerun.
@@ -294,7 +305,7 @@ class ImageSeqQueuer:
 
     def step(
         self,
-        index: int = 1,
+        index: int = 0,
         delay_sec: float = 0.0,
         uniform_max_side: bool = False,
         target_max_side: int = DEFAULT_TARGET_MAX_SIDE,
@@ -305,6 +316,7 @@ class ImageSeqQueuer:
         sequence_image_4: Any = None,
         sequence_image_5: Any = None,
         total: int | None = None,
+        prompts: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         # delay_sec is a frontend Queue All frame-gap cooldown; the backend never sleeps.
@@ -323,7 +335,20 @@ class ImageSeqQueuer:
             for kind, payload in slots
         ]
 
-        longest_slot = max(slot_counts, default=0)
+        # prompt_sequence is the pre-rename API alias; prompts wins.
+        if prompts is None:
+            prompts = kwargs.get("prompt_sequence")
+        try:
+            prompt_items = decode_prompt_sequence(prompts) or []
+        except PromptFormatError as exc:
+            raise ValueError(f"ImageSeq Queuer prompt slot: {exc}") from exc
+        if prompts is not None and str(prompts).strip() and decode_prompt_sequence(prompts) is None:
+            raise ValueError(
+                "ImageSeq Queuer prompt slot: unsupported input. "
+                "Connect a Loader PROMPTS output."
+            )
+        prompt_count = len(prompt_items)
+        longest_slot = max([*slot_counts, prompt_count], default=0)
         effective_total, total_source, truncated = _effective_total(longest_slot, cap)
         if total_source == "sequence" and not any(kind == "sequence" for kind, _ in slots):
             total_source = "image_batch" if longest_slot > 1 else "image_single"
@@ -356,6 +381,11 @@ class ImageSeqQueuer:
             slot_infos.append(s_info)
 
         primary_path = next((p for p in out_paths if p), "")
+        prompt_entry = (
+            prompt_items[_wrap_zero_based(safe_idx, prompt_count)]
+            if prompt_count
+            else {"name": "", "prompt": ""}
+        )
 
         return {
             "ui": {
@@ -367,6 +397,9 @@ class ImageSeqQueuer:
                 # Legacy ui key kept one transition for older frontends.
                 "max_total": [cap],
                 "slot_counts": [slot_counts],
+                "prompt_count": [prompt_count],
+                "prompt_name": [prompt_entry["name"]],
+                "prompt_text": [prompt_entry["prompt"]],
                 "slot_indices": [[info["index"] for info in slot_infos]],
                 "delay_sec": [float(delay_sec or 0.0)],
                 "delay_applied": [False],
@@ -386,6 +419,7 @@ class ImageSeqQueuer:
                 out_imgs[2],
                 out_imgs[3],
                 out_imgs[4],
+                prompt_entry["prompt"],
                 safe_idx,
                 effective_total,
             ),

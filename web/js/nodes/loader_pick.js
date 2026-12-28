@@ -2,7 +2,7 @@
 // web/js/nodes/loader_pick.js
 // Pure Native folder pick outcome decision for ImageSeqLoader; no DOM, no HTTP.
 // @layer engine
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Stage 7.3 split Native and Server folder entries
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Picked prompt file carried through; release comment polish
 
 // --- Outcome Decision ---
 
@@ -13,7 +13,9 @@ function fallback(reason) {
 // One decision per pick result: load, cancelled, or fallback to the Server drawer.
 export function decideNativePickOutcome(picked) {
   const dir = String(picked?.path || picked?.dir || "").trim();
-  if (picked?.ok && dir) return { action: "load", dir, reason: "" };
+  // A prompt pick names the JSON file the user chose; carry it so the
+  // editor makes that file current instead of the folder's first file.
+  if (picked?.ok && dir) return { action: "load", dir, file: String(picked?.file || ""), reason: "" };
   const code = String(picked?.code || "");
   if (picked?.cancelled || code.includes("cancelled")) {
     return { action: "cancelled", dir: "", reason: "Native folder selection cancelled." };

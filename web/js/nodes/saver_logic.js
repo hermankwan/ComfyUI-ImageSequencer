@@ -2,7 +2,7 @@
 // web/js/nodes/saver_logic.js
 // State merge, widget sync, field config, and member snapshot restore for ImageSeqSaver.
 // @layer engine+controller
-// @version v1.0.5.20261222.2 | @date 2026-12-22 | Tab restore wins over frozen checkpoint tab
+// @version v1.1.0.20261227.2 | @date 2026-12-27 | Empty source folder preview collapses
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -226,7 +226,8 @@ function buildPathPreview(widgets = {}, state = {}) {
   const sourceName = String(state.sourceName || "").trim();
   const sourceStem = sourceName ? sourceName.replace(/\.[^.]+$/, "") : "filename";
   const sourceExt = sourceName.includes(".") ? sourceName.split(".").pop().toLowerCase() : "";
-  const sourceFolder = sanitizePathSegment(state.sourceLabel || state.sourceFolder || "") || "source_folder";
+  const sourceFolder = sanitizePathSegment(state.sourceLabel || state.sourceFolder || "") ||
+    (state.sourceLabelKnown ? "" : "source_folder");
   const index = Math.max(0, Math.floor(Number(widgets.index ?? state.index) || 0));
   const counter = Math.max(0, Math.floor(Number(widgets.counter ?? state.counter) || 0));
   let suffix = sanitizePathSegment(widgets.suffix || "");
@@ -577,6 +578,7 @@ export class SaverStateEngine {
         sourceName: "",
         sourceFolder: "",
         sourceLabel: "",
+        sourceLabelKnown: false,
         outputRoot: "",
         holdActive: false,
         totalText: naText,
@@ -1502,7 +1504,7 @@ export function registerSaverLogic(nodeType) {
   const widgetLinked = (node, name) => widgetOf(node, name)?.link != null
     || (node?.inputs || []).some((input) => input?.name === name && input.link != null);
 
-  const captureSourceLabel = (node, detail = {}) => {
+  const captureSourceLabel = (node, detail = {}, { clearExplicitEmpty = false } = {}) => {
     const labels = detail.source_labels || detail.sourceLabels || detail.checkpoint?.source_labels || {};
     const label = String(
       detail.source_label || detail.sourceLabel
@@ -1512,10 +1514,24 @@ export function registerSaverLogic(nodeType) {
     if (label && node._saverState) {
       node._saverState.sourceLabel = label;
       node._saverState.sourceFolder = label;
+      node._saverState.sourceLabelKnown = true;
     }
     if (label) {
       node.properties = node.properties || {};
       node.properties[SOURCE_LABEL_PROPERTY] = label;
+    }
+    // Sequence-changed carries the Loader's current label explicitly: an
+    // empty one (prompts root, cleared) must not leave a stale project label.
+    if (!label && clearExplicitEmpty &&
+        (Object.hasOwn(detail, "source_label") || Object.hasOwn(detail, "sourceLabel"))) {
+      const had = Boolean(node._saverState?.sourceLabel || node.properties?.[SOURCE_LABEL_PROPERTY]);
+      if (node._saverState) {
+        node._saverState.sourceLabel = "";
+        node._saverState.sourceFolder = "";
+        node._saverState.sourceLabelKnown = true;
+      }
+      if (node.properties) delete node.properties[SOURCE_LABEL_PROPERTY];
+      return had ? "" : label;
     }
     return label;
   };
@@ -2598,7 +2614,9 @@ export function registerSaverLogic(nodeType) {
         const detail = unwrapEnvelope(e, node);
         if (!detail || node._iseqSaverDisposed) return;
         // Preview label follows the loaded sequence before any run starts.
-        if (captureSourceLabel(node, detail)) {
+        const labelBefore = node._saverState?.sourceLabel || "";
+        captureSourceLabel(node, detail, { clearExplicitEmpty: true });
+        if ((node._saverState?.sourceLabel || "") !== labelBefore) {
           syncBackendProperties(node);
           renderNodeState(node);
         }

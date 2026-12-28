@@ -2,7 +2,7 @@
 # nodes/loader.py
 # Directory/sequence scanner, server browser helper, and batch image/sequence provider node for ImageSequencer.
 # @layer backend
-# @version v1.0.5.20261222.3 | @date 2026-12-22 | output_method parameter first
+# @version v1.1.0.20261227.1 | @date 2026-12-27 | TOTAL output last after PROMPTS; release comment polish
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import torch
 from ..modules.image_processor import ImageLoader, ImageScanner, ImageSorter
 from ..modules.models import FILE_TYPE_MAP, SORT_ORDERS
 from ..modules.path_registry import register_sources
+from ..modules.prompt_sequence import encode_prompt_sequence, scan_prompt_directory
 from ..utils.helpers import normalize_dir
 
 OUTPUT_METHODS = ("sequence", "image")
@@ -100,9 +101,24 @@ def _consumed_output_slots(prompt: Any, unique_id: Any) -> set[int]:
     return consumed
 
 
-# Output slots: SEQUENCE 0, IMAGE 1, TOTAL 2, DIRECTORY 3.
+# Output slots: SEQUENCE 0, IMAGE 1, DIRECTORY 2, PROMPTS 3, TOTAL 4.
 _SEQUENCE_OUTPUT = 0
 _IMAGE_OUTPUT = 1
+_PROMPTS_OUTPUT = 3
+
+
+def _directory_output(image_dir: str, prompt_dir: str, prompt_items: list, image_items: list) -> str:
+    """DIRECTORY names the reference folder, or the prompt folder in pure txt2img.
+
+    With no image items and a prompt sequence loaded, the prompt folder is
+    the source folder for Viewer/Saver. A folder literally named ``prompts``
+    is the shared root, not a project, so it yields no directory value.
+    """
+    if image_items or not prompt_items or not prompt_dir:
+        return image_dir
+    prompt_out = unicodedata.normalize("NFC", prompt_dir.replace("\\", "/")).rstrip("/")
+    leaf = prompt_out.rsplit("/", 1)[-1] if prompt_out else ""
+    return "" if leaf.casefold() == "prompts" else prompt_out
 
 
 def _validate_output_method(method: str, prompt: Any, unique_id: Any) -> None:
@@ -114,6 +130,8 @@ def _validate_output_method(method: str, prompt: Any, unique_id: Any) -> None:
             "IMAGE is only a placeholder in sequence mode. Connect SEQUENCE to the Queuer, "
             "or switch output_method to 'image'."
         )
+    # PROMPTS is always active: it is produced whenever the folder holds
+    # prompt JSON, alongside SEQUENCE or IMAGE, never instead of them.
     if method == "image" and _SEQUENCE_OUTPUT in consumed:
         raise ValueError(
             "ImageSeq Loader output_method is 'image' but its SEQUENCE output is connected; "
@@ -301,18 +319,30 @@ class ImageSeqLoader:
 
     CATEGORY = "image/sequencer"
     FUNCTION = "scan"
-    RETURN_TYPES = ("STRING", "IMAGE", "INT", "STRING")
-    RETURN_NAMES = ("SEQUENCE", "IMAGE", "TOTAL", "DIRECTORY")
+    RETURN_TYPES = ("STRING", "IMAGE", "STRING", "STRING", "INT")
+    RETURN_NAMES = ("SEQUENCE", "IMAGE", "DIRECTORY", "PROMPTS", "TOTAL")
+    OUTPUT_TOOLTIPS = (
+        "Output: File list only; no images are actually loaded.",
+        "Output: Batch tensor; requires matching image dimensions.",
+        "Output: Image folder; in pure txt2img (no images, prompts loaded) the prompt folder instead, empty when that folder is named prompts. Wire to Viewer/Saver directory for %source_folder.",
+        "Output: Prompt sequence from the prompt editor folder (prompts.json / single-prompt JSON); always active when prompts exist. Connect to the Queuer prompts input.",
+        "Output: Image count, or prompt count when no images are loaded.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "output_method": (list(OUTPUT_METHODS), {"default": "sequence"}),
-                "directory": ("STRING", {"default": ""}),
-                "include_subfolders": ("BOOLEAN", {"default": False}),
-                "file_types": (list(FILE_TYPE_MAP.keys()), {"default": "all"}),
-                "sort_order": (list(SORT_ORDERS), {"default": "natural"}),
+                "output_method": (list(OUTPUT_METHODS), {"default": "sequence", "tooltip": "SEQUENCE: file list only. IMAGE: batch tensor. PROMPTS is always active alongside either."}),
+                "directory": ("STRING", {"default": "", "tooltip": "Image folder. Prompt JSON has its own folder, chosen in the prompt editor below."}),
+                "include_subfolders": ("BOOLEAN", {"default": False, "tooltip": "Also load images from subfolders."}),
+                "file_types": (list(FILE_TYPE_MAP.keys()), {"default": "all", "tooltip": "Image file types to load."}),
+                "sort_order": (list(SORT_ORDERS), {"default": "natural", "tooltip": "Order of images in the sequence."}),
+            },
+            "optional": {
+                # Set only from the prompt editor; the frontend hides this
+                # widget so the image directory never shows a prompt folder.
+                "prompt_directory": ("STRING", {"default": "", "tooltip": "Prompt JSON folder, chosen in the prompt editor."}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -325,10 +355,12 @@ class ImageSeqLoader:
         file_types: str,
         sort_order: str,
         output_method: str = "sequence",
+        prompt_directory: str = "",
         prompt: Any = None,
         unique_id: Any = None,
     ) -> str:
         norm_dir = normalize_dir(_normalize_str_path(directory))
+        prompt_dir = normalize_dir(_normalize_str_path(prompt_directory))
         method = output_method if output_method in OUTPUT_METHODS else "sequence"
         sig_parts = [
             norm_dir,
@@ -336,6 +368,7 @@ class ImageSeqLoader:
             str(file_types),
             str(sort_order),
             method,
+            prompt_dir,
         ]
         if norm_dir and os.path.isdir(norm_dir):
             try:
@@ -358,6 +391,16 @@ class ImageSeqLoader:
                         sig_parts.append(str(f_path))
             except OSError:
                 sig_parts.append("stat_err")
+        # Prompt folder signature is independent of the image directory,
+        # so a prompt-only setup still notices JSON edits.
+        if prompt_dir and os.path.isdir(prompt_dir):
+            try:
+                for name in sorted(os.listdir(prompt_dir)):
+                    if name.lower().endswith(".json"):
+                        fst = os.stat(os.path.join(prompt_dir, name))
+                        sig_parts.append(f"prompt:{name}:{fst.st_size}:{fst.st_mtime_ns}")
+            except OSError:
+                sig_parts.append("prompt_stat_err")
         return hashlib.sha256("|".join(sig_parts).encode("utf-8")).hexdigest()
 
     def scan(
@@ -367,6 +410,7 @@ class ImageSeqLoader:
         file_types: str = "all",
         sort_order: str = "natural",
         output_method: str = "sequence",
+        prompt_directory: str = "",
         prompt: Any = None,
         unique_id: Any = None,
     ) -> dict[str, Any]:
@@ -379,20 +423,28 @@ class ImageSeqLoader:
             else ""
         )
 
+        # Prompt folder is fully independent of the image directory: no
+        # fallback either way. An unset prompt folder means no prompts.
+        prompt_dir = normalize_dir(_normalize_str_path(prompt_directory))
+        prompt_items = scan_prompt_directory(prompt_dir) if prompt_dir else []
+        prompts_json = encode_prompt_sequence(prompt_items)
+
         if not normalized_dir or not os.path.isdir(normalized_dir):
             empty_json = json.dumps([])
             empty_img = _empty_image()
             return {
                 "ui": {
                     "sequence": [empty_json],
-                    "total": [0],
+                    "total": [len(prompt_items)],
                     "directory": [norm_dir_str],
                     "include_subfolders": [bool(include_subfolders)],
                     "output_method": [method],
                     "sequence_signature": [""],
                     "resolution_mismatch": [False],
+                    "prompts": [prompts_json],
+                    "prompt_total": [len(prompt_items)],
                 },
-                "result": (empty_json, empty_img, 0, norm_dir_str),
+                "result": (empty_json, empty_img, _directory_output(norm_dir_str, prompt_dir, prompt_items, []), prompts_json, len(prompt_items)),
             }
 
         result = ImageScanner.scan(normalized_dir, file_types, include_subfolders)
@@ -407,6 +459,7 @@ class ImageSeqLoader:
         seq_sig = _build_sequence_signature(items)
         mismatch = bool(result.resolution_mismatch) or _has_resolution_mismatch(items)
 
+        total = len(items) if items else len(prompt_items)
         image_tensor = (
             _load_raw_image_batch(items) if method == "image" else _empty_image()
         )
@@ -414,14 +467,17 @@ class ImageSeqLoader:
         return {
             "ui": {
                 "sequence": [sequence_json],
-                "total": [len(items)],
+                "total": [total],
+                "prompts": [prompts_json],
+                "prompt_total": [len(prompt_items)],
+                "prompt_names": [[e["name"] for e in prompt_items]],
                 "directory": [norm_dir_str],
                 "include_subfolders": [bool(include_subfolders)],
                 "output_method": [method],
                 "sequence_signature": [seq_sig],
                 "resolution_mismatch": [mismatch],
             },
-            "result": (sequence_json, image_tensor, len(items), norm_dir_str),
+            "result": (sequence_json, image_tensor, _directory_output(norm_dir_str, prompt_dir, prompt_items, items), prompts_json, total),
         }
 
 

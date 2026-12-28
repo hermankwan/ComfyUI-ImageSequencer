@@ -2,7 +2,7 @@
 // web/js/core/identity.js
 // Pure identity layer: workflow/node UIDs, runtime sessions, fork detection, async context checks.
 // @layer core
-// @version v1.0.5.20261222.1 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
+// @version v1.1.0.20261227.4 | @date 2026-12-27 | Subgraph graphs share root identity, never fork
 
 // --- Constants ---
 
@@ -10,6 +10,9 @@ export const WORKFLOW_UID_KEY = "iseq_workflow_uid";
 export const BOUND_PATH_KEY = "iseq_bound_workflow_path";
 export const NODE_UID_KEY = "iseq_node_uid";
 export const NODE_OWNER_WORKFLOW_KEY = "iseq_owner_workflow_uid";
+// Bound path is mirrored into node properties: properties always serialize,
+// while graph.extra can be stripped or learned only after the save finished.
+export const NODE_BOUND_PATH_KEY = "iseq_bound_workflow_path";
 export const LEGACY_QUEUER_UID_KEY = "iseq_queuer_uid";
 export const LEGACY_INSTANCE_UID_KEY = "iseq_instance_uid";
 
@@ -113,10 +116,14 @@ export function normalizeBoundPath(raw) {
     .trim()
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")
+    .replace(/^\/+/, "")
     .replace(/\/+$/g, "");
+  const lower = text.toLowerCase();
   const marker = "/user/default/workflows/";
-  const idx = text.toLowerCase().indexOf(marker);
+  const idx = lower.indexOf(marker);
   if (idx >= 0) text = `workflows/${text.slice(idx + marker.length)}`;
+  else if (lower.startsWith("user/default/workflows/")) text = text.slice("user/default/".length);
+  else if (lower.startsWith("default/workflows/")) text = text.slice("default/".length);
   if (isUnsavedPlaceholderPath(text)) return "";
   return text;
 }
@@ -135,6 +142,29 @@ export function nodeRole(node) {
 
 export function isImageSeqNode(node) {
   return Boolean(node && !node._iseqDisposed && nodeRole(node));
+}
+
+// A subgraph is its own LGraph inside the root workflow graph. It must
+// never register as a second workflow: its ImageSeq nodes (e.g. a Saver
+// inside an upscaler subgraph) belong to the root workflow identity.
+// Host builds expose this as isSubgraph / isRootGraph / rootGraph.
+export function isSubgraphGraph(graph) {
+  if (!graph || typeof graph !== "object") return false;
+  if (graph.isSubgraph === true || graph.isRootGraph === false) return true;
+  const root = graph.rootGraph || graph.parentGraph || null;
+  return Boolean(root && root !== graph);
+}
+
+export function rootGraphFor(graph) {
+  let current = graph || null;
+  const seen = new Set();
+  while (current && isSubgraphGraph(current) && !seen.has(current)) {
+    seen.add(current);
+    const root = current.rootGraph || current.parentGraph || null;
+    if (!root || root === current) break;
+    current = root;
+  }
+  return current;
 }
 
 // --- Workflow UID ---
@@ -192,6 +222,58 @@ export function stampNodeOwnerWorkflow(node, workflowUid) {
   node.properties[NODE_OWNER_WORKFLOW_KEY] = workflowUid;
 }
 
+export function readNodeBoundPath(node) {
+  const props = node?.properties && typeof node.properties === "object" ? node.properties : {};
+  return normalizeBoundPath(props[NODE_BOUND_PATH_KEY] || "");
+}
+
+// Returns true when the persisted stamp actually changed.
+export function stampNodeBoundPath(node, boundPath) {
+  if (!node || typeof node !== "object") return false;
+  node.properties =
+    node.properties && typeof node.properties === "object" ? node.properties : {};
+  const next = normalizeBoundPath(boundPath);
+  if (readNodeBoundPath(node) === next && (next || !(NODE_BOUND_PATH_KEY in node.properties))) {
+    return false;
+  }
+  if (next) node.properties[NODE_BOUND_PATH_KEY] = next;
+  else delete node.properties[NODE_BOUND_PATH_KEY];
+  return true;
+}
+
+function imageSeqNodes(graph) {
+  return Array.isArray(graph?._nodes) ? graph._nodes.filter((n) => isImageSeqNode(n)) : [];
+}
+
+// The one owner UID every stamped node agrees on, or "" when they disagree.
+export function unanimousNodeOwnerUid(graph) {
+  const owners = new Set(imageSeqNodes(graph).map(readNodeOwnerWorkflowUid).filter(Boolean));
+  return owners.size === 1 ? [...owners][0] : "";
+}
+
+// Bound path stamped on nodes owned by this workflow; foreign stamps are
+// paste evidence for the source workflow, never this workflow's bound path.
+export function readGraphNodeBoundPath(graph, workflowUid = readWorkflowUid(graph)) {
+  if (!workflowUid) return "";
+  const paths = new Set(
+    imageSeqNodes(graph)
+      .filter((n) => readNodeOwnerWorkflowUid(n) === workflowUid)
+      .map(readNodeBoundPath)
+      .filter(Boolean),
+  );
+  return paths.size === 1 ? [...paths][0] : "";
+}
+
+// Persisted bound claim: graph.extra first, node-property mirror as fallback.
+// Session memory is deliberately excluded; it can belong to another workflow
+// that previously occupied this graph object.
+export function readGraphBoundPath(graph) {
+  return (
+    normalizeBoundPath(graph?.extra?.[BOUND_PATH_KEY] || "") ||
+    readGraphNodeBoundPath(graph)
+  );
+}
+
 export function clearNodeStateProperties(node) {
   if (!node?.properties || typeof node.properties !== "object") return [];
   const removed = [];
@@ -207,11 +289,63 @@ export function clearNodeStateProperties(node) {
 // --- Graph Reconciliation ---
 
 export function reconcileGraphIdentity(graph, options = {}) {
-  const result = { workflowUid: "", assigned: [], renewed: [] };
+  const result = { workflowUid: "", assigned: [], renewed: [], persistChanged: false };
   if (!graph || typeof graph !== "object" || !Array.isArray(graph._nodes)) return result;
   const nodes = graph._nodes.filter((n) => isImageSeqNode(n));
   if (nodes.length === 0) return result;
+  if (isSubgraphGraph(graph)) {
+    // Strip any identity a subgraph definition carried (older saves put a
+    // workflow UID in the subgraph extra); the root graph owns identity.
+    if (graph.extra && typeof graph.extra === "object") {
+      for (const key of [WORKFLOW_UID_KEY, BOUND_PATH_KEY]) {
+        if (key in graph.extra) { delete graph.extra[key]; result.persistChanged = true; }
+      }
+    }
+    const root = rootGraphFor(graph);
+    const rootUid = root && root !== graph ? readWorkflowUid(root) : "";
+    const ownerUid = rootUid || unanimousNodeOwnerUid(graph);
+    result.workflowUid = ownerUid;
+    result.subgraph = true;
+    const boundStamp = root && root !== graph ? readGraphBoundPath(root) : "";
+    const seenSub = new Set();
+    for (const node of nodes) {
+      const role = nodeRole(node);
+      const before = readNodeUid(node, role);
+      if (!before || seenSub.has(before)) {
+        const uid = ensureNodeUid(node, role, { forceNew: Boolean(before), ...options });
+        seenSub.add(uid);
+        (before ? result.renewed : result.assigned).push({ node, role, oldUid: before, newUid: uid });
+      } else {
+        seenSub.add(before);
+      }
+      if (ownerUid && readNodeOwnerWorkflowUid(node) !== ownerUid) {
+        stampNodeOwnerWorkflow(node, ownerUid);
+        result.persistChanged = true;
+      }
+      if (boundStamp && stampNodeBoundPath(node, boundStamp)) result.persistChanged = true;
+    }
+    return result;
+  }
+  // Extra stripped but node stamps survived: restore the saved identity from
+  // properties instead of minting a new one on every open. A bound stamp is
+  // required proof, so pre-mirror pasted nodes still get a fresh identity.
+  if (!readWorkflowUid(graph)) {
+    const owner = unanimousNodeOwnerUid(graph);
+    if (owner && readGraphNodeBoundPath(graph, owner)) {
+      graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
+      graph.extra[WORKFLOW_UID_KEY] = owner;
+      result.persistChanged = true;
+    }
+  }
   result.workflowUid = ensureWorkflowUid(graph, options);
+  // Restore a stripped extra bound path from the node-property mirror.
+  const extraBound = normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || "");
+  const nodeBound = readGraphNodeBoundPath(graph, result.workflowUid);
+  if (!extraBound && nodeBound) {
+    graph.extra[BOUND_PATH_KEY] = nodeBound;
+    result.persistChanged = true;
+  }
+  const boundStamp = extraBound || nodeBound;
   const seen = new Map();
   for (const node of nodes) {
     const role = nodeRole(node);
@@ -235,6 +369,7 @@ export function reconcileGraphIdentity(graph, options = {}) {
       seen.set(uid, node);
       if (!before) result.assigned.push({ node, role, newUid: uid });
     }
+    if (stampNodeBoundPath(node, boundStamp)) result.persistChanged = true;
   }
   return result;
 }
@@ -265,6 +400,8 @@ export function decideSnapshotAdoption({
   currentMemberUids = [],
   candidates = [],
   exactExists = false,
+  savedWorkflowUid = "",
+  savedBoundPath = "",
 } = {}) {
   const path = normalizeBoundPath(boundPath);
   if (!path) return { action: "none", reason: "no_bound_path", candidate: null };
@@ -274,6 +411,16 @@ export function decideSnapshotAdoption({
       sanitizeUidSegment(c.workflow_uid || "", "") && sanitizeUidSegment(c.queuer_uid || "", ""),
   );
   if (pool.length === 0) return { action: "none", reason: "no_candidate", candidate: null };
+  // A file that already carries a complete identity bound to this path keeps
+  // it; adoption must not resurrect an older identity after a fork was saved.
+  const savedUid = sanitizeUidSegment(savedWorkflowUid || "", "");
+  if (savedUid && normalizeBoundPath(savedBoundPath) === path) {
+    const mine = new Set((currentMemberUids || []).filter(Boolean));
+    const related = pool.some(
+      (c) => c.workflow_uid === savedUid || candidateMemberUids(c).some((uid) => mine.has(uid)),
+    );
+    if (!related) return { action: "none", reason: "complete_saved_identity", candidate: null };
+  }
   const exact = pool.find(
     (c) => c.workflow_uid === currentWorkflowUid && c.queuer_uid === currentQueuerUid,
   );
@@ -385,22 +532,53 @@ export class IdentityRegistry {
 
   peekSession(graph) {
     if (!graph || typeof graph !== "object") return null;
-    return this._byGraph.get(graph) || null;
+    graph = rootGraphFor(graph);
+    const session = this._byGraph.get(graph) || null;
+    return session ? this._syncSession(graph, session) : null;
+  }
+
+  _newSession(graph) {
+    return {
+      sessionId: generateUid(this._genOptions),
+      epoch: 0,
+      workflowUid: readWorkflowUid(graph),
+      boundPath: readGraphBoundPath(graph),
+      boundForUid: readWorkflowUid(graph),
+      identityPending: false,
+      seenUnsaved: false,
+      unsavedProof: false,
+      seenSavedPath: "",
+      forked: false,
+      initialWorkflowUid: readWorkflowUid(graph),
+      initialBoundPath: readGraphBoundPath(graph),
+    };
+  }
+
+  // The host reuses graph objects across workflow switches, blank
+  // workflows, and paste targets. An externally changed workflow UID
+  // means a different workflow now occupies this graph, so session flags
+  // from the previous occupant must not leak into it. Our own
+  // fork/adoption updates session.workflowUid first, so it never trips
+  // this reset.
+  _syncSession(graph, session) {
+    const uid = readWorkflowUid(graph);
+    if (!uid || !session.workflowUid || uid === session.workflowUid) return session;
+    const fresh = this._newSession(graph);
+    fresh.epoch = session.epoch + 1;
+    this._byGraph.set(graph, fresh);
+    for (const rec of this._records) {
+      const other = rec.ref ? rec.ref.deref() : rec.graph;
+      if (other === graph) rec.session = fresh;
+    }
+    return fresh;
   }
 
   sessionFor(graph) {
     if (!graph || typeof graph !== "object") return null;
+    graph = rootGraphFor(graph);
     let session = this._byGraph.get(graph);
-    if (session) return session;
-    session = {
-      sessionId: generateUid(this._genOptions),
-      epoch: 0,
-      workflowUid: readWorkflowUid(graph),
-      boundPath: normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || ""),
-      identityPending: false,
-      seenUnsaved: false,
-      seenSavedPath: "",
-    };
+    if (session) return this._syncSession(graph, session);
+    session = this._newSession(graph);
     this._byGraph.set(graph, session);
     const ref = typeof WeakRef === "function" ? new WeakRef(graph) : null;
     this._records.add({ ref, graph: ref ? null : graph, session });
@@ -442,15 +620,21 @@ export class IdentityRegistry {
     this._prune();
     for (const rec of this._records) {
       const other = rec.ref ? rec.ref.deref() : rec.graph;
-      if (!other || other === graph) continue;
-      if (rec.session.workflowUid === workflowUid && readWorkflowUid(other) === workflowUid) {
+      if (!other || other === graph || isSubgraphGraph(other)) continue;
+      // A graph the host cleared or switched away from keeps no nodes; a
+      // stale registry entry like that is not a simultaneous duplicate.
+      if (
+        rec.session.workflowUid === workflowUid &&
+        readWorkflowUid(other) === workflowUid &&
+        imageSeqNodes(other).length > 0
+      ) {
         return rec.session;
       }
     }
     return null;
   }
 
-  _fork(graph, session, boundPath, reason, onFork) {
+  _fork(graph, session, boundPath, reason, onFork, silent = false) {
     const oldUid = readWorkflowUid(graph);
     graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
     const newUid = generateUid(this._genOptions);
@@ -461,60 +645,130 @@ export class IdentityRegistry {
     delete graph.extra.iseq_last_snapshot_path;
     session.workflowUid = newUid;
     session.boundPath = boundPath;
+    session.boundForUid = newUid;
     session.identityPending = false;
+    for (const node of imageSeqNodes(graph)) stampNodeBoundPath(node, boundPath);
     // A forked copy must never re-adopt the identity it was split from.
     session.forked = true;
     session.epoch += 1;
-    const decision = { action: "fork", reason, oldUid, workflowUid: newUid, boundPath, session };
+    const decision = { action: "fork", reason, oldUid, workflowUid: newUid, boundPath, session, silent, persistChanged: true };
     if (typeof onFork === "function") onFork(decision);
     return decision;
   }
 
-  registerGraph(graph, { boundPath = "", snapshotBoundPath = "", pathExists = null, onFork = null } = {}) {
+  // Bind this identity to currentPath in extra and node properties alike.
+  // persistChanged tells the hub to mark the workflow modified, so a bound
+  // path learned after a save is written by the next save instead of being
+  // rediscovered (and warned about) on every open.
+  _bind(graph, session, workflowUid, currentPath, action, reason) {
+    graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
+    let persistChanged = normalizeBoundPath(graph.extra[BOUND_PATH_KEY] || "") !== currentPath;
+    if (currentPath) graph.extra[BOUND_PATH_KEY] = currentPath;
+    else delete graph.extra[BOUND_PATH_KEY];
+    for (const node of imageSeqNodes(graph)) {
+      if (readNodeOwnerWorkflowUid(node) === workflowUid || !readNodeOwnerWorkflowUid(node)) {
+        if (stampNodeBoundPath(node, currentPath)) persistChanged = true;
+      }
+    }
+    session.workflowUid = workflowUid;
+    session.boundPath = currentPath;
+    session.boundForUid = workflowUid;
+    session.identityPending = false;
+    return { action, reason, workflowUid, boundPath: currentPath, session, persistChanged };
+  }
+
+  registerGraph(graph, { boundPath = "", snapshotBoundPath = "", pathExists = null, boundPathIdentityUid = "", onFork = null, unsavedWorkflow = false } = {}) {
+    if (isSubgraphGraph(graph)) {
+      const root = rootGraphFor(graph);
+      if (!root || root === graph) {
+        return { action: "ok", reason: "subgraph_ignored", workflowUid: "", session: null, persistChanged: false };
+      }
+      graph = root;
+    }
     if (!graph || typeof graph !== "object") {
       return { action: "rejected", reason: "no_graph", workflowUid: "", session: null };
     }
-    const workflowUid = ensureWorkflowUid(graph, this._genOptions);
     const session = this.sessionFor(graph);
-    session.workflowUid = workflowUid;
+    const workflowUid = ensureWorkflowUid(graph, this._genOptions);
+    if (!session.workflowUid) {
+      session.workflowUid = workflowUid;
+      session.initialWorkflowUid = session.initialWorkflowUid || workflowUid;
+    }
     const currentPath = normalizeBoundPath(boundPath);
-    // First-save versus Save As is decided by whether this session was ever unsaved.
+    // First-save versus Save As needs proof this session began unsaved; a
+    // saved file whose host path is merely not known yet must not count,
+    // or a true copy would fork silently instead of warning.
+    const beganUnsaved = session.unsavedProof && !session.seenSavedPath;
     if (currentPath) session.seenSavedPath = currentPath;
-    else session.seenUnsaved = true;
+    else {
+      session.seenUnsaved = true;
+      if (unsavedWorkflow) session.unsavedProof = true;
+    }
+    const snapshotBound = normalizeBoundPath(snapshotBoundPath);
+    // Persisted claim first; the snapshot bound is evidence, and session
+    // memory only counts when it was established for this same identity.
+    const bound =
+      readGraphBoundPath(graph) ||
+      (session.boundForUid === workflowUid ? session.boundPath : "") ||
+      snapshotBound;
+    // Nodes pasted into a blank unsaved workflow can carry the source graph
+    // identity in extra; that is a fresh workflow, not a copied file, so it
+    // forks silently before its first save and never inherits a checkpoint.
+    if ((beganUnsaved || unsavedWorkflow) && bound && bound !== currentPath) {
+      return this._fork(graph, session, currentPath, "pasted_into_unsaved", onFork, true);
+    }
     if (this._otherLiveSession(graph, workflowUid)) {
       return this._fork(graph, session, currentPath, "double_open", onFork);
     }
-    const bound =
-      normalizeBoundPath(snapshotBoundPath) ||
-      normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || "") ||
-      session.boundPath;
     if (currentPath && bound && currentPath !== bound) {
+      // Already-forked migration: the snapshot already belongs to this
+      // path, or the file at the stale bound path carries a different
+      // identity, so this workflow is already distinct. Rebind silently
+      // and persist it; only a bound file sharing this identity (a true
+      // copy) forks with a warning.
+      if (snapshotBound && snapshotBound === currentPath) {
+        return this._bind(graph, session, workflowUid, currentPath, "rebind", "snapshot_bound_here");
+      }
+      const boundUid = sanitizeUidSegment(boundPathIdentityUid || "", "");
+      if (boundUid && boundUid !== workflowUid) {
+        return this._bind(graph, session, workflowUid, currentPath, "rebind", "bound_identity_differs");
+      }
       const exists = typeof pathExists === "function" ? pathExists(bound) : pathExists;
       if (exists === true) return this._fork(graph, session, currentPath, "bound_path_exists", onFork);
       if (exists === null || exists === undefined) {
         session.identityPending = true;
         return { action: "pending", reason: "bound_path_unchecked", workflowUid, boundPath: bound, session };
       }
-      graph.extra[BOUND_PATH_KEY] = currentPath;
-      session.boundPath = currentPath;
-      session.identityPending = false;
-      return { action: "rename", reason: "bound_path_gone", workflowUid, boundPath: currentPath, session };
+      return this._bind(graph, session, workflowUid, currentPath, "rename", "bound_path_gone");
     }
     if (currentPath) {
-      graph.extra = graph.extra && typeof graph.extra === "object" ? graph.extra : {};
-      graph.extra[BOUND_PATH_KEY] = currentPath;
-      session.boundPath = currentPath;
+      return this._bind(graph, session, workflowUid, currentPath, "ok", "bound");
     }
     session.identityPending = false;
-    return { action: "ok", reason: "bound", workflowUid, boundPath: session.boundPath, session };
+    return { action: "ok", reason: "bound", workflowUid, boundPath: bound, session, persistChanged: false };
   }
 
   hasOtherLiveWorkflow(graph, workflowUid) {
-    return Boolean(workflowUid && this._otherLiveSession(graph, workflowUid));
+    return Boolean(workflowUid && this._otherLiveSession(rootGraphFor(graph), workflowUid));
+  }
+
+  // Drop records for graphs the host no longer lists as open workflows.
+  // A discarded graph object can stay reachable (and keep its nodes) long
+  // after its tab closed; it must not fork the workflow opened later.
+  retainGraphs(openGraphs) {
+    if (!Array.isArray(openGraphs) || openGraphs.length === 0) return;
+    const open = new Set(openGraphs.filter(Boolean));
+    for (const rec of [...this._records]) {
+      const other = rec.ref ? rec.ref.deref() : rec.graph;
+      if (other && !open.has(other)) {
+        this._records.delete(rec);
+        this._byGraph.delete(other);
+      }
+    }
   }
 
   unregisterGraph(graph) {
-    if (!graph || typeof graph !== "object") return false;
+    if (!graph || typeof graph !== "object" || isSubgraphGraph(graph)) return false;
     this._prune();
     for (const rec of this._records) {
       const other = rec.ref ? rec.ref.deref() : rec.graph;

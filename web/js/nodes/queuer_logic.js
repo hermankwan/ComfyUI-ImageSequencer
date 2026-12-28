@@ -2,11 +2,11 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed sequence/image slots; total rename; unsupported guard; five mixed slots
+// @version v1.1.0.20261227.5 | @date 2026-12-27 | No duplicate Loader write on Clear; release comment polish
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
-import { comfyGetJson, listImages } from "../core/api.js";
+import { comfyGetJson, listImages, listPrompts } from "../core/api.js";
 import {
   HUB_EVENTS,
   HUB_RESTORE_MODES,
@@ -14,11 +14,10 @@ import {
   MODE,
   buildNodeStateKey,
   captureSavedWorkflowViewState,
-  clearCheckpointSnapshot,
   clearLoaderUploadScopeEndpoint,
   clearReloadTransientState,
   clearSavedWorkflowViewState,
-  clearSnapshotSectionState,
+  clearSnapshotSectionsState,
   clearViewerCacheEndpoint,
   deleteWorkflowSnapshotFile,
   dispatchToMembers,
@@ -456,6 +455,7 @@ export class QueueSequenceLogic {
     total,
     slotCounts = [0, 0, 0, 0, 0],
     slotKinds = [],
+    promptCount = 0,
     slotWarning = "",
     maxTotalLimit = 0,
     maxTotalConnected = false,
@@ -475,6 +475,7 @@ export class QueueSequenceLogic {
     blockedDuplicate = false,
     truncated = false,
     restoring = false,
+    resetting = false,
   }) {
     if (blockedDuplicate) {
       return {
@@ -505,8 +506,10 @@ export class QueueSequenceLogic {
         totalCapped: false,
         rescanDisabled: true,
         resetDisabled: true,
+        resetLabel: "Reset",
+        resetting: false,
         slotWarning: "",
-        summaryText: `• ${formatQueuerSlotSummary()}\n• Index: 0`,
+        summaryText: `• ${formatQueuerSlotSummary()}\n• Index: 0 | ${formatQueuerTotalText()}`,
       };
     }
 
@@ -561,7 +564,9 @@ export class QueueSequenceLogic {
 
     const longestForLabel = this.longestSlot(slotCounts);
     const capForLabel = Math.max(0, Math.floor(Number(maxTotalLimit) || 0));
-    const labelParts = restoring
+    const labelParts = resetting
+      ? ["Resetting..."]
+      : restoring
       ? ["Restoring..."]
       : [
       hintTotal <= 0 && (truncated === true ||
@@ -569,10 +574,10 @@ export class QueueSequenceLogic {
         ? `[ ${currentStep} / ${displayTotal} max ]`
         : `[ ${currentStep} / ${displayTotal} ]`,
         ];
-    if (saveJustSaved && !restoring) {
+    if (saveJustSaved && !restoring && !resetting) {
       labelParts.push("Saved");
     }
-    if (filename && !mismatchMessage && !checkpointHint && safeTotal > 0 && currentStep > 0 && !restoring) {
+    if (filename && !mismatchMessage && !checkpointHint && safeTotal > 0 && currentStep > 0 && !restoring && !resetting) {
       labelParts.push(filename);
     }
 
@@ -594,10 +599,9 @@ export class QueueSequenceLogic {
       `• ${formatQueuerSlotSummary({
         slotCounts: counts,
         slotKinds,
-        total: safeTotal,
-        connected: Boolean(maxTotalConnected),
+        promptCount,
       })}`,
-      `• Index: ${safeIdx}${isHeld ? ` (held)` : ""}`,
+      `• Index: ${safeIdx}${isHeld ? ` (held)` : ""} | ${formatQueuerTotalText({ total: safeTotal, connected: Boolean(maxTotalConnected) })}`,
     ].join("\n");
 
     const saveGate = canSaveCheckpoint({
@@ -633,7 +637,7 @@ export class QueueSequenceLogic {
       ckptAction: hasSavedCheckpoint ? "restore" : "save",
       ckptIcon: hasSavedCheckpoint ? "🚩" : "💾",
       ckptTitle,
-      ckptDisabled: restoring
+      ckptDisabled: resetting || restoring
         ? true
         : hasSavedCheckpoint
           ? isRunning || isStopping || isHeld || Boolean(promptInFlight)
@@ -645,12 +649,12 @@ export class QueueSequenceLogic {
       queueBtnLabel: isRunning ? "Stop" : isStopping ? "Stopping..." : "Queue all",
       // An unsupported wired slot warns and blocks Queue all while idle;
       // Stop stays available during a run.
-      queueBtnDisabled: restoring || isStopping || isHeld ||
+      queueBtnDisabled: resetting || restoring || isStopping || isHeld ||
         (!isRunning && (safeTotal <= 0 || Boolean(slotWarning))),
       prevDisabled:
-        restoring || isRunning || isStopping || Boolean(promptInFlight) || safeTotal <= 0 || safeIdx <= 1,
+        resetting || restoring || isRunning || isStopping || Boolean(promptInFlight) || safeTotal <= 0 || safeIdx <= 1,
       nextDisabled:
-        restoring ||
+        resetting || restoring ||
         isRunning ||
         isStopping ||
         Boolean(promptInFlight) ||
@@ -659,9 +663,11 @@ export class QueueSequenceLogic {
         safeIdx >= safeTotal,
       holdLabel,
       holdActive: isHeld,
-      holdDisabled: restoring || holdDisabled,
-      rescanDisabled: restoring || isBusy,
-      resetDisabled: restoring || isStopping || Boolean(promptInFlight),
+      holdDisabled: resetting || restoring || holdDisabled,
+      rescanDisabled: resetting || restoring || isBusy,
+      resetDisabled: resetting || restoring || isStopping || Boolean(promptInFlight),
+      resetLabel: resetting ? "Resetting..." : "Reset",
+      resetting: Boolean(resetting),
       restoring: Boolean(restoring),
       slotWarning: String(slotWarning || ""),
       summaryText,
@@ -1181,12 +1187,13 @@ async function clearQueuerAndDownstreamNodesAndCaches(
   queuerNode,
   keepLoaderSequence,
   checkpointMembers = null,
+  { skipSnapshotWrites = false } = {},
 ) {
   if (!queuerNode || queuerNode._iseqDisposed || queuerNode._iseqRejectedDuplicate) return "";
   const wfId = resolveWorkflowIdentity(queuerNode, { createIfMissing: false });
   const workflowUid = String(wfId?.workflow_uid || "").trim();
   const members = computeMembers(queuerNode.graph, queuerNode);
-  const tasks = [];
+  const clears = [];
 
   const clearMember = (node, section, extraKeys = []) => {
     const key = buildNodeStateKey(node, section);
@@ -1194,7 +1201,7 @@ async function clearQueuerAndDownstreamNodesAndCaches(
     clearSavedWorkflowViewState(node, section);
     resetNodeRuntimeStateAndCacheProperties(node, section);
     for (const k of new Set([key, ...extraKeys].filter(Boolean))) {
-      tasks.push(clearSnapshotSectionState(queuerNode, section, k));
+      clears.push({ section, nodeKey: k });
     }
   };
 
@@ -1214,10 +1221,17 @@ async function clearQueuerAndDownstreamNodesAndCaches(
   ];
   for (const [section, uid] of checkpointUids) {
     if (!uid || members.memberNodeUids.has(uid)) continue;
-    tasks.push(clearSnapshotSectionState(queuerNode, section, uid));
+    clears.push({ section, nodeKey: uid });
   }
 
-  await Promise.allSettled(tasks);
+  // Member runtime/UI state above is already cleared synchronously; the
+  // snapshot batch and Viewer cache deletion now run concurrently. When the
+  // whole snapshot file is about to be deleted, empty-section writes into it
+  // are pure waste and are skipped (queued earlier writes still land first
+  // because delete_file shares the same write queue).
+  const snapshotClear = skipSnapshotWrites
+    ? Promise.resolve(true)
+    : clearSnapshotSectionsState(queuerNode, clears, { clearCheckpoint: true });
 
   // Reset clears member viewer scopes plus checkpoint members since disconnected.
   const viewerUids = [
@@ -1226,10 +1240,13 @@ async function clearQueuerAndDownstreamNodesAndCaches(
       ...((checkpointMembers?.viewers || []).map((uid) => String(uid || "").trim())),
     ].filter(Boolean)),
   ];
-  if (workflowUid && viewerUids.length > 0) {
-    const result = await clearViewerCacheEndpoint({ workflowUid, viewerUids });
+  const cacheClear = workflowUid && viewerUids.length > 0
+    ? clearViewerCacheEndpoint({ workflowUid, viewerUids })
+    : Promise.resolve(null);
+  const [, result] = await Promise.all([snapshotClear, cacheClear]);
+  if (result) {
     if (!result.ok) {
-      const detail = result.error || "Viewer cache clear failed; nothing was deleted.";
+      const detail = result.error || "Viewer cached previews could not be cleared; nothing was deleted.";
       if (app?.extensionManager?.toast?.add) {
         app.extensionManager.toast.add({
           severity: "warn",
@@ -1309,6 +1326,7 @@ export function registerQueuerLogic(nodeType) {
     node._iseqRestorePromise = null;
     node._iseqSavePromise = null;
     node._iseqResetPromise = null;
+    node._iseqResetting = false;
     node._iseqQueuePromise = null;
     node._iseqInterrupted = false;
     node._iseqManualStepped = false;
@@ -1557,6 +1575,7 @@ export function registerQueuerLogic(nodeType) {
           total: node._iseqTotal,
           slotCounts: node._iseqSlotCounts,
           slotKinds: node._iseqSlotKinds,
+          promptCount: node._iseqPromptCount || 0,
           slotWarning: node._iseqSlotWarning,
           maxTotalLimit: node._iseqMaxTotalLimit || 0,
           maxTotalConnected: isTotalConnected(),
@@ -1576,6 +1595,7 @@ export function registerQueuerLogic(nodeType) {
         interrupted: Boolean(node._iseqInterrupted),
         manualStepped: Boolean(node._iseqManualStepped),
         restoring: !node._iseqRestoreSettled,
+        resetting: Boolean(node._iseqResetting),
         }),
       );
       captureTransientAndSavedView();
@@ -1968,8 +1988,25 @@ export function registerQueuerLogic(nodeType) {
         }
       }
       const primaryFiles = slotFiles.find((arr) => arr.length > 0) || [];
+      // Prompt slot count folds into the longest-slot total; slot_counts
+      // stays five-wide for snapshot compatibility.
+      let promptCount = 0;
+      const promptLoaderNode = members.promptLoader?.node || null;
+      if (promptLoaderNode) {
+        promptCount = Math.max(0, Math.floor(Number(promptLoaderNode._iseqPromptTotal) || 0));
+        if (!promptCount) {
+          const dirWidget = (promptLoaderNode.widgets || []).find((w) => w?.name === "prompt_directory");
+          const dir = String(dirWidget?.value || "").trim();
+          if (dir) {
+            const res = await listPrompts(dir);
+            if (res?.ok) promptCount = Math.max(0, Math.floor(Number(res.total) || 0));
+          }
+        }
+      }
+      node._iseqPromptCount = promptCount;
       const maxTotalLimit = getTotalLimit();
-      const effectiveTotal = queueLogic.computeEffectiveMaxTotal(slotCounts, maxTotalLimit);
+      const effectiveTotal = queueLogic.computeEffectiveMaxTotal(
+        [...slotCounts, promptCount], maxTotalLimit);
       const loaderState = slots.find((s) => s.loaderState)?.loaderState || null;
       const hasExternalBatchInput = slots.some((s) => s.externalBatch);
 
@@ -1990,7 +2027,7 @@ export function registerQueuerLogic(nodeType) {
       node._iseqFiles = primaryFiles;
       node._iseqMaxTotalLimit = maxTotalLimit;
 
-      const hasAnyLoaderInput = slotCounts.some((c) => c > 0) || Boolean(loaderState);
+      const hasAnyLoaderInput = slotCounts.some((c) => c > 0) || promptCount > 0 || Boolean(loaderState);
       if (preserveCheckpoint) {
         node._iseqTotal = Math.floor(Number(ckpt.total) || 0);
       } else if (
@@ -2011,6 +2048,7 @@ export function registerQueuerLogic(nodeType) {
         total: node._iseqTotal,
         slotCounts: node._iseqSlotCounts,
         slotKinds: node._iseqSlotKinds,
+        promptCount,
         slotWarning: node._iseqSlotWarning,
         slotFiles,
         maxTotal: maxTotalLimit,
@@ -2027,7 +2065,11 @@ export function registerQueuerLogic(nodeType) {
       recheckMismatchWhenSequenceChanges(stateObj);
       pushView();
 
-      if (persistLoader && (effectiveTotal > 0 || hasAnyLoaderInput)) {
+      // A Loader Clear already writes its own section; persisting it again
+      // here rewrote the whole snapshot a second time and made Clear feel
+      // slow in multi-node workflows. Other sequence changes still persist.
+      const loaderCleared = ["cleared", "prompts_cleared"].includes(eventDetail?.reason);
+      if (persistLoader && !loaderCleared && (effectiveTotal > 0 || hasAnyLoaderInput)) {
         await syncLoaderSnapshotFromEvent(eventDetail);
       }
 
@@ -3427,11 +3469,12 @@ export function registerQueuerLogic(nodeType) {
       let snapshotDeleted = false;
 
       resetToFreshInitialState();
-      await clearCheckpointSnapshot(node, { explicit: true });
+      pushView();
       const workflowUid = await clearQueuerAndDownstreamNodesAndCaches(
         node,
         preserveLoaderSection,
         checkpointMembers,
+        { skipSnapshotWrites: decision.deleteSnapshot },
       );
       if (node._iseqDisposed) return;
 
@@ -3465,16 +3508,14 @@ export function registerQueuerLogic(nodeType) {
             "ImageSeq Queuer Reset",
           );
         }
-        for (const loaderUid of cleanupUids) {
-          await clearLoaderUploadScopeEndpoint({
-            workflowUid,
-            loaderUid,
-            summary: "ImageSeq Queuer Reset",
-            reason: "reset_proven_empty",
-            gate,
-            node,
-          });
-        }
+        await Promise.all(cleanupUids.map((loaderUid) => clearLoaderUploadScopeEndpoint({
+          workflowUid,
+          loaderUid,
+          summary: "ImageSeq Queuer Reset",
+          reason: "reset_proven_empty",
+          gate,
+          node,
+        })));
       } else {
         // A saved Loader sequence that restore has not hydrated yet keeps its file untouched.
         purgeWorkflowSnapshotBrowserCache(node, { preserveLoaderCache: true });
@@ -3508,8 +3549,13 @@ export function registerQueuerLogic(nodeType) {
 
     node.onResetClicked = () => {
       if (node._iseqResetPromise) return node._iseqResetPromise;
+      // Immediate feedback: the click must visibly land before any await.
+      node._iseqResetting = true;
+      pushView();
       const promise = runReset().finally(() => {
+        node._iseqResetting = false;
         if (node._iseqResetPromise === promise) node._iseqResetPromise = null;
+        pushView();
       });
       node._iseqResetPromise = promise;
       return promise;

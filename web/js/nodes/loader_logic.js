@@ -2,7 +2,7 @@
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.0.5.20261223.3 | @date 2026-12-23 | clearer subfolder warning wording
+// @version v1.1.0.20261227.7 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -23,6 +23,7 @@ import {
   loadCheckpointSnapshot,
   notifyUploadCleanupFailure,
   attachMemberParamWatchers,
+  cancelPendingMemberParamWrites,
   readSnapshotSectionState,
   syncMemberParams,
   reconcileGraphIdentity,
@@ -49,6 +50,8 @@ import {
   planCheckpointLoaderRestore,
   planLoaderClearUploadCleanup,
   planUnreferencedUploadCleanup,
+  promptSourceLabelFor,
+  sourceLabelFor,
   uploadCleanupFailureDetail,
 } from "../core/snapshot.js";
 import {
@@ -57,14 +60,17 @@ import {
   connectedLoaderSlot,
   isMemberNode,
   loaderOutputDisabledState,
+  selectLoaderSlotRow,
   memberTargetUids,
+  nodeById,
 } from "../core/membership.js";
+import { promptFollowFrame } from "./prompt_editor_ui.js";
 import { decideNativePickError, decideNativePickOutcome } from "./loader_pick.js";
 import {
   captureLegacyLoaderProperties,
   sequenceUsesLegacyUpload,
 } from "../core/legacy.js";
-import { setupLoaderUI } from "./loader_ui.js";
+import { LOADER_TOOLTIPS, setupLoaderUI } from "./loader_ui.js";
 
 const UPLOAD_RETRY_DELAY_MS = 250;
 const DEFAULT_UPLOAD_RETRIES = 4;
@@ -156,7 +162,7 @@ export class LoaderSequenceEngine {
     return entries.map((entry) => this.getEntryPath(entry)).filter(Boolean).join("|");
   }
 
-  buildSequenceSnapshot({ dir = "", total = 0, rawItems = [], sourceType = "local_path" } = {}) {
+  buildSequenceSnapshot({ dir = "", total = 0, rawItems = [], sourceType = "local_path", sourceLabel = undefined } = {}) {
     const normDir = this.normalizePath(dir);
     const items = (Array.isArray(rawItems) ? rawItems : [])
       .map((entry, idx) => this.normalizeItem(entry, idx, sourceType))
@@ -171,6 +177,7 @@ export class LoaderSequenceEngine {
       directory: normDir,
       total: safeTotal,
       sourceType,
+      ...(sourceLabel !== undefined ? { source_label: sourceLabel, sourceLabel } : {}),
       items,
       files,
       sequenceSignature: this.buildSequenceSignature(files),
@@ -187,8 +194,10 @@ export class LoaderSequenceEngine {
       // The iseq scope segment anchors absolute and relative forms alike;
       // a drive letter or filesystem root is never a source folder name.
       const scope = parseUploadScope(relPath);
-      if (scope?.sourceFolder) return scope.sourceFolder;
-      if (parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") && parts.length >= 4) {
+      // Scoped paths never fall through: folder-less scope means no folder,
+      // and the leading "iseq" segment is storage, not a source name.
+      if (scope) return scope.sourceFolder || "";
+      if (parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") && parts.length >= 4 && parts[2] !== "upload") {
         return parts[2];
       }
       if (this.isLocalFilesystemPath(relPath)) continue;
@@ -250,8 +259,9 @@ export class LoaderSequenceEngine {
     }
     // Scoped uploads are exact: source folder plus one file segment.
     const scopeIdx = parts.indexOf("iseq");
-    if (scopeIdx >= 0 && parts.length - scopeIdx >= 5) {
-      return parts.length - scopeIdx === 5;
+    if (scopeIdx >= 0 && parts.length - scopeIdx >= 4) {
+      // Direct scope file (4) or source-folder file (5).
+      return parts.length - scopeIdx <= 5;
     }
     if (parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") && parts.length >= 4) {
       return parts.length === 4;
@@ -613,12 +623,14 @@ function syncLoaderOutputGrey(node) {
         color_on: slot.color_on === LOADER_SLOT_GREY_COLOR ? undefined : slot.color_on,
         color_off: slot.color_off === LOADER_SLOT_GREY_COLOR ? undefined : slot.color_off,
         disabled: slot.disabled === true ? undefined : slot.disabled,
+        locked: slot.locked === true ? undefined : slot.locked,
       };
     }
     const orig = node._iseqLoaderSlotOrigColors[name];
     const disabled = state[name];
     const next = {
       disabled: disabled ? true : orig.disabled,
+      locked: disabled ? true : orig.locked,
       color_off: disabled ? LOADER_SLOT_GREY_COLOR : orig.color_off,
       color_on: disabled ? LOADER_SLOT_GREY_COLOR : orig.color_on,
     };
@@ -631,15 +643,8 @@ function syncLoaderOutputGrey(node) {
   if (nodeEl?.querySelectorAll) {
     const rows = [...nodeEl.querySelectorAll(".lg-slot--output, [data-slot-name]")];
     for (const [name, disabled] of Object.entries(state)) {
-      const matches = rows.filter((row) => {
-        const declared = row.dataset?.slotName || row.getAttribute?.("data-slot-name");
-        if (declared) return String(declared).toUpperCase() === name;
-        return new RegExp(`(^|[^a-z0-9_])${name}([^a-z0-9_]|$)`).test(
-          String(row.textContent || ""),
-        );
-      });
-      if (matches.length !== 1) continue;
-      const row = matches[0];
+      const row = selectLoaderSlotRow(rows, name);
+      if (!row) continue;
       // Idempotent writes only: the observer below re-syncs after host
       // re-renders, and writing an unchanged value would retrigger it.
       const opacity = disabled ? "0.45" : "";
@@ -672,15 +677,13 @@ function loaderGreyDrifted(node, nodeEl) {
   const state = loaderOutputDisabledState(outputs, method);
   const rows = [...nodeEl.querySelectorAll(".lg-slot--output, [data-slot-name]")];
   for (const [name, disabled] of Object.entries(state)) {
-    const matches = rows.filter((row) => {
-      const declared = row.dataset?.slotName || row.getAttribute?.("data-slot-name");
-      if (declared) return String(declared).toUpperCase() === name;
-      return new RegExp(`(^|[^a-z0-9_])${name}([^a-z0-9_]|$)`).test(
-        String(row.textContent || ""),
-      );
-    });
-    if (matches.length !== 1) continue;
-    if ((matches[0].style.opacity === "0.45") !== disabled) return true;
+    const row = selectLoaderSlotRow(rows, name);
+    // A missing row means the host rebuilt (or has not mounted) the
+    // slot rows; treat it as drift so a re-sync is attempted instead
+    // of silently assuming the grey survived.
+    if (!row) return true;
+    if ((row.style.opacity === "0.45") !== disabled) return true;
+    if ((row.style.pointerEvents === "none") !== disabled) return true;
   }
   return false;
 }
@@ -695,7 +698,9 @@ function ensureLoaderGreyObserver(node, nodeEl) {
   node._iseqLoaderGreyObserver?.disconnect?.();
   const observer = new MutationObserver(() => {
     if (node._iseqDisposed || node._iseqLoaderGreySyncing) return;
-    if (!loaderGreyDrifted(node, nodeEl)) return;
+    // Host replaced the whole node element: this observer now watches
+    // a detached tree. Re-sync re-finds the live element and re-anchors.
+    if (nodeEl.isConnected && !loaderGreyDrifted(node, nodeEl)) return;
     node._iseqLoaderGreySyncing = true;
     try {
       syncLoaderOutputGrey(node);
@@ -716,7 +721,28 @@ function ensureLoaderGreyObserver(node, nodeEl) {
 // Nodes 2.0 slot rows mount after creation/configure, and the legacy
 // migration retry clears grey marks; re-sync on a short ladder so a fresh
 // Loader shows the inactive output greyed without any user action.
+// Self-healing watchdog: the MutationObserver only sees mutations
+// inside the node element it was anchored to. If the host replaces
+// that whole element (Vue remount, workflow switch, renderer switch
+// rebuild) the observer watches a detached tree and the new rows
+// would stay un-greyed until the next user action. A slow poll
+// re-finds the live element and re-applies the grey on any drift;
+// the check is a couple of querySelectorAll calls per Loader.
+function ensureLoaderGreyWatchdog(node) {
+  if (node._iseqLoaderGreyWatchdog || typeof setInterval === "undefined") return;
+  node._iseqLoaderGreyWatchdog = setInterval(() => {
+    if (node._iseqDisposed) return;
+    const host = node?._iseqUIDOMBox?.domboxEl;
+    const nodeEl = host?.closest?.(".lg-node, [data-node-id]");
+    if (!nodeEl) return; // Legacy canvas or not mounted yet; draw hooks cover Legacy.
+    if (nodeEl !== node._iseqLoaderGreyObserverEl || loaderGreyDrifted(node, nodeEl)) {
+      syncLoaderOutputGrey(node);
+    }
+  }, 2000);
+}
+
 function scheduleLoaderOutputGrey(node) {
+  ensureLoaderGreyWatchdog(node);
   syncLoaderOutputGrey(node);
   for (const timer of node._iseqLoaderGreyTimers || []) clearTimeout(timer);
   node._iseqLoaderGreyTimers = [0, 50, 250, 1000].map((ms) =>
@@ -724,6 +750,121 @@ function scheduleLoaderOutputGrey(node) {
       if (!node._iseqDisposed) syncLoaderOutputGrey(node);
     }, ms),
   );
+}
+
+// Legacy canvas draws slot labels in a fixed colour (Nodes 2.0 uses
+// DOM opacity). Painting grey over the host text leaves the top slice
+// of the original glyphs above any mask that fits the slot row, so
+// suppress the host label for this frame instead: both draw hooks run
+// before the host draws slots (foreground included), so the label is
+// blanked, grey text painted in foreground, label restored post-frame.
+function inactiveLoaderOutputs(node) {
+  const outputs = Array.isArray(node?.outputs) ? node.outputs : [];
+  const method = String(
+    (node?.widgets || []).find((w) => w?.name === "output_method")?.value || "sequence",
+  ).toLowerCase();
+  const state = loaderOutputDisabledState(outputs, method);
+  const inactive = [];
+  outputs.forEach((slot, index) => {
+    const name = String(slot?.name || "").toUpperCase();
+    if (!state[name]) return;
+    inactive.push({
+      slot,
+      index,
+      name,
+      text: String(slot.label || slot.localized_name || slot.name || name),
+    });
+  });
+  return inactive;
+}
+
+function restoreLegacyLoaderLabels(node) {
+  const stash = node?._iseqLegacyGreyStash;
+  if (!stash) return null;
+  node._iseqLegacyGreyStash = null;
+  for (const entry of stash) {
+    // A label the user renamed mid-frame wins over the stashed value.
+    if (entry.slot.label !== " ") continue;
+    if (entry.hadLabel) entry.slot.label = entry.label;
+    else delete entry.slot.label;
+  }
+  return stash;
+}
+
+function prepareLegacyLoaderOutputGrey(node) {
+  if (!node || node._iseqDisposed) return;
+  restoreLegacyLoaderLabels(node);
+  const inactive = inactiveLoaderOutputs(node);
+  if (!inactive.length) return;
+  const stash = inactive.map((entry) => ({
+    ...entry,
+    hadLabel: Object.prototype.hasOwnProperty.call(entry.slot, "label"),
+    label: entry.slot.label,
+  }));
+  // A single space is truthy, so the host draws it instead of falling
+  // back to localized_name/name; the slot dot is drawn separately.
+  for (const entry of stash) entry.slot.label = " ";
+  node._iseqLegacyGreyStash = stash;
+  // If this frame never reaches onDrawForeground (collapsed, low
+  // detail, renderer switch), restore before anything else can read
+  // the blanked label; the synchronous slot draw is already done.
+  queueMicrotask(() => {
+    if (node._iseqLegacyGreyStash === stash) restoreLegacyLoaderLabels(node);
+  });
+}
+
+function drawLegacyLoaderOutputGrey(node, ctx) {
+  if (!ctx || node?._iseqDisposed) return;
+  // Host draw order (ComfyUI_frontend LGraphCanvas.drawNode):
+  // drawNodeShape -> onDrawBackground, then onDrawForeground, and only
+  // then drawSlots paints the slot labels in the global
+  // LiteGraph.NODE_TEXT_COLOR (NodeSlot.draw has no per-slot label
+  // colour). So the label must still be blank when drawSlots runs:
+  // blank it here (foreground is still before slots, which also covers
+  // frames where the background hook did not run), paint the grey text
+  // at the host's own position/font, and let the microtask queued by
+  // prepareLegacyLoaderOutputGrey restore the label after this
+  // synchronous frame. Restoring in foreground let the host
+  // repaint the white label over the grey one -- the ghost.
+  if (!node._iseqLegacyGreyStash) prepareLegacyLoaderOutputGrey(node);
+  const stash = node._iseqLegacyGreyStash;
+  if (!stash) return;
+  const width = Number(node.renderingSize?.[0] ?? node.size?.[0]) || 370;
+  const lite = globalThis.LiteGraph || {};
+  const fontSize = Number(lite.NODE_SUBTEXT_SIZE) || 12;
+  const fontFamily = lite.NODE_FONT || "Inter, sans-serif";
+  const slotHeight = Number(lite.NODE_SLOT_HEIGHT) || 20;
+  for (const entry of stash) {
+    // Do not derive X from getConnectionPos: host versions differ on
+    // whether it returns the slot centre (width - 9) or the node edge
+    // (width + 1), which shifted the grey label right onto the dot.
+    // The host label's right edge sits 10px left of the dot centre.
+    const localX = width - 9;
+    let localY = null;
+    try {
+      const pos = node.getConnectionPos?.(false, entry.index);
+      if (Array.isArray(pos) && Array.isArray(node.pos)) {
+        localY = pos[1] - node.pos[1];
+      }
+    } catch (_) {}
+    if (localY == null || !Number.isFinite(localY)) {
+      localY = (entry.index + 0.7) * slotHeight;
+    }
+    ctx.save();
+    ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.font = `normal ${fontSize}px ${fontFamily}`;
+    ctx.fillStyle = "#6f6f6f";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "alphabetic";
+    // Host output labels end 10px left of the dot centre; their
+    // baseline sits 5px below the connection Y (screenshot row
+    // measurement: grey row sat ~1px high against host rows).
+    ctx.fillText(entry.text, localX - 10, localY + 5);
+    ctx.restore();
+  }
 }
 
 function getConnectedOutputFlags(node) {
@@ -798,6 +939,10 @@ function outsideRootsInfo(payload) {
 
 async function requestNativeFolderPick(startDir = "") {
   return coreApi.pickNativeFolder({ dir: startDir });
+}
+
+async function requestNativePromptPick(startDir = "", mode = "") {
+  return coreApi.pickNativePromptFolder({ dir: startDir, mode });
 }
 
 async function requestUploadEntries(entries, scope = {}) {
@@ -1005,6 +1150,22 @@ export function registerLoaderLogic(nodeType) {
   const origOnConnectionsChange = nodeType.prototype.onConnectionsChange;
   const origOnRemoved = nodeType.prototype.onRemoved;
   const origConnectOutput = nodeType.prototype.onConnectOutput;
+  const origOnDrawForeground = nodeType.prototype.onDrawForeground;
+  const origOnDrawBackground = nodeType.prototype.onDrawBackground;
+
+  // Suppress the inactive output's host label before slots are drawn;
+  // the label stays blank through drawSlots and is restored after the
+  // frame, while drawLegacyLoaderOutputGrey paints the grey text.
+  nodeType.prototype.onDrawBackground = function (ctx) {
+    prepareLegacyLoaderOutputGrey(this);
+    return origOnDrawBackground ? origOnDrawBackground.apply(this, arguments) : undefined;
+  };
+
+  nodeType.prototype.onDrawForeground = function (ctx) {
+    const ret = origOnDrawForeground ? origOnDrawForeground.apply(this, arguments) : undefined;
+    drawLegacyLoaderOutputGrey(this, ctx);
+    return ret;
+  };
 
   // The output_method-inactive output refuses new links; configure-time
   // restore is never refused and existing links are never disconnected.
@@ -1024,6 +1185,31 @@ export function registerLoaderLogic(nodeType) {
     return origConnectOutput ? origConnectOutput.apply(this, arguments) : true;
   };
 
+  const applyLoaderTooltips = (node) => {
+    for (const slot of node.outputs || []) {
+      const tip = LOADER_TOOLTIPS[String(slot?.name || "").toUpperCase()];
+      if (tip) slot.tooltip = tip;
+    }
+    for (const widget of node.widgets || []) {
+      const tip = LOADER_TOOLTIPS[widget?.name];
+      if (!tip) continue;
+      widget.tooltip = tip;
+      if (widget.options && typeof widget.options === "object") widget.options.tooltip = tip;
+      if (widget.element) widget.element.title = tip;
+    }
+    // The early output_method=prompt is gone: PROMPTS is always active now.
+    const method = (node.widgets || []).find((w) => w?.name === "output_method");
+    if (method && String(method.value).toLowerCase() === "prompt") method.value = "sequence";
+    // Prompt folder lives in the editor only; its serialized widget stays
+    // hidden so the image directory never displays a prompt folder.
+    const promptDirWidget = (node.widgets || []).find((w) => w?.name === "prompt_directory");
+    if (promptDirWidget) {
+      promptDirWidget.hidden = true;
+      promptDirWidget.computeSize = () => [0, -4];
+      promptDirWidget.computeLayoutSize = undefined;
+    }
+  };
+
   nodeType.prototype.onConfigure = function (info) {
     // Positional widget values rotate to output_method-first before the
     // host assigns them, so legacy values land on their named widgets.
@@ -1032,6 +1218,7 @@ export function registerLoaderLogic(nodeType) {
     // Legacy IMAGE-first outputs remap by name onto SEQUENCE, IMAGE,
     // TOTAL, DIRECTORY before grey sync reads the rows.
     migrateLegacyInterface(this, "ImageSeqLoader", info);
+    applyLoaderTooltips(this);
     captureLegacyLoaderState(this);
     scheduleGraphIdentityReconcile(this);
     scheduleLoaderOutputGrey(this);
@@ -1048,6 +1235,7 @@ export function registerLoaderLogic(nodeType) {
         if (!this._iseqDisposed) {
           this._iseqRestoreLoaderSequence?.({ syncAfter: true });
           this._iseqSyncDiagnostics?.();
+          void this._iseqRefreshPrompts?.();
         }
       }, 0);
     }
@@ -1078,6 +1266,9 @@ export function registerLoaderLogic(nodeType) {
         Array.isArray(output?.error) && output.error.length > 0 && output.error[0]
           ? String(output.error[0])
           : "";
+      if (Array.isArray(output?.prompt_total) && output.prompt_total.length > 0) {
+        this._iseqPromptTotal = Math.max(0, Math.floor(Number(output.prompt_total[0]) || 0));
+      }
       this._iseqSyncDiagnostics?.();
       scheduleLoaderOutputGrey(this);
     }
@@ -1089,6 +1280,7 @@ export function registerLoaderLogic(nodeType) {
     const node = this;
     if (node._iseqLoaderLogicInitialized) return ret;
     node._iseqLoaderLogicInitialized = true;
+    applyLoaderTooltips(node);
     scheduleGraphIdentityReconcile(node);
 
     node.properties =
@@ -1185,6 +1377,15 @@ export function registerLoaderLogic(nodeType) {
       const sig = snap.sequenceSignature || sequenceEngine.buildSequenceSignature(files);
       const total = Number(snap.total) || 0;
       const dir = snap.directory || "";
+      // Pure txt2img: no image files, so the prompt folder leaf is the
+      // source label Saver preview/checkpoint use for %source_folder.
+      const sourceLabel = files.length > 0
+        ? (Object.hasOwn(extraDetail, "sourceLabel") ? extraDetail.sourceLabel
+          : snap.source_label ?? snap.sourceLabel ?? sourceLabelFor(dir))
+        : (node._iseqPromptItems || []).length > 0
+          ? promptSourceLabelFor(findWidgetValue("prompt_directory") || "")
+          : snap.source_label || snap.sourceLabel || extraDetail.sourceLabel ||
+            sourceLabelFor(dir);
 
       publishLoaderTotalState(reason);
       const queuerNode = findActiveQueuerNode(node);
@@ -1208,16 +1409,14 @@ export function registerLoaderLogic(nodeType) {
           sequenceSignature: sig,
           seq_signature: sig,
           sourceType: snap.sourceType || node._iseqSourceType || "local_path",
-          source_label:
-            snap.source_label || snap.sourceLabel || extraDetail.sourceLabel ||
-            dir.split("/").filter(Boolean).pop() || "",
-          sourceLabel:
-            snap.source_label || snap.sourceLabel || extraDetail.sourceLabel ||
-            dir.split("/").filter(Boolean).pop() || "",
+          source_label: sourceLabel,
+          sourceLabel,
           canReload,
           isClearedPermanently: !canReload && total === 0 && !dir,
           reason,
           ...extraDetail,
+          source_label: sourceLabel,
+          sourceLabel,
           updatedAt: Date.now(),
         },
         {
@@ -1237,6 +1436,7 @@ export function registerLoaderLogic(nodeType) {
         nodeId: node.id,
         nodeUid: readNodeUid(node, "loader"),
         total: Math.max(0, Math.floor(Number(snap.total) || 0)),
+        promptTotal: Math.max(0, Math.floor(Number(node._iseqPromptTotal) || 0)),
         outputMethod: String(findWidgetValue("output_method") || "sequence").toLowerCase(),
         directory: snap.directory || "",
         sourceType: snap.sourceType || node._iseqSourceType || "local_path",
@@ -1297,7 +1497,8 @@ export function registerLoaderLogic(nodeType) {
       const uid = readNodeUid(node, "loader");
       if (!uid) return;
       try {
-        if (!effectiveSeq && !effectivePending) {
+        const promptDir = sequenceEngine.normalizePath(findWidgetValue("prompt_directory") || "");
+        if (!effectiveSeq && !effectivePending && !promptDir && !(node._iseqPromptItems || []).length) {
           // Empty state is a legal write; the clear must land on disk.
           await writeSnapshotSectionState(node, HUB_SECTIONS.LOADER, uid, {}, node);
           return;
@@ -1306,6 +1507,9 @@ export function registerLoaderLogic(nodeType) {
         const entry = normalizeLoaderSection({
           ...source,
           files: source.items?.length ? source.items : source.files || source.uploadedFiles || [],
+          prompt_directory: promptDir || source.prompt_directory || "",
+          prompt_file: node._iseqPromptFile || source.prompt_file || "",
+          prompt_items: node._iseqPromptItems || source.prompt_items || [],
           pending: Boolean(effectivePending),
           cleared_count: effectiveClearedCount,
         });
@@ -1432,7 +1636,7 @@ export function registerLoaderLogic(nodeType) {
         if (stale.length > 0) {
           await requestDeleteUploadedFiles(
             stale,
-            { workflowUid, nodeUid: loaderUid, nodeId: node.id, sourceFolder: dir.split("/").filter(Boolean).pop() || "" },
+            { workflowUid, nodeUid: loaderUid, nodeId: node.id, sourceFolder: sourceLabelFor(dir) },
             "reload_unreferenced_uploads",
           );
         }
@@ -1547,9 +1751,16 @@ export function registerLoaderLogic(nodeType) {
           node._iseqExplicitMismatch,
         );
 
+      // A prompt-only setup is valid: no image warning when prompts exist.
+      const folderWarning =
+        node._iseqFolderWarning === NO_IMAGES_IN_FOLDER_TEXT &&
+        Math.max(0, Math.floor(Number(node._iseqPromptTotal) || 0)) > 0
+          ? ""
+          : node._iseqFolderWarning;
       const combinedError = [
         node._iseqRuntimeError,
-        node._iseqFolderWarning,
+        node._iseqPromptWarning,
+        folderWarning,
         resMismatch ? RESOLUTION_MISMATCH_TEXT : "",
       ]
         .filter(Boolean)
@@ -1642,12 +1853,13 @@ export function registerLoaderLogic(nodeType) {
           prev.sourceType ||
           (uploadedFiles.length > 0 ? "uploaded" : "local_path"),
         source_label:
-          overrides.sourceLabel ||
-          overrides.source_label ||
-          snap?.source_label ||
-          prev.source_label ||
-          sequenceEngine.normalizePath(snap?.directory || "").split("/").filter(Boolean).pop() ||
-          "",
+          items.length === 0 && files.length === 0 && uploadedFiles.length === 0 &&
+          (node._iseqPromptItems || []).length > 0
+            ? promptSourceLabelFor(findWidgetValue("prompt_directory") || "")
+            : Object.hasOwn(overrides, "sourceLabel") ? overrides.sourceLabel
+              : Object.hasOwn(overrides, "source_label") ? overrides.source_label
+              : snap?.source_label ?? snap?.sourceLabel ??
+                prev.source_label ?? sourceLabelFor(snap?.directory || ""),
         uploadedFiles,
         total,
         items,
@@ -1714,6 +1926,18 @@ export function registerLoaderLogic(nodeType) {
         const outMethod = seq.outputMethod || seq.output_method;
         if (typeof outMethod === "string" && outMethod) {
           setWidgetValueSilent("output_method", outMethod.toLowerCase());
+        }
+        if (typeof seq.prompt_directory === "string" && seq.prompt_directory) {
+          setWidgetValueSilent("prompt_directory", sequenceEngine.normalizePath(seq.prompt_directory));
+        }
+        if (typeof seq.prompt_file === "string" && seq.prompt_file) {
+          node._iseqPromptFile = seq.prompt_file;
+          node.properties = node.properties || {};
+          node.properties.iseqPromptFile = seq.prompt_file;
+        }
+        if (Array.isArray(seq.prompt_items) && seq.prompt_items.length) {
+          node._iseqPromptItems = seq.prompt_items;
+          node._iseqPromptTotal = seq.prompt_items.length;
         }
         const rawUploads = Array.isArray(seq.uploadedFiles)
           ? seq.uploadedFiles
@@ -2110,6 +2334,10 @@ export function registerLoaderLogic(nodeType) {
       const expected = checkpointLoaderEntry(checkpoint, nodeUid) ||
         checkpointLoaderEntry({ loader: meta }, nodeUid);
       if (!expected) return mismatch();
+      if (Array.isArray(expected.prompt_items) && expected.prompt_items.length > 0) {
+        node._iseqFrozenPromptItems = expected.prompt_items;
+        void node._iseqRefreshPrompts?.();
+      }
       const planFor = (active, pending) => planCheckpointLoaderRestore(
         { loaders: { [nodeUid]: expected } },
         [{ nodeUid, active, pending }],
@@ -2265,14 +2493,14 @@ export function registerLoaderLogic(nodeType) {
         return;
       }
       captureLegacyLoaderState(node);
-      const hubSeq = hubSection && (hubSection.files?.length || hubSection.directory)
+      const hubSeq = hubSection && (hubSection.files?.length || hubSection.directory || hubSection.prompt_directory || hubSection.params?.prompt_directory)
         ? loaderSectionToSequence(hubSection)
         : null;
       const legacySeq = node._iseqLegacySequence || null;
       const legacyPending = normalizePendingRecord(node._iseqLegacyPending);
       node._iseqLegacySequence = null;
       node._iseqLegacyPending = null;
-      const chosen = hubSeq && hasSequencePayload(hubSeq)
+      const chosen = hubSeq && (hasSequencePayload(hubSeq) || hubSeq.prompt_directory)
         ? hubSeq
         : legacySeq && hasSequencePayload(legacySeq)
           ? legacySeq
@@ -2296,6 +2524,7 @@ export function registerLoaderLogic(nodeType) {
         );
         // The manifest is authoritative first; Queuer need not wait for a rescan.
         dispatchSequenceChanged(notifyReason, extraDetail);
+        void node._iseqRefreshPrompts?.();
         settleRestore();
         const manifestSnapshot = node._sequenceSnapshot;
         const manifestRecord = node._iseqSequenceRecord;
@@ -2541,9 +2770,12 @@ export function registerLoaderLogic(nodeType) {
       const commonDir = directPaths.length
         ? sequenceEngine.resolveCommonParentDir(directPaths)
         : "";
-      const sourceFolder =
-        sequenceEngine.extractSelectedRootFolderName(probedEntries, []) ||
-        (commonDir ? commonDir.split("/").filter(Boolean).pop() || "" : "");
+      // Only a folder selection has a source folder; individually picked
+      // files stay folder-less even when a parent path is visible.
+      const sourceFolder = isFolderSelection
+        ? sequenceEngine.extractSelectedRootFolderName(probedEntries, []) ||
+          (commonDir ? commonDir.split("/").filter(Boolean).pop() || "" : "")
+        : "";
       const uploadScope = {
         workflowUid: readWorkflowUid(node.graph),
         nodeUid: readNodeUid(node, "loader"),
@@ -2602,6 +2834,7 @@ export function registerLoaderLogic(nodeType) {
                   total: scanned.length,
                   rawItems: scanned,
                   sourceType: "local_path",
+                  sourceLabel: sourceFolder,
                 }),
                 opId,
                 "native_dropped",
@@ -2737,6 +2970,7 @@ export function registerLoaderLogic(nodeType) {
               total: rawItems.length,
               rawItems,
               sourceType: "uploaded",
+              sourceLabel: rootFolderName,
             }),
             opId,
             "uploaded",
@@ -2787,12 +3021,16 @@ export function registerLoaderLogic(nodeType) {
       }
     };
 
-    node.onClearClicked = async () => {
+    const clearClickedImpl = async () => {
       const opId = beginOp();
       if (isStale(opId)) return;
       node.setBrowserDrawerActive?.(false);
+      pushStatus({ text: "Clearing...", tone: "info", title: "" }, opId);
       const gate = await awaitDestructiveGate("loader_clear");
-      if (!gate.ok || isStale(opId)) return;
+      if (!gate.ok || isStale(opId)) {
+        if (!isStale(opId)) pushStatus(loaderStatusEngine.restoredState(node._sequenceSnapshot), opId);
+        return;
+      }
       node._iseqReloadingSequence = false;
 
       const currentSeq = collectCurrentSequence(Date.now());
@@ -2831,64 +3069,58 @@ export function registerLoaderLogic(nodeType) {
         );
       }
 
-      if (cleanupPlan.clearScope) {
-        // Whole-scope deletion needs no file list, so a restored pending
-        // sequence with an empty uploaded list still cleans its folder.
-        const result = await clearLoaderUploadScopeEndpoint({
-          workflowUid: deleteWorkflowUid,
-          loaderUid,
-          reason: `loader_clear_${cleanupPlan.reason}`,
-          gate,
-          node,
-        });
-        if (!result.ok) {
-          if (!isStale(opId)) {
-            pushStatus(loaderStatusEngine.loadErrorState(uploadCleanupFailureDetail(result)), opId);
-          }
-          return;
+      // Upload cleanup runs beside the snapshot write below, not before the
+      // node visibly clears: serially awaiting it (then the snapshot write,
+      // then the Queuer's duplicate section write) made Clear take seconds
+      // in multi-node workflows. Returns an error sentence or "".
+      const cleanupUploads = async () => {
+        if (cleanupPlan.clearScope) {
+          // Whole-scope deletion needs no file list, so a restored pending
+          // sequence with an empty uploaded list still cleans its folder.
+          const result = await clearLoaderUploadScopeEndpoint({
+            workflowUid: deleteWorkflowUid,
+            loaderUid,
+            reason: `loader_clear_${cleanupPlan.reason}`,
+            gate,
+            node,
+          });
+          return result.ok ? "" : uploadCleanupFailureDetail(result);
         }
-      } else if (
-        hasPayload && prevMarked?.sequence &&
-        sequenceIsUpload(prevMarked.sequence) && sequenceIsUpload(currentSeq)
-      ) {
-        // Both sequences share this scope; only the superseded files may go.
-        const currentSet = new Set(
-          (currentSeq.uploadedFiles || []).map((f) => String(f).replace(/\\/g, "/")),
-        );
-        const oldUploaded = (prevMarked.sequence.uploadedFiles || []).filter(
-          (f) =>
-            typeof f === "string" &&
-            f.trim() &&
-            !currentSet.has(f.trim().replace(/\\/g, "/")) &&
-            [workflowUid, adoptedFrom].includes(parseUploadScope(f)?.workflowUid || workflowUid),
-        );
-        if (oldUploaded.length > 0 && validateDestructiveGate(node, gate)) {
-          try {
-            await requestDeleteUploadedFiles(
-              oldUploaded,
-              {
-                workflowUid: deleteWorkflowUid,
-                nodeUid: loaderUid,
-                nodeId: node.id,
-                sourceFolder: prevMarked.sequence.source_label || "",
-              },
-              "loader_clear_superseded_pending",
-            );
-          } catch (err) {
-            notifyUploadCleanupFailure({ error: err?.message });
-            if (!isStale(opId)) {
-              pushStatus(
-                loaderStatusEngine.loadErrorState(
-                  err?.message || "Failed to clean previous marked files",
-                ),
-                opId,
+        if (
+          hasPayload && prevMarked?.sequence &&
+          sequenceIsUpload(prevMarked.sequence) && sequenceIsUpload(currentSeq)
+        ) {
+          // Both sequences share this scope; only the superseded files may go.
+          const currentSet = new Set(
+            (currentSeq.uploadedFiles || []).map((f) => String(f).replace(/\\/g, "/")),
+          );
+          const oldUploaded = (prevMarked.sequence.uploadedFiles || []).filter(
+            (f) =>
+              typeof f === "string" &&
+              f.trim() &&
+              !currentSet.has(f.trim().replace(/\\/g, "/")) &&
+              [workflowUid, adoptedFrom].includes(parseUploadScope(f)?.workflowUid || workflowUid),
+          );
+          if (oldUploaded.length > 0 && validateDestructiveGate(node, gate)) {
+            try {
+              await requestDeleteUploadedFiles(
+                oldUploaded,
+                {
+                  workflowUid: deleteWorkflowUid,
+                  nodeUid: loaderUid,
+                  nodeId: node.id,
+                  sourceFolder: prevMarked.sequence.source_label || "",
+                },
+                "loader_clear_superseded_pending",
               );
+            } catch (err) {
+              notifyUploadCleanupFailure({ error: err?.message });
+              return err?.message || "Failed to clean previous marked files";
             }
-            return;
           }
         }
-      }
-      if (isStale(opId)) return;
+        return "";
+      };
 
       const isSecondClear = !hasPayload && Boolean(prevMarked?.sequence);
       node._iseqClearedCount = hasPayload
@@ -2901,6 +3133,10 @@ export function registerLoaderLogic(nodeType) {
         ? { markedForDelete: true, markedAt: Date.now(), sequence: currentSeq }
         : null;
 
+      // Clear the node itself first; cleanup/persistence finish behind the
+      // Clearing... button state. A cleanup failure still surfaces as an
+      // error status, and a further Clear retries the residual scope.
+      cancelPendingMemberParamWrites(node, HUB_SECTIONS.LOADER);
       node._iseqApplyingSequence = true;
       try {
         node._iseqUploadedFiles = [];
@@ -2928,19 +3164,38 @@ export function registerLoaderLogic(nodeType) {
         node._iseqHubPendingClear = null;
       }
       syncReloadButtonState();
-      await writeLoaderSnapshotPayload({
-        sequence: null,
-        pendingClear: nextPending,
-        clearedCount: node._iseqClearedCount,
-      });
-      if (isStale(opId)) return;
-
       pushStatus(loaderStatusEngine.emptyState(), opId);
       dispatchSequenceChanged("cleared", {
         clearedCount: node._iseqClearedCount,
         isClearedPermanently: node.isClearedPermanently(),
         canReload: node.hasReloadableSequence(),
       });
+
+      const [, cleanupError] = await Promise.all([
+        writeLoaderSnapshotPayload({
+          sequence: null,
+          pendingClear: nextPending,
+          clearedCount: node._iseqClearedCount,
+        }),
+        cleanupUploads(),
+      ]);
+      if (cleanupError && !isStale(opId)) {
+        pushStatus(loaderStatusEngine.loadErrorState(cleanupError), opId);
+      }
+    };
+
+    // One click, one Clear stage: a double dispatch must not delete twice.
+    node.onClearClicked = async () => {
+      if (node._iseqClearInFlight) return;
+      node._iseqClearInFlight = true;
+      node.setClearBusy?.(true);
+      try {
+        await clearClickedImpl();
+      } finally {
+        node._iseqClearInFlight = false;
+        node.setClearBusy?.(false);
+        syncReloadButtonState();
+      }
     };
 
     node.onReloadSequenceClicked = async () => {
@@ -3023,8 +3278,38 @@ export function registerLoaderLogic(nodeType) {
       syncDiagnostics();
     };
 
+    // Follow the current prompt: the Loader hands the whole prompt
+    // sequence to the Queuer each frame and the Queuer wraps its index
+    // into it, so the editor mirrors the dispatched frame from hub
+    // events. Only the Loader wired to that Queuer's prompts input
+    // follows; a sequence-only member Loader never moves. Pure view:
+    // no parameter, snapshot, or save writes.
+    const followEvents = [
+      HUB_EVENTS.QUEUE_START, HUB_EVENTS.QUEUE_TICK, HUB_EVENTS.QUEUE_END,
+      HUB_EVENTS.QUEUE_INTERRUPT, HUB_EVENTS.PROMPT_CLAIMED,
+      HUB_EVENTS.HOLD_CHANGE, HUB_EVENTS.HOLD_RERUN,
+      HUB_EVENTS.CHECKPOINT_CLEAR,
+    ];
+    const onFollowPromptEvent = (ev) => {
+      if (node._iseqDisposed) return;
+      // Silent pre-filter: events addressed to other members are not
+      // this Loader's business and must not warn as dropped envelopes.
+      const targets = ev?.detail?.targetNodeUids;
+      if (Array.isArray(targets) && !targets.includes(readNodeUid(node))) return;
+      const detail = unwrapEnvelope(ev, node);
+      if (!detail) return;
+      const frame = promptFollowFrame(ev?.type, detail);
+      if (frame == null) return;
+      const queuerNode = nodeById(node.graph, detail.nodeId);
+      if (!queuerNode) return;
+      const members = computeMembers(node.graph, queuerNode);
+      if (members.promptLoader?.node !== node) return;
+      node.followPromptEditor?.(frame);
+    };
+
     bus?.addEventListener?.(HUB_EVENTS.CHECKPOINT_RESUME, onCheckpointResumeNotify);
     bus?.addEventListener?.(HUB_EVENTS.CHECKPOINT_CLEAR, onCheckpointClearNotify);
+    for (const name of followEvents) bus?.addEventListener?.(name, onFollowPromptEvent);
 
     const outMethodW = findWidget(node, "output_method");
     if (outMethodW) {
@@ -3067,8 +3352,315 @@ export function registerLoaderLogic(nodeType) {
       };
     }
 
+    // Prompt sequence state for the editor panel and the Queuer count.
+    node._iseqPromptFile = node._iseqPromptFile || node.properties?.iseqPromptFile || "";
+    const promptDirValue = () =>
+      sequenceEngine.normalizePath(findWidgetValue("prompt_directory") || "");
+    const setPromptDirValue = (nextDir) => {
+      const w = findWidget(node, "prompt_directory");
+      if (!w) return;
+      w.value = sequenceEngine.normalizePath(nextDir || "");
+      // Member-param watcher persists it; not a user parameter rewrite.
+      if (typeof w.callback === "function") w.callback(w.value);
+    };
+    const refreshPrompts = async () => {
+      // Prompt folder only: never probe or adopt the image directory.
+      const dir = promptDirValue();
+      if (!dir) {
+        node._iseqPromptItems = [];
+        node._iseqPromptTotal = 0;
+        node.setPromptEditorState?.({ dir: "", promptFile: node._iseqPromptFile || "", files: [], items: [], total: 0, error: "", warning: "", notice: "" });
+        return null;
+      }
+      const res = await coreApi.listPrompts(dir);
+      if (node._iseqDisposed) return null;
+      if (!res?.ok) {
+        // A failed reload (e.g. an external edit broke the JSON) must
+        // not unload prompts that are already loaded and in use: keep
+        // items/total/files and surface a dismissible notice. Only a
+        // first load with nothing usable is a blocking error.
+        if ((node._iseqPromptItems || []).length > 0 || (node._iseqPromptTotal || 0) > 0) {
+          node.setPromptEditorState?.({
+            notice: res?.error || "Could not read prompt files; keeping the loaded prompts.",
+          });
+        } else {
+          node.setPromptEditorState?.({
+            dir, files: [], items: [], total: 0,
+            error: res?.error || "Could not read prompt files.",
+            warning: "", notice: "",
+          });
+        }
+        return res;
+      }
+      node._iseqPromptItems = Array.isArray(res.items) ? res.items : [];
+      node._iseqPromptTotal = Math.max(0, Math.floor(Number(res.total) || 0));
+      // Checkpoint froze the prompt sequence; a changed/deleted JSON since
+      // then must be visible, and the frozen count keeps Queuer total sane
+      // until the files are restored (execution reads the folder live).
+      const frozen = node._iseqFrozenPromptItems;
+      let promptWarning = "";
+      if (Array.isArray(frozen) && frozen.length > 0 &&
+          JSON.stringify(frozen) !== JSON.stringify(node._iseqPromptItems)) {
+        promptWarning = node._iseqPromptItems.length === 0
+          ? `Prompt files missing since checkpoint (${frozen.length} frozen); restore them before resuming.`
+          : `Prompt files changed since checkpoint (${frozen.length} frozen, ${node._iseqPromptItems.length} now); resume uses the current files.`;
+        if (node._iseqPromptItems.length === 0) node._iseqPromptTotal = frozen.length;
+      }
+      node._iseqPromptWarning = promptWarning;
+      node.setPromptEditorState?.({
+        dir: res.dir || dir, promptFile: node._iseqPromptFile || "", files: res.files || [], items: res.items || [],
+        total: Math.max(0, Math.floor(Number(res.total) || 0)),
+        // Checkpoint mismatch / a bad sibling file is a persistent
+        // warning, not a reason to disable the editor; a successful
+        // reload also clears any transient failure notice.
+        error: "",
+        warning: res.error || promptWarning,
+        notice: "",
+      });
+      syncDiagnostics();
+      publishLoaderTotalState("prompts_refreshed");
+      return res;
+    };
+    node._iseqRefreshPrompts = refreshPrompts;
+    node.onPromptEditorAction = async (action, payload = {}) => {
+      if (action === "refresh") { await refreshPrompts(); return true; }
+      if (action === "select-file") {
+        node._iseqPromptFile = String(payload.file || "");
+        node.properties = node.properties || {};
+        node.properties.iseqPromptFile = node._iseqPromptFile;
+        await persistSequenceNow(null, node._iseqOpSeq);
+        return true;
+      }
+      if (action === "browse-dir") {
+        return coreApi.browsePromptDir({ dir: payload.dir || "" });
+      }
+      if (action === "pick-dir") {
+        const picked = sequenceEngine.normalizePath(payload.dir || "");
+        if (!picked) return false;
+        const gate = await awaitDestructiveGate("prompt_editor_folder_pick");
+        if (!gate.ok) return false;
+        setPromptDirValue(picked);
+        await refreshPrompts();
+        await persistSequenceNow(null, node._iseqOpSeq);
+        dispatchSequenceChanged("prompt_folder_picked");
+        return true;
+      }
+      if (action === "pick-new-file-folder") {
+        // Folder-only native picker for the New prompt file dialog: it
+        // only returns the chosen folder to fill the dialog field. The
+        // loaded prompt folder, snapshot, and Queuer count change only
+        // when the file is actually created there.
+        if (sequenceEngine.isRemoteEnvironment()) {
+          return { ok: false, error: "Native folder picker is unavailable for a remote ComfyUI; type the prompt folder instead." };
+        }
+        let outcome;
+        try {
+          outcome = decideNativePickOutcome(
+            await requestNativePromptPick(payload.dir || promptDirValue(), "folder"),
+          );
+        } catch (err) {
+          outcome = decideNativePickError(err);
+        }
+        if (outcome.action === "load" && outcome.dir) return { ok: true, dir: outcome.dir };
+        if (outcome.action === "cancelled") return { ok: false, cancelled: true, error: "" };
+        return { ok: false, error: outcome.reason || "Native folder picker is unavailable on this server; type the prompt folder instead." };
+      }
+      if (action === "select-folder") {
+        // Native picker for the prompt folder only; the image directory
+        // and sequence are untouched. Unavailable/remote falls back to
+        // the expand editor directory tree, never the image drawer.
+        if (sequenceEngine.isRemoteEnvironment()) return { action: "fallback" };
+        let outcome;
+        try {
+          outcome = decideNativePickOutcome(await requestNativePromptPick(promptDirValue()));
+        } catch (err) {
+          outcome = decideNativePickError(err);
+        }
+        if (outcome.action === "load" && outcome.dir) {
+          setPromptDirValue(outcome.dir);
+          if (outcome.file) {
+            node._iseqPromptFile = outcome.file;
+            node.properties = node.properties || {};
+            node.properties.iseqPromptFile = outcome.file;
+          }
+          await refreshPrompts();
+          await persistSequenceNow(null, node._iseqOpSeq);
+          dispatchSequenceChanged("prompt_folder_picked");
+        }
+        return outcome;
+      }
+      if (action === "clear-prompts") {
+        // Unload the prompt folder: back to no JSON loaded, Prompts: 0.
+        // The JSON files on disk are never touched; choosing the folder
+        // again reloads them. A saved checkpoint keeps its frozen copy,
+        // so loading it (red flag) still restores its prompts.
+        if (!promptDirValue() && !(node._iseqPromptItems || []).length) return { ok: true };
+        node.setPromptEditorState?.({ notice: "Clearing loaded prompts..." });
+        const gate = await awaitDestructiveGate("prompt_editor_clear");
+        if (!gate.ok) {
+          node.setPromptEditorState?.({ notice: "Restore has not settled yet; nothing was changed." });
+          return { ok: false, error: "Restore has not settled yet; nothing was changed." };
+        }
+        setPromptDirValue("");
+        // The widget callback debounced a member-param section write; the
+        // authoritative persist below supersedes it, so cancel the duplicate.
+        cancelPendingMemberParamWrites(node, HUB_SECTIONS.LOADER);
+        node._iseqPromptFile = "";
+        node.properties = node.properties || {};
+        node.properties.iseqPromptFile = "";
+        node._iseqPromptItems = [];
+        node._iseqPromptTotal = 0;
+        node._iseqPromptWarning = "";
+        // Strip prompt fields from every in-memory record the snapshot
+        // write falls back to, or the cleared folder would resurrect.
+        if (node._iseqSequenceRecord) {
+          node._iseqSequenceRecord = {
+            ...node._iseqSequenceRecord,
+            prompt_directory: "", prompt_file: "", prompt_items: [],
+          };
+        }
+        const pending = getPendingClearRecord();
+        if (pending?.sequence) {
+          const stripped = {
+            ...pending,
+            sequence: { ...pending.sequence, prompt_directory: "", prompt_file: "", prompt_items: [] },
+          };
+          node._iseqHubPendingClear = stripped;
+          node._iseqPendingRecord = stripped;
+        }
+        // Editor/Queuer clear immediately; the snapshot write finishes
+        // behind them instead of gating the visible result.
+        await refreshPrompts();
+        syncDiagnostics();
+        publishLoaderTotalState("prompts_cleared");
+        dispatchSequenceChanged("prompts_cleared");
+        await persistSequenceNow(null, node._iseqOpSeq);
+        return { ok: true };
+      }
+      if (action === "save") {
+        const dir = promptDirValue();
+        if (!dir) {
+          node.setPromptEditorState?.({ notice: "Select a prompt folder first." });
+          return { ok: false, error: "Select a prompt folder first." };
+        }
+        const res = await coreApi.writePrompts(dir, payload.file, payload.items || []);
+        if (!res?.ok) {
+          // Transient failure: loaded prompts and toolbar stay usable.
+          node.setPromptEditorState?.({ notice: res?.error || "Save failed." });
+          return { ok: false, error: res?.error || "Save failed." };
+        }
+        await refreshPrompts();
+        await persistSequenceNow(null, node._iseqOpSeq);
+        dispatchSequenceChanged("prompts_saved");
+        return { ok: true };
+      }
+      if (action === "split-save") {
+        const dir = promptDirValue();
+        if (!dir) return { ok: false, error: "Select a prompt folder first." };
+        const res = await coreApi.splitPrompts(dir, payload.file, payload.items || []);
+        if (!res?.ok) {
+          node.setPromptEditorState?.({ notice: res?.error || "Split failed." });
+          return { ok: false, error: res?.error || "Split failed." };
+        }
+        const keep = (res.files || []).includes(payload.selectedFile)
+          ? payload.selectedFile : (res.files || [])[0] || "";
+        node._iseqPromptFile = keep;
+        node.properties = node.properties || {};
+        node.properties.iseqPromptFile = keep;
+        await refreshPrompts();
+        await persistSequenceNow(null, node._iseqOpSeq);
+        dispatchSequenceChanged("prompts_split");
+        return { ok: true, files: res.files || [], file: keep };
+      }
+      if (action === "join-save") {
+        // Share one in-flight join: a duplicate Save must not send a
+        // second request with the pre-join file list after the first
+        // already collapsed the folder to prompts.json.
+        if (node._iseqJoinSavePromise) return node._iseqJoinSavePromise;
+        const runJoin = async () => {
+          const dir = promptDirValue();
+          if (!dir) return { ok: false, error: "Select a prompt folder first." };
+          let res = await coreApi.joinPrompts(
+            dir, payload.file, payload.items || [], payload.files || []);
+          if (!res?.ok &&
+              /at least two prompt files are needed to join/.test(res?.error || "")) {
+            // Stale/duplicate request after a successful join: if the
+            // folder is already just prompts.json, that is the asked
+            // end state -- refresh (clearing the notice) and succeed
+            // silently instead of warning in both editors.
+            const refreshed = await refreshPrompts();
+            const files = refreshed?.files || [];
+            if (refreshed?.ok && files.length === 1 &&
+                String(files[0]?.name || "").toLowerCase() === "prompts.json") {
+              res = { ok: true, deleted: [] };
+            }
+          }
+          if (!res?.ok) {
+            node.setPromptEditorState?.({ notice: res?.error || "Join failed." });
+            return { ok: false, error: res?.error || "Join failed." };
+          }
+          node._iseqPromptFile = "prompts.json";
+          node.properties = node.properties || {};
+          node.properties.iseqPromptFile = "prompts.json";
+          await refreshPrompts();
+          await persistSequenceNow(null, node._iseqOpSeq);
+          dispatchSequenceChanged("prompts_joined");
+          return { ok: true, file: "prompts.json", deleted: res.deleted || [] };
+        };
+        node._iseqJoinSavePromise = runJoin();
+        try { return await node._iseqJoinSavePromise; }
+        finally { node._iseqJoinSavePromise = null; }
+      }
+      if (action === "new-file") {
+        const dir = sequenceEngine.normalizePath(payload.dir || "");
+        if (!dir || !payload.file) return { ok: false, error: "Choose a prompt folder and file name." };
+        const items = [];
+        const res = await coreApi.writePrompts(dir, payload.file, items, {
+          format: "multi",
+          overwrite: payload.overwrite === true,
+        });
+        if (!res?.ok) {
+          node.setPromptEditorState?.({ notice: res?.error || "Save failed." });
+          return { ok: false, error: res?.error || "Save failed." };
+        }
+        setPromptDirValue(res.dir || dir);
+        node._iseqPromptFile = res.file || payload.file;
+        node.properties = node.properties || {};
+        node.properties.iseqPromptFile = node._iseqPromptFile;
+        await refreshPrompts();
+        await persistSequenceNow(null, node._iseqOpSeq);
+        dispatchSequenceChanged("prompt_file_created");
+        return { ok: true, file: node._iseqPromptFile, dir: res.dir || dir };
+      }
+      if (action === "import") {
+        const dir = promptDirValue();
+        if (!dir) {
+          node.setPromptEditorState?.({ notice: "Select a prompt folder first." });
+          return { ok: false, error: "Select a prompt folder first." };
+        }
+        const res = await coreApi.importPrompts(dir, payload.text || "", payload.filename || "", payload.mode || "append");
+        if (!res?.ok) {
+          // Nothing was written; existing prompts stay loaded and the
+          // toolbar stays enabled. The notice is dismissible and the
+          // import dialog shows the same error for fix-and-retry.
+          node.setPromptEditorState?.({ notice: res?.error || "Import failed." });
+          return { ok: false, error: res?.error || "Import failed." };
+        }
+        await refreshPrompts();
+        await persistSequenceNow(null, node._iseqOpSeq);
+        dispatchSequenceChanged("prompts_imported");
+        return { ok: true };
+      }
+      return false;
+    };
+    void refreshPrompts();
+
     attachMemberParamWatchers(node, HUB_SECTIONS.LOADER);
-    node._iseqOnMemberParamsApplied = () => syncDiagnostics();
+    node._iseqOnMemberParamsApplied = (section, applied) => {
+      syncDiagnostics();
+      if (Array.isArray(applied) && applied.includes("prompt_directory")) void refreshPrompts();
+    };
+    node._iseqSyncLoaderOutputGrey = () => scheduleLoaderOutputGrey(node);
     syncDiagnostics();
     scheduleLoaderOutputGrey(node);
     node._iseqLoaderInitTimer = setTimeout(() => {
@@ -3079,6 +3671,7 @@ export function registerLoaderLogic(nodeType) {
     node._iseqCleanupBusListeners = () => {
       bus?.removeEventListener?.(HUB_EVENTS.CHECKPOINT_RESUME, onCheckpointResumeNotify);
       bus?.removeEventListener?.(HUB_EVENTS.CHECKPOINT_CLEAR, onCheckpointClearNotify);
+      for (const name of followEvents) bus?.removeEventListener?.(name, onFollowPromptEvent);
     };
 
     return ret;
@@ -3096,6 +3689,8 @@ export function registerLoaderLogic(nodeType) {
     this._iseqLoaderGreyObserver?.disconnect?.();
     this._iseqLoaderGreyObserver = null;
     this._iseqLoaderGreyObserverEl = null;
+    if (this._iseqLoaderGreyWatchdog) clearInterval(this._iseqLoaderGreyWatchdog);
+    this._iseqLoaderGreyWatchdog = null;
     this._iseqCleanupBusListeners?.();
     this._iseqCleanupBusListeners = null;
     this._iseqLoaderUiCleanup?.();

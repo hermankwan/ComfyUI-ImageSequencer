@@ -2,7 +2,7 @@
 # modules/member_source.py
 # Resolve the current member frame's source file from the prompt graph.
 # @layer backend
-# @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed Queuer slots; Loader SEQUENCE is output 0; five mixed slots
+# @version v1.1.0.20261227.1 | @date 2026-12-27 | Prompt-folder DIRECTORY is label-only; release comment polish
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from typing import Any
 from ..utils.helpers import normalize_dir
 from .image_processor import ImageScanner, ImageSorter
 
-# Queuer outputs are IMAGE_1..5, then INDEX, MAX_TOTAL.
+# Queuer outputs are IMAGE_1..5, then INDEX, MAX_TOTAL, PROMPT.
 _SLOT_BY_OUTPUT = {0: 1, 1: 2, 2: 3, 3: 4, 4: 5}
-# Loader outputs are SEQUENCE, IMAGE, TOTAL, DIRECTORY; only SEQUENCE (0)
+# Loader outputs are SEQUENCE, IMAGE, DIRECTORY, TOTAL, PROMPTS; only SEQUENCE (0)
 # names per-frame source files, IMAGE (1) is a batch with no single source.
 _LOADER_SEQUENCE_OUTPUT = 0
 _LEGACY_LOADER_SEQUENCE_OUTPUT = 1
@@ -185,16 +185,78 @@ def resolve_member_source_path(prompt: Any, unique_id: Any,
     return ""
 
 
+def directory_input_is_prompt_folder(prompt: Any, unique_id: Any,
+                                     directory: Any,
+                                     input_name: str = "directory") -> bool:
+    """True when DIRECTORY is wired from a Loader and carries its prompt folder.
+
+    Pure txt2img wires the prompt folder through DIRECTORY as a source-folder
+    label; it must never be scanned for a stray image to call the source.
+    """
+    clean = _clean(directory).rstrip("/")
+    if not clean or not isinstance(prompt, dict) or unique_id is None:
+        return False
+    target = prompt.get(str(unique_id))
+    inputs = target.get("inputs") if isinstance(target, dict) else None
+    link = _link(inputs.get(input_name)) if isinstance(inputs, dict) else None
+    if not link or link[1] != 2:
+        return False
+    loader = prompt.get(link[0])
+    if not isinstance(loader, dict) or loader.get("class_type") != "ImageSeqLoader":
+        return False
+    loader_inputs = loader.get("inputs") if isinstance(loader.get("inputs"), dict) else {}
+    prompt_dir = _clean(loader_inputs.get("prompt_directory")).rstrip("/")
+    return bool(prompt_dir) and prompt_dir.casefold() == clean.casefold()
+
+
 def resolve_source_path(directory: Any, prompt: Any, unique_id: Any,
-                        input_names: tuple[str, ...], index: int) -> str:
+                        input_names: tuple[str, ...], index: int,
+                        directory_is_label_only: bool = False) -> str:
     """Exact file path wins; a directory (or nothing) falls back to member
-    inference, then to picking the index-th file in that directory."""
+    inference, then to picking the index-th file in that directory. A
+    label-only directory (pure-txt2img prompt folder) names no source file."""
     clean = _clean(directory)
     if clean and os.path.isfile(clean):
         return os.path.abspath(clean).replace("\\", "/")
     member = resolve_member_source_path(prompt, unique_id, input_names, index)
     if member:
         return member
-    if clean and os.path.isdir(clean):
+    if clean and os.path.isdir(clean) and not directory_is_label_only:
         return resolve_directory_source(clean, index)
     return ""
+
+
+def resolve_member_prompt(prompt: Any, unique_id: Any,
+                          input_names: tuple[str, ...],
+                          fallback_index: int = 0) -> dict[str, str]:
+    """Current prompt entry for a member node via Queuer prompt slot wrap."""
+    from .prompt_sequence import decode_prompt_sequence, scan_prompt_directory
+
+    empty = {"name": "", "prompt": ""}
+    if not isinstance(prompt, dict) or unique_id is None:
+        return empty
+    found = _find_queuer(prompt, unique_id, input_names)
+    if not found:
+        return empty
+    queuer = prompt.get(found[0]) or {}
+    inputs = queuer.get("inputs") if isinstance(queuer.get("inputs"), dict) else {}
+    raw_index = inputs.get("index")
+    index = int(raw_index) if isinstance(raw_index, (int, float)) and not isinstance(raw_index, bool) else int(fallback_index or 0)
+    raw = inputs.get("prompts", inputs.get("prompt_sequence"))
+    items: list[dict[str, str]] = []
+    link = _link(raw)
+    try:
+        if link:
+            loader = prompt.get(link[0])
+            if isinstance(loader, dict) and loader.get("class_type") == "ImageSeqLoader":
+                loader_inputs = loader.get("inputs") if isinstance(loader.get("inputs"), dict) else {}
+                directory = loader_inputs.get("prompt_directory")
+                if isinstance(directory, str) and directory.strip():
+                    items = scan_prompt_directory(normalize_dir(_clean(directory)))
+        elif raw is not None:
+            items = decode_prompt_sequence(raw) or []
+    except Exception:
+        return empty
+    if not items:
+        return empty
+    return items[(max(index, 1) - 1) % len(items)]

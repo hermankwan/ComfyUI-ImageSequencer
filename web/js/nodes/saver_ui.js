@@ -2,7 +2,7 @@
 // web/js/nodes/saver_ui.js
 // View layer for ImageSeqSaver with Image, Status, and History tabs plus a path preview.
 // @layer ui
-// @version v1.0.5.20261222.5 | @date 2026-12-22 | Tab restore ignores frozen checkpoint tab
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Embed tooltip, Example middle truncation; release comment polish
 
 import {
   createNodeUIDOMBox,
@@ -10,6 +10,8 @@ import {
   handleWheelScroll,
   INITIAL_NODE_WIDTH,
 } from "../core/dombox.js";
+import { makeDialogResizable } from "../core/dialog_resize.js";
+import { attachEditorFontZoom } from "../core/editor_font_zoom.js";
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
 // Tab area fits the Image six rows / Status five rows; History scrolls inside.
@@ -34,8 +36,28 @@ export function pinSingleLineWidget(widget) {
 }
 export const EMBED_TEXT_ROW_H = 30;
 export const EMBED_TEXT_TOOLTIP =
-  "Embedded Description. Vars: %copyright %year %user %date %time %counter %filename %source_folder %index (%user = OS display name)";
+  "Embedded info. Vars: %copyright %year %user %date %time %counter %filename %source_folder %index %prompt_name %prompt (%user = OS display name)";
 export const EXAMPLE_PREVIEW_H = 26;
+// Example path display: shorten only the middle of the directory part so
+// the head (output/images/...) and the complete filename stay visible.
+export function truncateExamplePath(path, maxWidth = 58) {
+  const text = String(path || "");
+  const width = (str) => [...str].reduce((sum, ch) => sum + (ch.codePointAt(0) > 0xff ? 2 : 1), 0);
+  if (!text || width(text) <= maxWidth) return text;
+  const slash = text.lastIndexOf("/");
+  const filename = slash >= 0 ? text.slice(slash + 1) : text;
+  const dir = slash >= 0 ? text.slice(0, slash) : "";
+  const marker = "/.../";
+  const headBudget = maxWidth - width(filename) - marker.length;
+  if (!dir || headBudget <= 0) return `.../${filename}`;
+  let head = "";
+  for (const ch of dir) {
+    if (width(head + ch) > headBudget) break;
+    head += ch;
+  }
+  return `${head.replace(/\/+$/, "")}${marker}${filename}`;
+}
+
 const UPPER_BG_COLOR = "#2d2d2d";
 // Legacy DOM widget draw insets the element by this margin below its row top.
 const LEGACY_DOM_TOP_INSET = 10;
@@ -210,43 +232,129 @@ function embedEl(tag, cssText, text) {
   return el;
 }
 
+// Variables offered as one-click insert icons in the expand editor header.
+// Order matches the tooltip list; each icon is a simple clear glyph.
+export const EMBED_VARIABLES = Object.freeze([
+  { token: "%copyright", label: "copyright symbol ©", icon: "copyright" },
+  { token: "%year", label: "year", icon: "year" },
+  { token: "%user", label: "user (OS display name)", icon: "user" },
+  { token: "%date", label: "date", icon: "date" },
+  { token: "%time", label: "time", icon: "time" },
+  { token: "%counter", label: "counter", icon: "counter" },
+  { token: "%filename", label: "file name", icon: "filename" },
+  { token: "%source_folder", label: "source folder", icon: "folder" },
+  { token: "%index", label: "index", icon: "index" },
+  { token: "%prompt_name", label: "prompt name", icon: "tag" },
+  { token: "%prompt", label: "prompt text", icon: "prompt" },
+]);
+
+// Inserts a variable at the textarea cursor, replacing any selection.
+export function insertEmbedVariable(area, token) {
+  if (!area) return false;
+  const value = String(area.value ?? "");
+  const start = Number.isInteger(area.selectionStart) ? area.selectionStart : value.length;
+  const end = Number.isInteger(area.selectionEnd) ? area.selectionEnd : start;
+  area.value = value.slice(0, start) + token + value.slice(end);
+  const caret = start + token.length;
+  area.focus?.();
+  area.setSelectionRange?.(caret, caret);
+  return true;
+}
+
+// Small stroke icon (24 viewBox) for one embed variable button.
+function embedVariableIcon(kind) {
+  const paths = {
+    year: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/><path d="M8 16h8"/>',
+    user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.5-3.5 4-5 7-5s5.5 1.5 7 5"/>',
+    date: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/><circle cx="12" cy="15" r="1.6" fill="currentColor" stroke="none"/>',
+    time: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+    counter: '<path d="M9 4L7 20M17 4l-2 16M4.5 9h16M3.5 15h16"/>',
+    filename: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    index: '<path d="M10 6h10M10 12h10M10 18h10"/><path d="M4.5 5v2M3.5 7h2M4 11.5h1.5L4 14h1.8M4 17h1.8l-1 1.5 1.2 1.5"/>',
+    tag: '<path d="M4 4h7l9 9-7 7-9-9z"/><circle cx="8.5" cy="8.5" r="1.6"/>',
+    prompt: '<path d="M5 5h14M5 10h14M5 15h9M5 20h6"/>',
+  };
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute?.("viewBox", "0 0 24 24");
+  svg.setAttribute?.("width", "15");
+  svg.setAttribute?.("height", "15");
+  svg.setAttribute?.("fill", "none");
+  svg.setAttribute?.("stroke", "currentColor");
+  svg.setAttribute?.("stroke-width", "1.7");
+  svg.setAttribute?.("stroke-linecap", "round");
+  svg.setAttribute?.("stroke-linejoin", "round");
+  svg.setAttribute?.("aria-hidden", "true");
+  svg.innerHTML = paths[kind] || paths.prompt;
+  return svg;
+}
+
 // One-line embed editor with copy and expand buttons, identical in both
-// renderers; long text scrolls inside and the modal edits it in full.
+// renderers; overflow ellipsizes with no scrollbar, hover shows the full
+// text, and the modal edits multi-line text in full.
 export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
   const root = embedEl("div", `
     display:flex; align-items:center; gap:6px; width:100%; min-width:0;
     height:${EMBED_TEXT_ROW_H}px; max-height:${EMBED_TEXT_ROW_H}px;
     box-sizing:border-box; padding:2px 6px 2px 10px; border-radius:6px;
-    background:#1c1c1c; color:#c8c8c8; font-size:11px; overflow:hidden;
+    background:#202121; color:#c9c9ca; font-size:11px; overflow:hidden;
   `);
   root.className = "iseq-embed-editor";
   root.title = tooltip || "";
-  const label = embedEl("span", "flex:0 0 auto; color:#9a9a9a;", "embed_text");
-  const area = embedEl("textarea", `
-    flex:1 1 auto; min-width:0; height:22px; max-height:22px; resize:none;
-    overflow-y:auto; border:none; outline:none; background:transparent;
-    color:#e8e8e8; font:inherit; line-height:1.35; padding:2px 0;
+  const label = embedEl("span", "flex:0 0 auto; color:#949495;", "embed_text");
+  // A textarea cannot ellipsize, so the in-node field is a one-line
+  // contenteditable: nowrap + hidden overflow + ellipsis, never a
+  // scrollbar. Its value property keeps the full (possibly multi-line)
+  // text; explicit newlines collapse visually to spaces on this line.
+  const area = embedEl("div", `
+    flex:1 1 auto; min-width:0; height:22px; max-height:22px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+    scrollbar-width:none; border:none; outline:none; background:transparent;
+    color:#c9c9ca; font:inherit; line-height:22px; padding:0;
   `);
-  area.rows = 1;
-  area.title = tooltip || "";
-  area.value = String(hostWidget?.value ?? "");
-  const count = embedEl("span", "flex:0 0 auto; color:#8a8a8a; font-size:10px;");
+  area.className = "iseq-embed-text";
+  area.contentEditable = "true";
+  area.spellcheck = false;
+  area.setAttribute?.("role", "textbox");
+  area.setAttribute?.("aria-label", "embed_text");
+  area.setAttribute?.("aria-multiline", "false");
+  let currentValue = String(hostWidget?.value ?? "");
+  const count = embedEl("span", "flex:0 0 auto; color:#949495; font-size:10px;");
   const updateCount = () => {
-    count.textContent = `${area.value.length} chars`;
+    count.textContent = `${currentValue.length} chars`;
+    // Hovering the text shows it in full; empty falls back to the
+    // variable hint so the field still explains itself.
+    area.title = currentValue || tooltip || "";
   };
+  Object.defineProperty(area, "value", {
+    get: () => currentValue,
+    set: (value) => {
+      currentValue = String(value ?? "");
+      if (area.textContent !== currentValue) area.textContent = currentValue;
+      updateCount();
+    },
+  });
+  area.textContent = currentValue;
   updateCount();
   const makeButton = (glyph, title, handler) => {
     const btn = embedEl("button", `
       flex:0 0 auto; width:22px; height:22px; padding:0; border:none;
-      border-radius:4px; background:transparent; color:#bdbdbd;
-      font-size:12px; line-height:1; cursor:pointer;
+      border-radius:6px; background:transparent; color:#4da3ff;
+      font-size:12px; line-height:1; cursor:pointer; outline:none;
     `, glyph);
+    // Windows 11 style: grey rounded square on hover (and keyboard
+    // focus) only; it never stays after a click.
+    btn.addEventListener("mouseenter", () => { if (!btn.disabled) btn.style.background = "#3a3a3a"; });
+    btn.addEventListener("mouseleave", () => { btn.style.background = "transparent"; });
+    btn.addEventListener("focus", () => { if (!btn.disabled) btn.style.background = "#3a3a3a"; });
+    btn.addEventListener("blur", () => { btn.style.background = "transparent"; });
     btn.type = "button";
     btn.title = title;
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       handler();
+      btn.blur();
     });
     return btn;
   };
@@ -271,21 +379,60 @@ export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
     modal.className = "iseq-embed-modal";
     const box = embedEl("div", `
       display:flex; flex-direction:column; gap:8px; width:min(640px,90vw);
-      padding:14px; border-radius:8px; background:#2a2a2a; color:#e8e8e8;
+      height:min(420px,88vh);
+      padding:14px; border-radius:8px; background:#202121; color:#c9c9ca;
       box-shadow:0 12px 40px rgba(0,0,0,0.5); font-size:12px;
     `);
-    const heading = embedEl("div", "font-weight:600;", "embed_text");
-    const hint = embedEl("div", "color:#9a9a9a; font-size:11px;", tooltip || "");
+    // Same resize behaviour as the prompt expand editor: drag any
+    // edge/corner, size remembered for the next open.
+    makeDialogResizable(box, {
+      storageKey: "iseq:embed-expand-size", minWidth: 440, minHeight: 300,
+      label: "Resize embed_text editor",
+    });
     const big = embedEl("textarea", `
-      width:100%; height:240px; box-sizing:border-box; resize:vertical;
-      border:1px solid #444; border-radius:6px; background:#1c1c1c;
-      color:#e8e8e8; font:inherit; line-height:1.45; padding:8px;
+      width:100%; flex:1 1 auto; min-height:0; box-sizing:border-box; resize:none;
+      border:1px solid #444; border-radius:3px; background:#2c2c2c;
+      color:#c9c9ca; font:inherit; line-height:1.45; padding:8px;
       outline:none;
     `);
     // Grey thin border only; focus must not add the bright system outline.
     big.addEventListener("focus", () => { big.style.borderColor = "#555"; });
     big.addEventListener("blur", () => { big.style.borderColor = "#444"; });
     big.value = area.value;
+    // Ctrl+wheel zooms the embed text (remembered); plain wheel scrolls.
+    attachEditorFontZoom(big, {
+      storageKey: "iseq:embed-editor-font-size", defaultSize: 12, label: "embed_text editor",
+    });
+    // Header: label at left, variable insert icons at right.
+    const header = embedEl("div", "display:flex; align-items:center; justify-content:space-between; gap:10px;");
+    const heading = embedEl("div", "font-weight:600; white-space:nowrap;", "Embedded information:");
+    const varRow = embedEl("div", "display:flex; align-items:center; gap:2px; flex-wrap:wrap; justify-content:flex-end;");
+    for (const variable of EMBED_VARIABLES) {
+      const btn = embedEl("button", `
+        width:26px; height:26px; padding:0; border:none; border-radius:6px;
+        background:transparent; color:#4da3ff; cursor:pointer; outline:none;
+        display:inline-flex; align-items:center; justify-content:center;
+        font-size:15px; line-height:1;
+      `);
+      btn.type = "button";
+      btn.title = `Insert ${variable.token} — ${variable.label}`;
+      btn.setAttribute?.("aria-label", btn.title);
+      if (variable.icon === "copyright") btn.textContent = "©";
+      else btn.appendChild(embedVariableIcon(variable.icon));
+      btn.addEventListener("mouseenter", () => { btn.style.background = "#3a3a3a"; });
+      btn.addEventListener("mouseleave", () => { btn.style.background = "transparent"; });
+      btn.addEventListener("focus", () => { btn.style.background = "#3a3a3a"; });
+      btn.addEventListener("blur", () => { btn.style.background = "transparent"; });
+      // Keep the textarea selection while clicking the icon.
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        insertEmbedVariable(big, variable.token);
+      });
+      varRow.appendChild(btn);
+    }
+    header.append(heading, varRow);
     const row = embedEl("div", "display:flex; justify-content:flex-end; gap:8px;");
     const modalBtnCss = `
       padding:5px 16px; background:#333; border:1px solid #555;
@@ -294,7 +441,40 @@ export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
     `;
     const cancel = embedEl("button", modalBtnCss, "Cancel");
     cancel.type = "button";
-    cancel.addEventListener("click", closeModal);
+    const initialValue = big.value;
+    // Explicit close only: clicking the backdrop never closes this
+    // editor; Cancel / Escape ask first while the text is unsaved.
+    const requestClose = () => {
+      if (big.value === initialValue) { closeModal(); return; }
+      const confirm = embedEl("div", `
+        position:fixed; inset:0; z-index:10001; display:flex;
+        align-items:center; justify-content:center;
+        background:rgba(0,0,0,0.55);
+      `);
+      const cbox = embedEl("div", `
+        display:flex; flex-direction:column; gap:8px; width:min(440px,92vw);
+        padding:12px; border-radius:6px; background:#202121; color:#c9c9ca;
+        border:1px solid #555; font-size:12px;
+      `);
+      cbox.append(embedEl("div", "font-size:13px;", "Discard unsaved changes?"));
+      cbox.append(embedEl("div", "color:#949495; font-size:11px; line-height:1.5;",
+        "The embed_text editor has unsaved changes. Keep editing to save them with Done, or discard them now."));
+      const crow = embedEl("div", "display:flex; gap:6px;");
+      const keep = embedEl("button", modalBtnCss, "Keep editing");
+      const discard = embedEl("button", modalBtnCss, "Discard unsaved changes");
+      keep.type = "button"; discard.type = "button";
+      keep.addEventListener("click", () => confirm.remove());
+      discard.addEventListener("click", () => { confirm.remove(); closeModal(); });
+      confirm.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") { e.stopPropagation(); confirm.remove(); }
+      });
+      crow.append(keep, discard);
+      cbox.append(crow);
+      confirm.append(cbox);
+      document.body.appendChild(confirm);
+      keep.focus?.();
+    };
+    cancel.addEventListener("click", requestClose);
     const done = embedEl("button", modalBtnCss, "Done");
     for (const btn of [cancel, done]) {
       btn.addEventListener("mouseenter", () => { btn.style.background = "#444"; });
@@ -305,29 +485,39 @@ export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
       commit(big.value);
       closeModal();
     });
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) closeModal();
-    });
     modal.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeModal();
+      if (e.key === "Escape") requestClose();
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         commit(big.value);
         closeModal();
       }
     });
     row.append(cancel, done);
-    box.append(heading, hint, big, row);
+    box.append(header, big, row);
     modal.append(box);
     document.body.appendChild(modal);
     big.focus?.();
   };
+  // Enter belongs to the expand editor (multi-line); paste stays plain
+  // text so no markup can enter the one-line field.
+  area.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.preventDefault();
+  });
+  area.addEventListener("paste", (e) => {
+    e.preventDefault();
+    const text = e.clipboardData?.getData?.("text/plain") ?? "";
+    if (text && document.execCommand?.("insertText", false, text)) return;
+    if (text) commit(currentValue + text);
+  });
+  area.addEventListener("blur", () => { area.scrollLeft = 0; });
+  area.addEventListener("contextmenu", (e) => e.stopPropagation());
   const copyBtn = makeButton("⧉", "Copy to clipboard", async () => {
     const ok = await copyEmbedText(area.value, globalThis.navigator, document);
     copyBtn.textContent = ok ? "✓" : "✕";
     setTimeout(() => { copyBtn.textContent = "⧉"; }, 1200);
   });
   const expandBtn = makeButton("⤢", "Expand editor", openExpand);
-  area.addEventListener("input", () => commit(area.value));
+  area.addEventListener("input", () => commit(String(area.textContent ?? "")));
   for (const el of [root, area]) {
     el.addEventListener("pointerdown", (e) => e.stopPropagation());
   }
@@ -526,8 +716,8 @@ function createFieldPopupMenu(node, getCurrentFields, onToggleField, onBulkActio
     z-index: 99999;
     min-width: 184px;
     max-width: 228px;
-    max-height: 360px;
-    overflow-y: auto;
+    max-height: calc(100vh - 16px);
+    overflow: hidden;
     overscroll-behavior: contain;
     background: #23272e;
     border: 1px solid #4a90d9;
@@ -581,7 +771,7 @@ function createFieldPopupMenu(node, getCurrentFields, onToggleField, onBulkActio
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 3px 9px;
+        padding: 2px 9px;
         cursor: pointer;
         user-select: none;
         font-size: 10.5px;
@@ -626,7 +816,7 @@ function createFieldPopupMenu(node, getCurrentFields, onToggleField, onBulkActio
         display: block;
         width: 100%;
         text-align: left;
-        padding: 3px 9px;
+        padding: 2px 9px;
         border: none;
         background: transparent;
         color: #c2cbd6;
@@ -892,7 +1082,7 @@ export function setupSaverUI(nodeType) {
     previewLabel.style.cssText = "flex: 0 0 auto; color: #7d7d7d;";
     const previewPath = document.createElement("span");
     previewPath.style.cssText =
-      "flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;";
+      "flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap;";
     previewLine.append(previewLabel, previewPath);
     let appliedPreviewMarginTop = null;
     let appliedEmbedMarginTop = null;
@@ -1075,7 +1265,7 @@ export function setupSaverUI(nodeType) {
     lowerDOM.style.justifyContent = "flex-start";
     lowerDOM.style.gap = "6px";
     lowerDOM.style.padding = "8px 10px";
-    lowerDOM.style.background = "#252525";
+    lowerDOM.style.background = "#202121";
     // Panels scroll internally so record count never grows the node.
     lowerDOM.style.overflowY = "hidden";
     lowerDOM.style.overflowX = "hidden";
@@ -1204,8 +1394,11 @@ export function setupSaverUI(nodeType) {
       renderRows(imagePanel, vm.imageItems, fallback);
       renderRows(statusPanel, vm.statusItems, fallback);
       historyView.render(vm.history);
-      previewPath.textContent = textOrFallback(vm.previewPath, fallback);
-      previewLine.title = `${previewPath.textContent}\n${vm.previewTooltip || ""}`;
+      const fullPreview = textOrFallback(vm.previewPath, fallback);
+      const maxWidth = previewPath.clientWidth > 0
+        ? Math.max(24, Math.floor(previewPath.clientWidth / 5.2)) : 58;
+      previewPath.textContent = truncateExamplePath(fullPreview, maxWidth);
+      previewLine.title = `${fullPreview}\n${vm.previewTooltip || ""}`;
       void activeTab;
     };
 

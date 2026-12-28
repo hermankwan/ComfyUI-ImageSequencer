@@ -2,12 +2,14 @@
 // web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 // @layer core
-// @version v1.0.5.20261222.2 | @date 2026-12-22 | Loader/Queuer/Saver width 370; Queuer height matches Loader
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Legacy bottom gap equals sides all nodes; release comment polish
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
 const DEFAULT_SIDE_GAP = 10;
-const DEFAULT_BOTTOM_GAP = 24;
+const DEFAULT_BOTTOM_GAP = DEFAULT_SIDE_GAP;
 const VUE_BOTTOM_PAD = 10;
+// Legacy widget.y excludes the host title inset, so reserve it on top of bottomGap.
+export const LEGACY_BOTTOM_COMPENSATION = 10;
 const VUE_NODES_SETTING_ID = "Comfy.VueNodes.Enabled";
 
 // Loader, Queuer and Saver share one initial width; the Viewer keeps a
@@ -16,9 +18,9 @@ export const INITIAL_NODE_WIDTH = 370;
 export const VIEWER_INITIAL_NODE_WIDTH = 500;
 // The Timer is a compact clock, so it starts narrower than the other nodes.
 export const TIMER_INITIAL_NODE_WIDTH = 280;
-// Loader and Queuer start at the same height in both renderers.
-export const LOADER_QUEUER_INITIAL_HEIGHT = 520;
-export const QUEUER_INITIAL_HEIGHT = LOADER_QUEUER_INITIAL_HEIGHT;
+// Loader starts at the Saver height for the prompt editor; Queuer stays compact.
+export const LOADER_INITIAL_HEIGHT = 636;
+export const QUEUER_INITIAL_HEIGHT = 520;
 // One empty dropzone line shared by the Loader view and its status engine.
 export const LOADER_DROPZONE_EMPTY_TEXT = "Drag & drop folder / files here";
 
@@ -139,7 +141,7 @@ function ensureDomboxStyles() {
       min-width: 0;
       min-height: 28px;
       padding: 5px 10px;
-      background: #252525;
+      background: #202121;
       font-size: 11.5px;
       line-height: 1.35;
       color: #a8a8a8;
@@ -757,7 +759,7 @@ export function createNodeUIDOMBox(node, options = {}) {
     const nodeW = getNodeWidth(sz);
     const effectiveSideGap = Math.max(0, sideGap);
     const innerW = Math.max(0, Math.round(nodeW - effectiveSideGap * 2));
-    const availH = desiredHeight(sz);
+    const availH = Math.max(0, desiredHeight(sz) - LEGACY_BOTTOM_COMPENSATION);
 
     const key = `${innerW}:${availH}:${isBothHidden() ? "hidden" : "shown"}`;
     if (key === lastAppliedKey) return;

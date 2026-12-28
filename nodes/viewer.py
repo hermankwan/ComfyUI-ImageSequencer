@@ -2,7 +2,7 @@
 # nodes/viewer.py
 # A/B image preview node; sourceless frames cache as scoped display copies.
 # @layer backend
-# @version v1.0.5.20261222.1 | @date 2026-12-22 | directory input; IMAGE_PATH output removed
+# @version v1.1.0.20261227.1 | @date 2026-12-27 | Prompt folder DIRECTORY label; release comment polish
 
 from __future__ import annotations
 
@@ -15,7 +15,11 @@ import torch
 from PIL import Image
 
 from ..modules import cache_store
-from ..modules.member_source import resolve_source_path
+from ..modules.member_source import (
+    directory_input_is_prompt_folder,
+    resolve_member_prompt,
+    resolve_source_path,
+)
 from ..modules.path_registry import register_sources
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -184,9 +188,14 @@ class ImageSeqViewer:
         member = _is_member(prompt, unique_id)
         # A wired DIRECTORY names no file; member inference resolves the
         # current frame so the source side can match and show its size.
+        raw_directory = directory or image_path or ""
+        prompt_folder_directory = directory_input_is_prompt_folder(
+            prompt, unique_id, raw_directory,
+        )
         clean_path = resolve_source_path(
-            directory or image_path or "", prompt, unique_id, ("image_a", "image_b"),
+            raw_directory, prompt, unique_id, ("image_a", "image_b"),
             _member_step(prompt, unique_id),
+            directory_is_label_only=prompt_folder_directory,
         )
         # Step identity is internal: member prompts carry the Queuer index,
         # generic runs append after the scope's last cached frame.
@@ -206,6 +215,19 @@ class ImageSeqViewer:
             "batch_count": [int(image_a.shape[0]) if image_a.ndim == 4 else 1],
         }
         ui["batch_count_a"] = ui["batch_count"]
+        prompt_entry = resolve_member_prompt(
+            prompt, unique_id, ("image_a", "image_b"), safe_step
+        )
+        if prompt_entry["prompt"]:
+            ui["prompt_name"] = [prompt_entry["name"]]
+            ui["prompt_text"] = [prompt_entry["prompt"]]
+        if prompt_folder_directory and not clean_path:
+            # Pure txt2img: the prompt folder is the frame's source folder,
+            # shown as source_dir without inventing a source file.
+            prompt_dir = str(raw_directory).replace("\\", "/").rstrip("/")
+            if prompt_dir and prompt_dir.rsplit("/", 1)[-1].casefold() != "prompts":
+                ui["source_dir"] = [prompt_dir]
+                ui["source_folder"] = [prompt_dir.rsplit("/", 1)[-1]]
         if clean_path:
             ui["source_path"] = [clean_path]
             if "/" in clean_path:

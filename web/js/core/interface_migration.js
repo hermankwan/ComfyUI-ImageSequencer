@@ -2,36 +2,37 @@
 // web/js/core/interface_migration.js
 // Legacy slot migration: removed IMAGE_PATH, directory rename, mixed Queuer slots, Loader output order.
 // @layer core
-// @version v1.0.5.20261222.4 | @date 2026-12-22 | Loader output_method first; legacy widget values rotate by name
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Slot order: Loader TOTAL last, Queuer prompts before total, PROMPT before INDEX/MAX_TOTAL; release comment polish
 
 import { applyQueuerSlotLabels, queuerSlotInputLabel } from "./membership.js";
 
 // New output order per node; a legacy name absent here was removed and its
 // links are dropped, never rebound onto a different slot by index. Loader
-// order is SEQUENCE, IMAGE, TOTAL, DIRECTORY; legacy workflows carry
-// IMAGE first, so their links remap by serialized output name.
+// order is SEQUENCE, IMAGE, DIRECTORY, PROMPTS, TOTAL and Queuer order is
+// IMAGE_1..5, PROMPT, INDEX, MAX_TOTAL; legacy workflows carry other
+// orders, so their links remap by serialized output name.
 export const LEGACY_OUTPUT_MAPS = Object.freeze({
   ImageSeqLoader: Object.freeze({
-    SEQUENCE: 0, IMAGE: 1, TOTAL: 2, DIRECTORY: 3,
+    SEQUENCE: 0, IMAGE: 1, DIRECTORY: 2, PROMPTS: 3, TOTAL: 4,
   }),
   ImageSeqQueuer: Object.freeze({
-    IMAGE_1: 0, IMAGE_2: 1, IMAGE_3: 2, IMAGE_4: 3, IMAGE_5: 4, INDEX: 5, MAX_TOTAL: 6,
+    IMAGE_1: 0, IMAGE_2: 1, IMAGE_3: 2, IMAGE_4: 3, IMAGE_5: 4, PROMPT: 5, INDEX: 6, MAX_TOTAL: 7,
   }),
   ImageSeqViewer: Object.freeze({ IMAGE: 0 }),
   ImageSeqSaver: Object.freeze({ IMAGE: 0, REPORT: 1 }),
 });
 
 const NEW_OUTPUT_NAMES = Object.freeze({
-  ImageSeqLoader: Object.freeze(["SEQUENCE", "IMAGE", "TOTAL", "DIRECTORY"]),
-  ImageSeqQueuer: Object.freeze(["IMAGE_1", "IMAGE_2", "IMAGE_3", "IMAGE_4", "IMAGE_5", "INDEX", "MAX_TOTAL"]),
+  ImageSeqLoader: Object.freeze(["SEQUENCE", "IMAGE", "DIRECTORY", "PROMPTS", "TOTAL"]),
+  ImageSeqQueuer: Object.freeze(["IMAGE_1", "IMAGE_2", "IMAGE_3", "IMAGE_4", "IMAGE_5", "PROMPT", "INDEX", "MAX_TOTAL"]),
   ImageSeqViewer: Object.freeze(["IMAGE"]),
   ImageSeqSaver: Object.freeze(["IMAGE", "REPORT"]),
 });
 
 const NEW_OUTPUT_TYPES = Object.freeze({
-  SEQUENCE: "STRING", IMAGE: "IMAGE", TOTAL: "INT", DIRECTORY: "STRING",
+  SEQUENCE: "STRING", IMAGE: "IMAGE", TOTAL: "INT", DIRECTORY: "STRING", PROMPTS: "STRING",
   IMAGE_1: "IMAGE", IMAGE_2: "IMAGE", IMAGE_3: "IMAGE", IMAGE_4: "IMAGE", IMAGE_5: "IMAGE",
-  INDEX: "INT", MAX_TOTAL: "INT", REPORT: "STRING",
+  INDEX: "INT", MAX_TOTAL: "INT", PROMPT: "STRING", REPORT: "STRING",
 });
 
 // Our own grey mark from the retired Queuer pair grey and the Loader
@@ -200,7 +201,7 @@ export function renameLegacyDirectoryInput(node) {
 const LEGACY_QUEUER_INPUT_RE = /^(image|sequence)_([1-5])$/;
 const NEW_QUEUER_SOCKETS = Object.freeze([
   "sequence_image_1", "sequence_image_2", "sequence_image_3",
-  "sequence_image_4", "sequence_image_5", "total",
+  "sequence_image_4", "sequence_image_5", "prompts", "total",
 ]);
 
 export function planLegacyQueuerInputMigration(serializedInputs) {
@@ -209,7 +210,18 @@ export function planLegacyQueuerInputMigration(serializedInputs) {
     LEGACY_QUEUER_INPUT_RE.test(String(input?.name || "")) || input?.name === "max_total");
   const mixed = serializedInputs.filter((input) =>
     /^sequence_image_[1-5]$/.test(String(input?.name || "")));
-  if (legacy.length === 0 && mixed.length >= 5) return null;
+  const hasPrompt = serializedInputs.some((input) => input?.name === "prompts");
+  const hasLegacyPrompt = serializedInputs.some((input) => input?.name === "prompt_sequence");
+  // Socket rows already in the new order need nothing; a pure reorder
+  // (total before prompts in earlier builds) still plans a migration so
+  // the rows and their link target slots swap by name, links preserved.
+  const socketOrder = serializedInputs
+    .map((input) => String(input?.name || ""))
+    .filter((name) => NEW_QUEUER_SOCKETS.includes(name));
+  const socketsOrdered = socketOrder.length === NEW_QUEUER_SOCKETS.length &&
+    socketOrder.every((name, i) => name === NEW_QUEUER_SOCKETS[i]);
+  if (legacy.length === 0 && mixed.length >= 5 && hasPrompt && !hasLegacyPrompt &&
+      socketsOrdered) return null;
   if (legacy.length === 0 && mixed.length === 0) return null;
   const slotLinks = [null, null, null, null, null];
   const dropped = [];
@@ -229,7 +241,16 @@ export function planLegacyQueuerInputMigration(serializedInputs) {
   }
   const totalInput = legacy.find((input) => input?.name === "max_total") ||
     serializedInputs.find((input) => input?.name === "total");
-  return { slotLinks, totalLink: totalInput?.link ?? null, dropped };
+  // prompt_sequence was the early name; its link moves onto prompts.
+  const promptsInput = serializedInputs.find((input) => input?.name === "prompts");
+  const legacyPromptInput = serializedInputs.find((input) => input?.name === "prompt_sequence");
+  const promptInput = promptsInput?.link != null ? promptsInput : (legacyPromptInput || promptsInput);
+  // Both rows wired: prompts wins, the leftover prompt_sequence link drops.
+  if (promptsInput?.link != null && legacyPromptInput?.link != null &&
+      legacyPromptInput.link !== promptsInput.link) {
+    dropped.push(legacyPromptInput.link);
+  }
+  return { slotLinks, totalLink: totalInput?.link ?? null, promptLink: promptInput?.link ?? null, dropped };
 }
 
 export function applyLegacyQueuerInputMigration(node, plan) {
@@ -250,6 +271,7 @@ export function applyLegacyQueuerInputMigration(node, plan) {
   const kept = current.filter((input) =>
     !LEGACY_QUEUER_INPUT_RE.test(String(input?.name || "")) &&
     input?.name !== "max_total" &&
+    input?.name !== "prompt_sequence" &&
     !NEW_QUEUER_SOCKETS.includes(input?.name));
   const sockets = NEW_QUEUER_SOCKETS.map((name, i) => {
     const existing = current.find((input) => input?.name === name) || {};
@@ -257,9 +279,11 @@ export function applyLegacyQueuerInputMigration(node, plan) {
     return {
       ...existing,
       name,
-      type: name === "total" ? "INT" : "*",
-      link: name === "total" ? plan.totalLink : plan.slotLinks[i],
-      ...(slot ? { label: queuerSlotInputLabel(slot), localized_name: queuerSlotInputLabel(slot) } : {}),
+      type: name === "total" ? "INT" : name === "prompts" ? "STRING" : "*",
+      link: name === "total" ? plan.totalLink
+        : name === "prompts" ? (plan.promptLink ?? existing.link ?? null)
+        : plan.slotLinks[i],
+      ...(slot ? { label: queuerSlotInputLabel(slot), localized_name: queuerSlotInputLabel(slot) } : name === "prompts" ? { label: "prompts", localized_name: "prompts" } : {}),
     };
   });
   for (const socket of sockets) clearGreyMarks(socket);

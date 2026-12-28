@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.0.5.20261222.4 | @date 2026-12-22 | default height matches Loader in both renderers
+// @version v1.1.0.20261227.4 | @date 2026-12-27 | Resetting feedback; release comment polish
 
 import { MODE } from "../core/hub.js";
 import {
@@ -198,7 +198,7 @@ function ensureQueuerStyles() {
       font-family: ${MONO_FONT};
       font-size: 10.5px;
       line-height: 1.4;
-      color: #c8d2dc;
+      color: #949495;
       white-space: pre-line;
       overflow-wrap: anywhere;
     }
@@ -415,6 +415,7 @@ export function setupQueuerUI(nodeType) {
 
       btnRescan.disabled = !!vm.rescanDisabled;
       btnReset.disabled = !!vm.resetDisabled;
+      btnReset.textContent = vm.resetLabel || "Reset";
 
       summaryEl.textContent =
         vm.summaryText || `• ${formatQueuerSlotSummary()}\n• Index: 0`;

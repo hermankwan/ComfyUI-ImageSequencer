@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "red_dress_window",
+      "prompt": "a woman in an elegant red dress standing by a tall window, soft morning light, photorealistic, detailed fabric texture"
+    },
+    {
+      "name": "mountain_lake_sunrise",
+      "prompt": "a calm mountain lake at sunrise, mist over still water, snow-capped peaks reflected on the surface, landscape photography"
+    },
+    {
+      "name": "cyberpunk_street_rain",
+      "prompt": "a rainy cyberpunk street at night, neon signs reflecting on wet pavement, a lone figure with a transparent umbrella, cinematic lighting"
+    },
+    {
+      "name": "cozy_reading_corner",
+      "prompt": "a cozy reading corner with a leather armchair, warm lamp light, bookshelves and a cup of tea,\nrain on the window behind, quiet afternoon atmosphere, interior photography"
+    },
+    {
+      "name": "desert_caravan_dusk",
+      "prompt": "a camel caravan crossing golden desert dunes at dusk, long shadows, warm orange sky, wide cinematic composition"
+    },
+    {
+      "name": "studio_product_watch",
+      "prompt": "a luxury wristwatch product photograph on dark slate, dramatic side lighting, water droplets on the glass, macro detail, advertising style"
+    }
+  ]
+}

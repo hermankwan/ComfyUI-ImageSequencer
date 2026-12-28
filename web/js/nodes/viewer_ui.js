@@ -2,7 +2,7 @@
 // web/js/nodes/viewer_ui.js
 // View and UI layer for ImageSeqViewer (Stage + Filmstrip + A/B Wipe/Toggle + High-Res Zoom/Pan).
 // @layer ui
-// @version v1.0.5.20261221.1 | @date 2026-12-21 | Filmstrip thumb failure fallback and retry
+// @version v1.1.0.20261225.1 | @date 2026-12-25 | Stage upper and filmstrip lower container colours
 
 import { createNodeUIDOMBox, VIEWER_INITIAL_NODE_WIDTH } from "../core/dombox.js";
 import { hasBothABInputsConnected } from "./viewer_inputs.js";
@@ -90,7 +90,7 @@ function ensureViewerStyles() {
       flex: 1 1 auto;
       min-width: 0;
       min-height: 60px;
-      background: #1d1d1d;
+      background: #2d2d2d;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -336,7 +336,7 @@ function ensureViewerStyles() {
       align-items: center;
       gap: 4px;
       padding: 4px 6px;
-      background: #252525;
+      background: #202121;
       border-top: 1px solid #303030;
       flex: 0 0 auto;
       overscroll-behavior: contain;

@@ -2,7 +2,7 @@
 # routes.py
 # HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
 # @layer backend
-# @version v1.0.5.20261222.3 | @date 2026-12-22 | Unsaved Workflow placeholder never marks ever_saved
+# @version v1.1.0.20261227.7 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
 
 from __future__ import annotations
 
@@ -58,6 +58,18 @@ from .modules.snapshot_store import (
 )
 from .modules import cache_store, upload_store
 from .modules.saver_open import open_saved_image
+from .modules.prompt_sequence import (
+    PromptFormatError,
+    list_prompt_files,
+    parse_import_text,
+    parse_prompts_document,
+    parse_single_document,
+    is_multi_document,
+    scan_prompt_directory,
+    join_prompt_files,
+    split_prompt_file,
+    write_prompt_file,
+)
 from .modules.models import IMAGE_EXTS, THUMB_DEFAULT, THUMB_MAX, THUMB_MIN
 from .modules.path_registry import (
     add_material_root,
@@ -259,6 +271,24 @@ def _get_comfy_root_and_input() -> tuple[str, str]:
     return comfy_root, input_dir
 
 
+def _package_prompts_dir() -> str:
+    return str(Path(__file__).resolve().parent / "prompts")
+
+
+def _resolve_prompt_target(raw_dir: str) -> str:
+    """Prompt folders never fall back to the image input directory.
+
+    An empty prompt browse starts at the bundled prompts example folder
+    (browsing only; it becomes the prompt folder only via the check
+    button or the native picker). Prompt read/write callers reject an
+    empty dir before resolving.
+    """
+    if not str(raw_dir or "").strip():
+        bundled = _package_prompts_dir()
+        return bundled if os.path.isdir(bundled) else _get_comfy_root_and_input()[0]
+    return _resolve_browse_target(raw_dir)
+
+
 def _resolve_browse_target(raw_dir: str) -> str:
     comfy_root, input_dir = _get_comfy_root_and_input()
     cleaned = _normalize_nfc(normalize_dir(raw_dir)).strip().strip('"').strip("'")
@@ -284,7 +314,9 @@ def _resolve_browse_target(raw_dir: str) -> str:
 
 
 def _shorten_stem_if_needed(stem: str, max_len: int = MAX_STEM_LEN) -> str:
-    clean_stem = _normalize_nfc(stem).strip() or "img"
+    clean_stem = _normalize_nfc(stem).strip()
+    if not clean_stem:
+        return ""
     if len(clean_stem) <= max_len:
         return clean_stem
     digest = hashlib.sha1(clean_stem.encode("utf-8", errors="ignore")).hexdigest()[:6]
@@ -453,8 +485,8 @@ def _resolve_servable_image(raw_path: str) -> str | None:
             ).parts
         except ValueError:
             return None
-        # Scoped uploads are input/iseq/<workflowUid>/<nodeUid>/<folder>/...
-        if len(parts) >= 4 and _valid_scope_token(parts[0]) and _valid_scope_token(parts[1]):
+        # Scoped uploads are input/iseq/<workflowUid>/<nodeUid>/[folder/]...
+        if len(parts) >= 3 and _valid_scope_token(parts[0]) and _valid_scope_token(parts[1]):
             return path
     return None
 
@@ -522,13 +554,13 @@ def _valid_scope_token(raw: Any) -> str:
     return upload_store.valid_scope_token(raw)
 
 
-def _workflow_path_exists(raw_path: str) -> bool:
+def _resolve_workflow_file(raw_path: str) -> str:
     cleaned = _normalize_nfc(str(raw_path or "")).strip().strip('"').strip("'")
     if not cleaned or not cleaned.lower().endswith(".json"):
-        return False
+        return ""
     expanded = os.path.expanduser(cleaned.replace("\\", "/"))
     if os.path.isabs(expanded):
-        return os.path.isfile(expanded)
+        return expanded if os.path.isfile(expanded) else ""
     comfy_root, _input_dir = _get_comfy_root_and_input()
     candidates = [
         os.path.join(comfy_root, expanded),
@@ -537,7 +569,48 @@ def _workflow_path_exists(raw_path: str) -> bool:
         os.path.join(comfy_root, "user", "default", "workflows", expanded),
         os.path.join(os.getcwd(), expanded),
     ]
-    return any(os.path.isfile(candidate) for candidate in candidates)
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _workflow_path_exists(raw_path: str) -> bool:
+    return bool(_resolve_workflow_file(raw_path))
+
+
+def _workflow_file_identity_uid(path: str) -> str:
+    """Identity stamped in a workflow file: extra UID, else unanimous node owner."""
+    try:
+        if not path or os.path.getsize(path) > 32 * 1024 * 1024:
+            return ""
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except Exception:
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    extra = doc.get("extra") if isinstance(doc.get("extra"), dict) else {}
+    uid = _sanitize_token(str(extra.get("iseq_workflow_uid") or "").strip())
+    if uid:
+        return uid
+    owners = set()
+    for node in doc.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        owner = _sanitize_token(str(props.get("iseq_owner_workflow_uid") or "").strip())
+        if owner:
+            owners.add(owner)
+    return owners.pop() if len(owners) == 1 else ""
+
+
+def _workflow_path_info(raw_path: str) -> dict[str, Any]:
+    resolved = _resolve_workflow_file(raw_path)
+    return {
+        "exists": bool(resolved),
+        "workflow_uid": _workflow_file_identity_uid(resolved) if resolved else "",
+    }
 
 
 @routes.post("/iseq/identity/path_exists")
@@ -548,7 +621,8 @@ async def iseq_identity_path_exists(request: web.Request) -> web.Response:
         return _json_error("Invalid JSON payload", status=400)
     if not isinstance(payload, dict):
         return _json_error("Invalid payload object", status=400)
-    return web.json_response({"ok": True, "exists": await _blocking(_workflow_path_exists, payload.get("path", ""))})
+    info = await _blocking(_workflow_path_info, payload.get("path", ""))
+    return web.json_response({"ok": True, **info})
 
 
 def _list_sync(query: dict[str, str]) -> web.Response:
@@ -590,10 +664,22 @@ async def iseq_list(request: web.Request) -> web.Response:
     return await _blocking(_list_sync, dict(request.query))
 
 
-def _browse_sync(query: dict[str, str]) -> web.Response:
-    directory = _resolve_browse_target(query.get("dir", ""))
+def _browse_sync(query: dict[str, str], kind_override: str | None = None) -> web.Response:
+    # Prompt browsing is decoupled from images: an empty prompt dir
+    # starts at the bundled prompts folder, never ComfyUI input. The
+    # dedicated /iseq/browse-prompts endpoint forces kind="prompts" so a
+    # stale backend can never silently serve the image input folder.
+    kind = kind_override or query.get("kind")
+    directory = (
+        _resolve_prompt_target(query.get("dir", ""))
+        if kind == "prompts"
+        else _resolve_browse_target(query.get("dir", ""))
+    )
     if not os.path.isdir(directory):
         return _json_error(f"Directory does not exist: {directory!r}", status=404)
+    if kind == "prompts" and not str(query.get("dir", "")).strip():
+        # Bundled example folder is package-owned; browsing it needs no grant.
+        register_sources(dirs=[directory])
     gate = _browse_gate(directory)
     if gate is not None:
         return gate
@@ -618,7 +704,11 @@ def _browse_sync(query: dict[str, str]) -> web.Response:
                         "size": 0,
                     }
                 )
-            elif entry.is_file() and is_supported_ext(entry.name, IMAGE_EXTS):
+            elif entry.is_file() and (
+                entry.name.lower().endswith(".json")
+                if kind == "prompts"
+                else is_supported_ext(entry.name, IMAGE_EXTS)
+            ):
                 files.append(
                     {
                         "name": _normalize_nfc(entry.name),
@@ -632,8 +722,15 @@ def _browse_sync(query: dict[str, str]) -> web.Response:
 
     dirs.sort(key=lambda item: item["name"].lower())
     files.sort(key=lambda item: item["name"].lower())
+    # Prompt JSON files are not image sources; only the folder grant is
+    # registered so tree navigation can continue from here.
     register_sources(
-        files=[os.path.join(directory, f["name"]) for f in files], dirs=[directory]
+        files=(
+            []
+            if kind == "prompts"
+            else [os.path.join(directory, f["name"]) for f in files]
+        ),
+        dirs=[directory],
     )
 
     norm_dir = _normalize_nfc(os.path.abspath(directory)).replace("\\", "/")
@@ -658,6 +755,11 @@ def _browse_sync(query: dict[str, str]) -> web.Response:
 @routes.get("/iseq/browse")
 async def iseq_browse(request: web.Request) -> web.Response:
     return await _blocking(_browse_sync, dict(request.query))
+
+
+@routes.get("/iseq/browse-prompts")
+async def iseq_browse_prompts(request: web.Request) -> web.Response:
+    return await _blocking(_browse_sync, dict(request.query), "prompts")
 
 
 def _thumb_sync(query: dict[str, str]) -> web.Response:
@@ -828,8 +930,8 @@ async def iseq_roots_post(request: web.Request) -> web.Response:
     return _json_error("Unknown action", status=400)
 
 
-def _native_pick_folder(start_dir: str) -> str:
-    """Open the OS folder dialog on the server machine; raise RuntimeError when unavailable."""
+def _native_pick_folder(start_dir: str, kind: str = "images", mode: str = "") -> tuple[str, str]:
+    """Open the OS dialog; return (folder, chosen prompt JSON name or '')."""
     if sys.platform not in ("win32", "linux"):
         raise RuntimeError(f"native picker unsupported on {sys.platform}")
     if sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
@@ -843,27 +945,61 @@ def _native_pick_folder(start_dir: str) -> str:
         root.attributes("-topmost", True)
     except Exception:
         pass
+    picked_file_name = ""
     try:
-        picked = filedialog.askdirectory(
-            initialdir=start_dir if start_dir and os.path.isdir(start_dir) else None,
-            mustexist=True,
-            title="Select image folder",
-        )
+        if kind == "prompts" and mode == "folder":
+            # New prompt file dialog: a real folder dialog (an empty
+            # folder is a valid target for a brand-new JSON file).
+            picked = filedialog.askdirectory(
+                initialdir=start_dir if start_dir and os.path.isdir(start_dir) else None,
+                mustexist=True,
+                title="Select prompt folder",
+            )
+        elif kind == "prompts":
+            # A folder dialog hides files, so prompt JSON was invisible and
+            # picking the bundled prompts folder looked empty. Pick a prompt
+            # JSON file instead (JSON filter); its folder is the prompt
+            # folder, so choosing the bundled prompts.json loads the template.
+            initial = start_dir if start_dir and os.path.isdir(start_dir) else None
+            picked_file = filedialog.askopenfilename(
+                initialdir=initial,
+                initialfile="prompts.json" if initial and os.path.isfile(os.path.join(initial, "prompts.json")) else None,
+                title="Select prompts folder (pick a prompt JSON file)",
+                filetypes=[("Prompt JSON", "*.json"), ("All files", "*.*")],
+            )
+            picked = os.path.dirname(picked_file) if picked_file else ""
+            # Keep the chosen file: its folder merges every JSON, so
+            # without the name the editor cannot make this file current
+            # and falls back to the folder's first (template) entry.
+            picked_file_name = os.path.basename(picked_file) if picked_file else ""
+        else:
+            picked = filedialog.askdirectory(
+                initialdir=start_dir if start_dir and os.path.isdir(start_dir) else None,
+                mustexist=True,
+                title="Select image folder",
+            )
     finally:
         root.destroy()
-    return str(picked or "")
+    return str(picked or ""), picked_file_name
 
 
-@routes.post("/iseq/pick-folder")
-async def iseq_pick_folder(request: web.Request) -> web.Response:
+async def _pick_folder_response(request: web.Request, kind_override: str | None = None) -> web.Response:
     try:
         payload = await request.json()
     except Exception:
         payload = {}
     start_dir = str(payload.get("dir") or "") if isinstance(payload, dict) else ""
+    kind = kind_override or (str(payload.get("kind") or "images") if isinstance(payload, dict) else "images")
+    mode = str(payload.get("mode") or "") if isinstance(payload, dict) else ""
+    if mode not in ("", "folder"):
+        mode = ""
+    if kind not in ("images", "prompts"):
+        kind = "images"
+    if kind == "prompts" and not start_dir:
+        start_dir = _package_prompts_dir()
     try:
-        picked = await asyncio.wait_for(
-            asyncio.to_thread(_native_pick_folder, start_dir), timeout=180
+        picked, picked_file = await asyncio.wait_for(
+            asyncio.to_thread(_native_pick_folder, start_dir, kind, mode), timeout=180
         )
     except asyncio.TimeoutError:
         return web.json_response(
@@ -896,8 +1032,22 @@ async def iseq_pick_folder(request: web.Request) -> web.Response:
     except ValueError as exc:
         return web.json_response({"ok": False, "code": "invalid_material_root", "error": str(exc)}, status=400)
     return web.json_response(
-        {"ok": True, "dir": _normalize_nfc(picked_dir).replace(chr(92), "/"), "added_as_root": True}
+        {"ok": True, "kind": kind, "mode": mode, "dir": _normalize_nfc(picked_dir).replace(chr(92), "/"),
+         "file": _normalize_nfc(picked_file), "added_as_root": True}
     )
+
+
+@routes.post("/iseq/pick-folder")
+async def iseq_pick_folder(request: web.Request) -> web.Response:
+    return await _pick_folder_response(request)
+
+
+# Dedicated prompt endpoint: forces the JSON-filtered prompt picker, so
+# an old backend process 404s instead of opening the image
+# folder dialog; the frontend then tells the user to restart ComfyUI.
+@routes.post("/iseq/pick-prompt-folder")
+async def iseq_pick_prompt_folder(request: web.Request) -> web.Response:
+    return await _pick_folder_response(request, "prompts")
 
 
 @routes.post("/iseq/upload")
@@ -993,21 +1143,24 @@ def _upload_commit_sync(fields, pending, input_dir, workflow_uid, node_uid) -> w
         raw_source = fields.get("source_folder") or ""
         if not raw_source:
             first_parts = validated[0][0].split("/")
-            raw_source = first_parts[0] if len(first_parts) > 1 else "upload"
+            raw_source = first_parts[0] if len(first_parts) > 1 else ""
+        # Folder-less files store directly in the node scope: iseq itself is
+        # the upload folder, no synthetic "upload" segment is created.
         source_folder = _shorten_stem_if_needed(
             re.sub(
                 r'[<>:"|?*\x00-\x1f/\\]',
                 "_",
                 os.path.basename(raw_source.replace(chr(92), "/")),
-            ).strip(" .")
-            or "upload",
+            ).strip(" ."),
             max_len=40,
         )
+        if source_folder == "upload":
+            source_folder = ""
 
         scope_dir = os.path.join(input_dir, "iseq", workflow_uid, node_uid)
-        target_dir = os.path.join(scope_dir, source_folder)
+        target_dir = os.path.join(scope_dir, source_folder) if source_folder else scope_dir
         staging_dir = os.path.join(scope_dir, f".staging-{uuid.uuid4().hex}")
-        staging_target = os.path.join(staging_dir, source_folder)
+        staging_target = os.path.join(staging_dir, source_folder) if source_folder else staging_dir
         os.makedirs(staging_target, exist_ok=True)
         saved_files: list[str] = []
         try:
@@ -1027,24 +1180,37 @@ def _upload_commit_sync(fields, pending, input_dir, workflow_uid, node_uid) -> w
                     )
                 with open(final_path, "wb") as f:
                     f.write(data_bytes)
+                rel_saved = os.path.relpath(final_path, staging_target)
                 saved_files.append(
                     _normalize_nfc(
-                        os.path.join("iseq", workflow_uid, node_uid, source_folder, os.path.relpath(final_path, staging_target))
+                        os.path.join("iseq", workflow_uid, node_uid, source_folder, rel_saved)
+                        if source_folder else
+                        os.path.join("iseq", workflow_uid, node_uid, rel_saved)
                     ).replace(chr(92), "/")
                 )
-            # Swap only after staging succeeded; roll the old folder back on failure.
-            backup_dir = os.path.join(scope_dir, f".old-{uuid.uuid4().hex}")
-            had_old = os.path.isdir(target_dir)
-            if had_old:
-                os.replace(target_dir, backup_dir)
-            try:
-                os.replace(staging_target, target_dir)
-            except Exception:
-                if had_old and os.path.isdir(backup_dir) and not os.path.isdir(target_dir):
-                    os.replace(backup_dir, target_dir)
-                raise
-            if had_old:
-                shutil.rmtree(backup_dir, ignore_errors=True)
+            if source_folder:
+                # Swap only after staging succeeded; roll the old folder back.
+                backup_dir = os.path.join(scope_dir, f".old-{uuid.uuid4().hex}")
+                had_old = os.path.isdir(target_dir)
+                if had_old:
+                    os.replace(target_dir, backup_dir)
+                try:
+                    os.replace(staging_target, target_dir)
+                except Exception:
+                    if had_old and os.path.isdir(backup_dir) and not os.path.isdir(target_dir):
+                        os.replace(backup_dir, target_dir)
+                    raise
+                if had_old:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                # Folder-less: move staged files into the scope root and drop
+                # the legacy synthetic upload folder; other source folders stay.
+                os.makedirs(scope_dir, exist_ok=True)
+                for rel_saved in saved_files:
+                    name = os.path.basename(rel_saved)
+                    os.replace(os.path.join(staging_target, name),
+                               os.path.join(scope_dir, name))
+                shutil.rmtree(os.path.join(scope_dir, "upload"), ignore_errors=True)
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -1058,6 +1224,7 @@ def _upload_commit_sync(fields, pending, input_dir, workflow_uid, node_uid) -> w
                 "files": saved_files,
                 "workflow_uid": workflow_uid,
                 "node_uid": node_uid,
+                # Storage segment only; folder-less files have no source folder.
                 "source_folder": source_folder,
             }
         )
@@ -1101,10 +1268,12 @@ async def iseq_delete(request: web.Request) -> web.Response:
             upload_store.delete_uploaded_files,
             input_dir, workflow_uid, node_uid, payload.get("files", []), reason,
         )
-    _LOG.info(
-        "iseq delete reason=%s workflow=%s loader=%s deleted=%s ok=%s",
-        reason, workflow_uid, node_uid, result.get("deleted"), result.get("ok"),
-    )
+    # Routine no-op cleanup (empty scope) stays out of the console.
+    if result.get("deleted") or not result.get("ok"):
+        _LOG.info(
+            "iseq delete reason=%s workflow=%s loader=%s deleted=%s ok=%s",
+            reason, workflow_uid, node_uid, result.get("deleted"), result.get("ok"),
+        )
     return web.json_response(result)
 
 
@@ -1137,7 +1306,7 @@ async def iseq_cache_refs(request: web.Request) -> web.Response:
             {
                 "ok": False,
                 "code": "cache_scope_not_found",
-                "error": "Cache scope does not exist or its owner does not match.",
+                "error": "Viewer cache not found.",
             },
             status=404,
         )
@@ -1307,7 +1476,7 @@ async def iseq_snapshot_state(request: web.Request) -> web.Response:
 
 def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
     action = str(payload.get("action") or "get").strip().lower()
-    if action not in ("get", "save", "clear", "delete_file", "adopt_lookup", "cleanup_orphans", "discard_workflow"):
+    if action not in ("get", "save", "clear", "clear_sections", "delete_file", "adopt_lookup", "cleanup_orphans", "discard_workflow"):
         return _json_error("Unknown action", status=400)
 
     if action in ("cleanup_orphans", "discard_workflow"):
@@ -1351,12 +1520,30 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
         )
         return web.json_response({"ok": True, **found})
     section = str(payload.get("section") or "").strip().lower()
-    if action != "delete_file" and section not in _VALID_SECTIONS:
+    if action not in ("delete_file", "clear_sections") and section not in _VALID_SECTIONS:
         return _json_error("Invalid snapshot section", status=400)
     clear_section_flag = bool(payload.get("clear_section"))
     raw_node_key = str(payload.get("node_key") or "").strip()
     node_uid = ""
-    if action != "delete_file" and not clear_section_flag:
+    # Batched Reset clear: many member sections plus the checkpoint in one
+    # mutation, instead of one whole-file rewrite per member.
+    batch_clears: list[tuple[str, str]] = []
+    if action == "clear_sections":
+        raw_clears = payload.get("clears") if isinstance(payload.get("clears"), list) else []
+        for entry in raw_clears[:64]:
+            if not isinstance(entry, dict):
+                continue
+            sec = str(entry.get("section") or "").strip().lower()
+            if sec not in _VALID_SECTIONS:
+                return _json_error("Invalid snapshot section", status=400)
+            uid = parse_legacy_section_key(sec, str(entry.get("node_key") or "")) or canonical_node_uid(str(entry.get("node_key") or ""), sec)
+            if not uid or uid.isdigit() or uid in ("default", "latest"):
+                return _json_error("Missing or invalid node_key", status=400)
+            if (sec, uid) not in batch_clears:
+                batch_clears.append((sec, uid))
+        if not batch_clears and not payload.get("clear_checkpoint"):
+            return _json_error("Nothing to clear", status=400)
+    if action not in ("delete_file", "clear_sections") and not clear_section_flag:
         node_uid = parse_legacy_section_key(section, raw_node_key) or canonical_node_uid(raw_node_key, section)
         if not node_uid or node_uid.isdigit() or node_uid in ("default", "latest"):
             return _json_error("Missing or invalid node_key", status=400)
@@ -1449,7 +1636,14 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
         )
 
         def apply(doc: dict[str, Any]) -> None:
-            if action == "save":
+            if action == "clear_sections":
+                for sec, uid in batch_clears:
+                    doc["sections"].setdefault(sec, {})[uid] = {
+                        **empty_section(sec), "node_uid": uid,
+                    }
+                if payload.get("clear_checkpoint"):
+                    doc["checkpoint"] = None
+            elif action == "save":
                 # A write that omits params keeps the stored member params;
                 # an explicit params object (even empty) replaces them, so
                 # clearing a section still clears its params.
@@ -1502,6 +1696,13 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
                 status=409,
             )
         register_snapshot_sources(doc)
+        for sec, uid in batch_clears:
+            if sec == "viewer":
+                _sync_viewer_cache_refs(
+                    resolved_uid, uid, doc["sections"].get(sec, {}).get(uid),
+                )
+        if payload.get("clear_checkpoint"):
+            _sync_checkpoint_cache_marks(resolved_uid, None, doc.get("members"))
         if section == "viewer" and node_uid:
             _sync_viewer_cache_refs(
                 resolved_uid,
@@ -1586,6 +1787,176 @@ async def iseq_saver_infofields(request: web.Request) -> web.Response:
     except Exception as exc:
         traceback.print_exc()
         return _json_error(f"Saver display config failed: {exc}")
+
+
+# --- Prompt JSON Files ---
+
+
+def _prompts_sync(query: dict[str, str]) -> web.Response:
+    if not str(query.get("dir", "")).strip():
+        return _json_error("A prompt directory is required.", status=400)
+    directory = _resolve_prompt_target(query.get("dir", ""))
+    if not os.path.isdir(directory):
+        return _json_error(f"Directory does not exist: {directory!r}", status=404)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
+    files = []
+    for name in list_prompt_files(directory):
+        path = os.path.join(directory, name)
+        entry: dict[str, Any] = {"name": name, "items": [], "error": "", "format": "multi" if name.lower() == "prompts.json" else "single"}
+        try:
+            with open(path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if name.lower() == "prompts.json" or is_multi_document(raw):
+                entry["format"] = "multi"
+                entry["items"] = parse_prompts_document(raw, name)
+            else:
+                entry["items"] = [parse_single_document(raw, name)]
+        except Exception as exc:
+            entry["error"] = str(exc)
+        files.append(entry)
+    try:
+        items = scan_prompt_directory(directory)
+        error = ""
+    except PromptFormatError as exc:
+        items, error = [], str(exc)
+    return web.json_response({
+        "ok": True,
+        "dir": _normalize_nfc(os.path.abspath(directory)).replace("\\", "/"),
+        "files": files,
+        "items": items,
+        "total": len(items),
+        "error": error,
+    })
+
+
+@routes.get("/iseq/prompts")
+async def iseq_prompts(request: web.Request) -> web.Response:
+    return await _blocking(_prompts_sync, dict(request.query))
+
+
+@routes.post("/iseq/prompts")
+async def iseq_prompts_write(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON body.")
+    if not str(payload.get("dir") or "").strip():
+        return _json_error("A prompt directory is required.", status=400)
+    directory = _resolve_prompt_target(str(payload.get("dir") or ""))
+    name = os.path.basename(str(payload.get("file") or ""))
+    if not name.lower().endswith(".json") or name.lower() == ".json":
+        return _json_error("A prompt directory and a .json file name are required.", status=400)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return _json_error("items must be an array.", status=400)
+    target = os.path.join(directory, name)
+    if os.path.exists(target) and payload.get("overwrite") is False:
+        return _json_error(f"{name} already exists; choose another name or overwrite it.", status=409)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fmt = str(payload.get("format") or "")
+        clean = write_prompt_file(target, items, multi=True if fmt == "multi" else False if fmt == "single" else None)
+    except (PromptFormatError, OSError) as exc:
+        return _json_error(str(exc), status=400)
+    return web.json_response({"ok": True, "file": name, "dir": _normalize_nfc(os.path.abspath(directory)).replace("\\", "/"), "items": clean})
+
+
+@routes.post("/iseq/prompts/split")
+async def iseq_prompts_split(request: web.Request) -> web.Response:
+    """Split one multi-entry prompt file into named single-prompt files."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON body.")
+    if not str(payload.get("dir") or "").strip():
+        return _json_error("A prompt directory is required.", status=400)
+    directory = _resolve_prompt_target(str(payload.get("dir") or ""))
+    if not os.path.isdir(directory):
+        return _json_error("A prompt directory is required.", status=400)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return _json_error("items must be an array.", status=400)
+    try:
+        files = split_prompt_file(directory, str(payload.get("file") or ""), items)
+    except (PromptFormatError, OSError) as exc:
+        return _json_error(str(exc), status=400)
+    return web.json_response({
+        "ok": True,
+        "files": files,
+        "dir": _normalize_nfc(os.path.abspath(directory)).replace("\\", "/"),
+    })
+
+
+@routes.post("/iseq/prompts/join")
+async def iseq_prompts_join(request: web.Request) -> web.Response:
+    """Join every prompt JSON in the folder into prompts.json."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON body.")
+    if not str(payload.get("dir") or "").strip():
+        return _json_error("A prompt directory is required.", status=400)
+    directory = _resolve_prompt_target(str(payload.get("dir") or ""))
+    if not os.path.isdir(directory):
+        return _json_error("A prompt directory is required.", status=400)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
+    items = payload.get("items")
+    files = payload.get("files")
+    if not isinstance(items, list) or not isinstance(files, list):
+        return _json_error("items and files must be arrays.", status=400)
+    try:
+        deleted = join_prompt_files(
+            directory, str(payload.get("file") or ""), items,
+            [str(name or "") for name in files])
+    except (PromptFormatError, OSError) as exc:
+        return _json_error(str(exc), status=400)
+    return web.json_response({
+        "ok": True,
+        "file": "prompts.json",
+        "deleted": deleted,
+        "dir": _normalize_nfc(os.path.abspath(directory)).replace("\\", "/"),
+    })
+
+
+@routes.post("/iseq/prompts/import")
+async def iseq_prompts_import(request: web.Request) -> web.Response:
+    """Generic external import: paste/CSV/JSON text converted to prompts.json."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return _json_error("Invalid JSON body.")
+    if not str(payload.get("dir") or "").strip():
+        return _json_error("A prompt directory is required.", status=400)
+    directory = _resolve_prompt_target(str(payload.get("dir") or ""))
+    if not os.path.isdir(directory):
+        return _json_error("A prompt directory is required.", status=400)
+    gate = _browse_gate(directory)
+    if gate is not None:
+        return gate
+    try:
+        imported = parse_import_text(str(payload.get("text") or ""), str(payload.get("filename") or ""))
+        existing = []
+        if str(payload.get("mode") or "append") != "replace":
+            target = os.path.join(directory, "prompts.json")
+            if os.path.isfile(target):
+                with open(target, encoding="utf-8") as handle:
+                    existing = parse_prompts_document(json.load(handle), "prompts.json")
+        clean = write_prompt_file(
+            os.path.join(directory, "prompts.json"), existing + imported
+        )
+    except (PromptFormatError, OSError, json.JSONDecodeError) as exc:
+        return _json_error(str(exc), status=400)
+    return web.json_response({"ok": True, "imported": len(imported), "total": len(clean)})
 
 
 try:

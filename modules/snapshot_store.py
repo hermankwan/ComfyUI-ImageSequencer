@@ -2,7 +2,7 @@
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend
-# @version v1.0.5.20261222.4 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
+# @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
 
 from __future__ import annotations
 
@@ -114,7 +114,24 @@ def canonical_node_uid(raw: Any, role: str = "") -> str:
     return re.sub(r"[^A-Za-z0-9]+", "", text)
 
 
+def is_synthetic_upload_path(raw_path: Any = "") -> bool:
+    """True for folder-less scoped uploads (direct scope or legacy upload/)."""
+    parts = [p for p in str(raw_path or "").replace("\\", "/").split("/") if p]
+    if "iseq" in parts:
+        idx = parts.index("iseq")
+        if len(parts) - idx >= 3:
+            rest = parts[idx + 3:]
+            return (not rest or rest[0] == "upload" or
+                    (len(rest) == 1 and "." in rest[0]))
+    return (len(parts) >= 2 and parts[0] == "iseq" and
+            re.fullmatch(r"n\d+", parts[1]) is not None and
+            (len(parts) == 2 or parts[2] == "upload" or
+             (len(parts) == 3 and "." in parts[2])))
+
+
 def source_label_for(directory: str = "", files: list | None = None) -> str:
+    if is_synthetic_upload_path(directory):
+        return ""
     parts = [p for p in normalize_path(directory).split("/") if p]
     if parts:
         return parts[-1]
@@ -122,8 +139,17 @@ def source_label_for(directory: str = "", files: list | None = None) -> str:
     if files:
         f0 = files[0]
         first = normalize_path(f0.get("rel") or f0.get("path") if isinstance(f0, dict) else f0)
+    if is_synthetic_upload_path(first):
+        return ""
     parts = [p for p in first.split("/") if p]
     return parts[-2] if len(parts) >= 2 else ""
+
+
+def prompt_source_label_for(prompt_directory: str = "") -> str:
+    """Pure-txt2img label: prompt folder leaf, except the shared prompts root."""
+    parts = [p for p in normalize_path(prompt_directory).split("/") if p]
+    leaf = parts[-1] if parts else ""
+    return "" if leaf.casefold() == "prompts" else leaf
 
 
 def normalize_file_entry(raw: Any, directory: str = "") -> dict[str, Any] | None:
@@ -184,6 +210,7 @@ _MEMBER_PARAM_SPECS: dict[str, dict[str, tuple]] = {
         "file_types": ("enum", ("all", "png", "jpg", "webp", "bmp", "gif", "tiff")),
         "sort_order": ("enum", ("natural", "name", "type", "size", "modified_time")),
         "output_method": ("enum", ("sequence", "image")),
+        "prompt_directory": ("string", 4096),
     },
     "saver": {
         "counter": ("int", 0, 999999),
@@ -254,21 +281,40 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
         or active.get("uploadedFiles") or active.get("uploaded_files") or []
     )
     files = normalize_files(raw_files, directory)
+    # Prompt items freeze with the section/checkpoint like the image manifest,
+    # so a changed or deleted prompt JSON is detectable on resume.
+    raw_prompts = active.get("prompt_items") or base.get("prompt_items") or base.get("promptItems") or []
+    prompt_items = [
+        {"name": _str(e.get("name")), "prompt": _str(e.get("prompt"))}
+        for e in raw_prompts if isinstance(e, dict) and _str(e.get("prompt")).strip()
+    ] if isinstance(raw_prompts, list) else []
     # A cleared Loader keeps no counts; stale total/index must not look like a sequence.
-    has_sequence = bool(directory or files)
+    prompt_directory = normalize_path(active.get("prompt_directory", base.get("prompt_directory", _obj(base.get("params")).get("prompt_directory", ""))))
+    prompt_file = _str(active.get("prompt_file", base.get("prompt_file", "")))
+    has_sequence = bool(directory or files or prompt_items or prompt_directory)
     # A stored section carries source_kind at the top level; keep it on re-normalize.
     kind_raw = _str(
         active.get("source_kind") or active.get("sourceKind") or active.get("sourceType")
         or base.get("source_kind") or base.get("sourceKind") or base.get("sourceType")
     )
+    stored_label = _str(active.get("source_label") or active.get("sourceLabel") or base.get("source_label"))
+    explicit_label = "" if kind_raw in ("upload", "uploaded") and stored_label in ("upload", "iseq") and is_synthetic_upload_path(directory) else stored_label
     return {
         "directory": directory,
         "include_subfolders": bool(active.get("include_subfolders", active.get("includeSubfolders", base.get("include_subfolders", False)))),
         "file_types": _str(active.get("file_types") or active.get("fileTypes") or base.get("file_types") or "all") or "all",
         "sort_order": _str(active.get("sort_order") or active.get("sortOrder") or base.get("sort_order") or "natural") or "natural",
-        "output_method": _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") or "sequence",
+        "output_method": (_str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") if _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method")) in ("sequence", "image") else "sequence"),
+        "prompt_directory": prompt_directory,
+        "prompt_file": prompt_file,
+        "prompt_items": prompt_items,
+        "prompt_total": len(prompt_items),
         "source_kind": "upload" if kind_raw in ("upload", "uploaded") else "reference",
-        "source_label": _str(active.get("source_label") or active.get("sourceLabel") or base.get("source_label")) or source_label_for(directory, files),
+        "source_label": (
+            (explicit_label or source_label_for(directory, files))
+            if files else prompt_source_label_for(prompt_directory) if prompt_items
+            else (explicit_label or source_label_for(directory, files))
+        ),
         "files": files,
         "signature": sequence_signature(files),
         "pending": bool(is_pending and files),
@@ -281,6 +327,7 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
             "file_types": _str(active.get("file_types") or active.get("fileTypes") or base.get("file_types") or "all") or "all",
             "sort_order": _str(active.get("sort_order") or active.get("sortOrder") or base.get("sort_order") or "natural") or "natural",
             "output_method": _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") or "sequence",
+            "prompt_directory": prompt_directory,
         } if has_sequence else None),
         "updated_at": _int(base.get("updated_at", base.get("updatedAt")), int(time.time() * 1000)) or int(time.time() * 1000),
     }
@@ -619,7 +666,13 @@ def migrate_checkpoint(raw: Any, queuer_uid: str = "", dropped: list[str] | None
         "timers": list(timers),
     })
     source_labels = {uid: e["source_label"] for uid, e in loaders.items() if e.get("source_label")}
-    source_labels.update(_obj(raw.get("source_labels")))
+    for uid, label in _obj(raw.get("source_labels")).items():
+        if label and not (label in ("upload", "iseq") and is_synthetic_upload_path(_obj(loaders.get(uid)).get("directory"))):
+            source_labels[uid] = label
+    if any(is_synthetic_upload_path(e.get("directory")) for e in loaders.values()):
+        for saver in savers.values():
+            if saver.get("source_label") in ("upload", "iseq"):
+                saver["source_label"] = ""
     completed = max(0, _int(raw.get("completed", raw.get("completed_count", raw.get("completedCount")))))
     slots_raw = raw.get("slot_counts") or raw.get("slotCounts") or []
     return {
@@ -1053,10 +1106,16 @@ def normalize_bound_path(raw: Any = "") -> str:
     if text.startswith("./"):
         text = text[2:]
     text = text.rstrip("/")
+    text = text.lstrip("/")
+    lower = text.lower()
     marker = "/user/default/workflows/"
-    idx = text.lower().find(marker)
+    idx = lower.find(marker)
     if idx >= 0:
         text = "workflows/" + text[idx + len(marker):]
+    elif lower.startswith("user/default/workflows/"):
+        text = text[len("user/default/"):]
+    elif lower.startswith("default/workflows/"):
+        text = text[len("default/"):]
     if is_unsaved_placeholder_path(text):
         return ""
     return text

@@ -2,7 +2,7 @@
 // web/js/core/hub.js
 // Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
 // @layer core
-// @version v1.0.5.20261222.4 | @date 2026-12-22 | Unsaved Workflow placeholder path is never saved
+// @version v1.1.0.20261227.9 | @date 2026-12-27 | Subgraph identity delegates to root; fork toast deduped
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -23,11 +23,15 @@ import {
   ensureWorkflowUid,
   generateUid,
   isImageSeqNode,
+  isSubgraphGraph,
+  rootGraphFor,
   canonicalNodeUid,
   nodeRole,
   isUnsavedPlaceholderPath,
   normalizeBoundPath,
   peekGraphSession,
+  readGraphBoundPath,
+  stampNodeBoundPath,
   readNodeUid,
   readWorkflowUid,
   reconcileGraphIdentity as reconcileIdentity,
@@ -72,7 +76,7 @@ import {
   cacheStats,
   comfyGetJson,
   deleteUploadScope,
-  identityPathExists,
+  identityPathInfo,
   registerComfyFetchApi,
 } from "./api.js";
 import { pruneLegacyGraphExtra, purgeLegacyStorage } from "./legacy.js";
@@ -81,6 +85,7 @@ import {
   applyMemberParams,
   collectMemberParams,
   memberParamKeys,
+  memberParamsAuthority,
   normalizeMemberParams,
   resolveMemberParams,
 } from "./member_params.js";
@@ -558,7 +563,7 @@ function isActiveQueuerGraphNode(n) {
 }
 
 export function findActiveQueuerNode(node = null) {
-  const graph = node?.graph || null;
+  const graph = rootGraphFor(node?.graph || null);
   const nodes = Array.isArray(graph?._nodes) ? graph._nodes : [];
   return nodes.find((n) => isActiveQueuerGraphNode(n)) || null;
 }
@@ -715,20 +720,41 @@ function workflowObjectForGraph(graph) {
 }
 
 export function inspectSavedWorkflowInfo(node = null) {
-  const graph = node?.graph || null;
+  const graph = rootGraphFor(node?.graph || null);
   if (!graph) {
     return { is_saved: false, workflow_name: "", workflow_path: "", bound_path: "", invalid_location: false };
   }
   const wf = workflowObjectForGraph(graph);
+  const comfyApp = typeof window !== "undefined" && window.app ? window.app : app;
+  const wm = comfyApp?.extensionManager?.workflow || comfyApp?.workflowManager || null;
+  const active = wm?.activeWorkflow || wm?.currentWorkflow || null;
+  const hostWorkflow = active && (!active.graph || active.graph === graph) ? active : wf;
+  const isUnsavedPlaceholder = [hostWorkflow?.path, hostWorkflow?.fullFilename, hostWorkflow?.filename, hostWorkflow?.name, hostWorkflow?.title]
+    .some((c) => isUnsavedPlaceholderPath(c) || /^unsaved workflow(?: \(\d+\))?$/i.test(String(c || "").trim()));
   const existingUid = readWorkflowUid(graph);
   // The stored bound path never proves the current path; only the host does.
-  const pathCandidates = [wf?.path, wf?.fullFilename, wf?.filename, graph.extra?.ds?.filename];
-  const rawPath = String(
+  const pathCandidates = [
+    wf?.path, wf?.fullFilename, wf?.filename,
+    hostWorkflow?.path, hostWorkflow?.fullFilename, hostWorkflow?.filename,
+    graph.extra?.ds?.filename,
+  ];
+  let rawPath = String(
     pathCandidates.find((c) => {
       const text = String(c || "").trim();
       return text && /[\\/]/.test(text) && !isUnsavedPlaceholderPath(text);
     }) || "",
   ).trim();
+  // Some host builds report only the file name for a saved workflow in the
+  // workflows root. Without this the bound path is never learned, never
+  // stamped into the file, and every open re-runs fork detection blind.
+  if (!rawPath && !isUnsavedPlaceholder) {
+    const fileOnly = pathCandidates
+      .map((c) => String(c || "").trim())
+      .find((text) => /^[^\\/]+\.json$/i.test(text) && !isUnsavedPlaceholderPath(text));
+    if (fileOnly && (hostWorkflow?.isPersisted !== false || wf?.isPersisted)) {
+      rawPath = `workflows/${fileOnly}`;
+    }
+  }
   const titleCandidates = [
     wf?.name,
     wf?.title,
@@ -743,20 +769,67 @@ export function inspectSavedWorkflowInfo(node = null) {
     is_saved: Boolean(rawPath),
     workflow_name: workflowName,
     workflow_path: normalizeBoundPath(rawPath),
-    bound_path: normalizeBoundPath(graph.extra?.[BOUND_PATH_KEY] || ""),
+    bound_path: readGraphBoundPath(graph),
+    // A host workflow that is not persisted and has no real path is proof
+    // of a blank/unsaved workflow even when its title is not the
+    // placeholder name; a saved file whose path is not known yet is not.
+    is_unsaved_placeholder:
+      isUnsavedPlaceholder ||
+      Boolean(hostWorkflow && hostWorkflow.isPersisted === false && !rawPath),
     invalid_location: false,
   };
 }
 
+function markWorkflowDirty(graph) {
+  try { graph?.change?.(); } catch (_) {}
+  try { graph?.setDirtyCanvas?.(true, true); } catch (_) {}
+  const wf = workflowObjectForGraph(graph);
+  try { if (wf) wf.isModified = true; } catch (_) {}
+  try { wf?.changeTracker?.checkState?.(); } catch (_) {}
+}
+
+const _forkToastAt = new Map();
 function notifyWorkflowFork(decision, graph = null) {
   if (graph) {
     graph._iseqForkedFromWorkflowUid = decision.oldUid || "";
     graph._iseqAdoptedFromWorkflowUid = "";
+    // Forked/pasted nodes must not keep source node UIDs or saved view state.
+    if (graph.extra) delete graph.extra[HUB_SAVED_VIEW_EXTRA_KEY];
+    reconcileIdentity(graph);
+    markWorkflowDirty(graph);
+  }
+  if (decision.silent) {
+    const targets = (graph?._nodes || [])
+      .filter((n) => n && isImageSeqNode(n))
+      .map((n) => readNodeUid(n))
+      .filter(Boolean);
+    dispatchHubEvent(
+      HUB_EVENTS.WORKFLOW_FORKED,
+      { oldWorkflowUid: decision.oldUid, workflowUid: decision.workflowUid, reason: decision.reason },
+      { graph, targetNodeUids: targets },
+    );
+    return;
   }
   const message =
     "ImageSequencer: this workflow shares an identity with another copy, " +
     "so it was given a new identity and will not inherit the other checkpoint.";
   console.warn(message, decision.oldUid, "->", decision.workflowUid);
+  // One toast per forked identity, however many graphs/nodes report it.
+  const toastKey = decision.oldUid || decision.workflowUid || "";
+  const lastToast = _forkToastAt.get(toastKey) || 0;
+  if (toastKey && Date.now() - lastToast < 30000) {
+    const targets = (graph?._nodes || [])
+      .filter((n) => n && isImageSeqNode(n))
+      .map((n) => readNodeUid(n))
+      .filter(Boolean);
+    dispatchHubEvent(
+      HUB_EVENTS.WORKFLOW_FORKED,
+      { oldWorkflowUid: decision.oldUid, workflowUid: decision.workflowUid, reason: decision.reason },
+      { graph, targetNodeUids: targets },
+    );
+    return;
+  }
+  if (toastKey) _forkToastAt.set(toastKey, Date.now());
   try {
     app?.extensionManager?.toast?.add?.({
       severity: "warn",
@@ -780,14 +853,21 @@ function notifyWorkflowFork(decision, graph = null) {
   );
 }
 
-async function checkBoundPathExists(boundPath) {
-  return identityPathExists(boundPath);
+async function checkBoundPathInfo(boundPath) {
+  return identityPathInfo(boundPath);
 }
 
+// Persisted bound claim only (extra or node-property mirror). Session
+// memory can belong to another workflow that occupied this graph object.
 function storedBoundPath(graph) {
-  return normalizeBoundPath(
-    graph?.extra?.[BOUND_PATH_KEY] || peekGraphSession(graph)?.boundPath || "",
-  );
+  return readGraphBoundPath(graph);
+}
+
+// A bound path learned or corrected after a save must reach the file, or
+// the next open rediscovers the stale claim and warns again.
+function handleRegisterDecision(graph, decision) {
+  if (decision?.persistChanged && decision.action !== "fork") markWorkflowDirty(graph);
+  return decision;
 }
 
 // A missing graph bound path is checked against the snapshot document itself,
@@ -844,19 +924,24 @@ function ensureBoundPathChecked(graph, currentPath) {
     }
     const snapshotBound = lookup.boundPath;
     let pathExists = null;
+    let boundPathIdentityUid = "";
     if (snapshotBound && snapshotBound !== currentPath) {
-      pathExists = await checkBoundPathExists(snapshotBound);
+      const info = await checkBoundPathInfo(snapshotBound);
+      pathExists = info.exists;
+      boundPathIdentityUid = info.workflowUid;
       if (pathExists === null) {
         if (session) session.identityPending = true;
         return { action: "pending", reason: "bound_path_unchecked" };
       }
     }
-    const decision = registerGraphIdentity(graph, {
+    const decision = handleRegisterDecision(graph, registerGraphIdentity(graph, {
       boundPath: currentPath,
       snapshotBoundPath: snapshotBound,
       pathExists,
+      boundPathIdentityUid,
+      unsavedWorkflow: inspectSavedWorkflowInfo({ graph }).is_unsaved_placeholder,
       onFork: (d) => notifyWorkflowFork(d, graph),
-    });
+    }));
     if (decision.action !== "pending") ensureSnapshotAdoption(graph);
     return decision;
   })().finally(() => _boundChecksInFlight.delete(graph));
@@ -865,6 +950,13 @@ function ensureBoundPathChecked(graph, currentPath) {
 }
 
 function registerGraphWithForkCheck(graph, boundPath) {
+  if (isSubgraphGraph(graph)) graph = rootGraphFor(graph);
+  // Closed/discarded graph objects must not count as a simultaneous copy.
+  const comfyApp = typeof window !== "undefined" && window.app ? window.app : app;
+  const wm = comfyApp?.extensionManager?.workflow || comfyApp?.workflowManager || null;
+  if (Array.isArray(wm?.workflows) && wm.workflows.some((w) => w?.graph === graph)) {
+    identityRegistry.retainGraphs(wm.workflows.map((w) => w?.graph).filter(Boolean));
+  }
   const currentPath = normalizeBoundPath(boundPath);
   const session = peekGraphSession(graph);
   // Bound-empty saved workflows verify against the snapshot before binding,
@@ -872,29 +964,36 @@ function registerGraphWithForkCheck(graph, boundPath) {
   if (
     currentPath &&
     !storedBoundPath(graph) &&
-    !session?.seenUnsaved &&
+    !session?.unsavedProof &&
     !session?.forked &&
     !identityRegistry.hasOtherLiveWorkflow(graph, readWorkflowUid(graph))
   ) {
     ensureBoundPathChecked(graph, currentPath);
     return { action: "pending", reason: "bound_check" };
   }
-  const decision = registerGraphIdentity(graph, {
+  const decision = handleRegisterDecision(graph, registerGraphIdentity(graph, {
     boundPath,
+    unsavedWorkflow: inspectSavedWorkflowInfo({ graph }).is_unsaved_placeholder,
     onFork: (d) => notifyWorkflowFork(d, graph),
-  });
+  }));
   if (decision.action !== "pending" || _forkChecksInFlight.has(graph)) return decision;
-  const task = checkBoundPathExists(decision.boundPath)
-    .then((exists) => {
-      if (exists === null) {
+  const checkedUid = readWorkflowUid(graph);
+  const task = checkBoundPathInfo(decision.boundPath)
+    .then((info) => {
+      if (info.exists === null) {
         console.warn("ImageSequencer: bound workflow path could not be verified; snapshot access stays blocked.");
         return null;
       }
-      const resolved = registerGraphIdentity(graph, {
+      // Identity changed while checking (fork/switch); stale evidence
+      // must not fork or rebind the workflow now in this graph.
+      if (readWorkflowUid(graph) !== checkedUid) return null;
+      const resolved = handleRegisterDecision(graph, registerGraphIdentity(graph, {
         boundPath,
-        pathExists: exists,
+        pathExists: info.exists,
+        boundPathIdentityUid: info.workflowUid,
+        unsavedWorkflow: inspectSavedWorkflowInfo({ graph }).is_unsaved_placeholder,
         onFork: (d) => notifyWorkflowFork(d, graph),
-      });
+      }));
       // Identity settled after the fork check, so adoption may proceed now.
       ensureSnapshotAdoption(graph);
       return resolved;
@@ -1044,6 +1143,7 @@ function applyAdoptedIdentity(graph, queuerNode, candidate, boundPath) {
   const session = sessionFor(graph);
   session.workflowUid = candidate.workflow_uid;
   session.boundPath = boundPath;
+  session.boundForUid = candidate.workflow_uid;
   session.identityPending = false;
   queuerNode.properties =
     queuerNode.properties && typeof queuerNode.properties === "object" ? queuerNode.properties : {};
@@ -1071,6 +1171,9 @@ function applyAdoptedIdentity(graph, queuerNode, candidate, boundPath) {
     if (readNodeOwnerWorkflowUid(node) === oldWorkflowUid) {
       stampNodeOwnerWorkflow(node, candidate.workflow_uid);
     }
+    if (readNodeOwnerWorkflowUid(node) === candidate.workflow_uid) {
+      stampNodeBoundPath(node, boundPath);
+    }
   }
   rememberSnapshotVersion(
     { workflow_uid: candidate.workflow_uid, queuer_id: candidate.queuer_uid },
@@ -1082,7 +1185,7 @@ function applyAdoptedIdentity(graph, queuerNode, candidate, boundPath) {
 // Reopening a workflow file whose saved identity is missing or partial adopts
 // the snapshot already bound to that exact path instead of orphaning it.
 export function ensureSnapshotAdoption(node = null) {
-  const graph = node?.graph || (node && Array.isArray(node._nodes) ? node : null);
+  const graph = rootGraphFor(node?.graph || (node && Array.isArray(node._nodes) ? node : null));
   if (!graph) return Promise.resolve({ action: "none", reason: "no_graph" });
   const queuerNode =
     node && isQueuerNodeInstance(node) && !node._iseqBlockedDuplicate && !node._iseqRejectedDuplicate
@@ -1095,13 +1198,15 @@ export function ensureSnapshotAdoption(node = null) {
     return Promise.resolve({ action: "pending", reason: "fork_check" });
   }
   const boundPath = inspectSavedWorkflowInfo({ graph }).workflow_path;
-  if (boundPath && !storedBoundPath(graph) && !session?.seenUnsaved) {
+  if (boundPath && !storedBoundPath(graph) && !session?.unsavedProof) {
     registerGraphWithForkCheck(graph, boundPath);
     return Promise.resolve({ action: "pending", reason: "bound_check" });
   }
   if (!boundPath) return Promise.resolve({ action: "none", reason: "no_bound_path" });
   const prior = _adoptionByGraph.get(graph);
-  if (prior && prior.boundPath === boundPath) return prior.promise;
+  if (prior && prior.boundPath === boundPath && prior.workflowUid === readWorkflowUid(graph)) {
+    return prior.promise;
+  }
   const promise = (async () => {
     const currentWorkflowUid = readWorkflowUid(graph);
     const currentQueuerUid = readNodeUid(queuerNode, "queuer");
@@ -1116,6 +1221,11 @@ export function ensureSnapshotAdoption(node = null) {
       if (_adoptionByGraph.get(graph)?.promise === promise) _adoptionByGraph.delete(graph);
       return { action: "unavailable", reason: "lookup_failed" };
     }
+    // A fork or workflow switch settled identity while the lookup was in
+    // flight; adopting now would resurrect the identity just split from.
+    if (peekGraphSession(graph)?.forked || readWorkflowUid(graph) !== currentWorkflowUid) {
+      return { action: "none", reason: "identity_changed" };
+    }
     // Links may finish configuring while the lookup is in flight.
     const members = computeMembers(graph, queuerNode);
     const decision = decideSnapshotAdoption({
@@ -1125,6 +1235,8 @@ export function ensureSnapshotAdoption(node = null) {
       currentMemberUids: [...members.memberNodeUids],
       candidates: result.data?.candidates || [],
       exactExists: result.data?.exact_exists === true,
+      savedWorkflowUid: session?.initialWorkflowUid || "",
+      savedBoundPath: session?.initialBoundPath || "",
     });
     if (decision.action === "adopt" && decision.candidate) {
       if (identityRegistry.hasOtherLiveWorkflow(graph, decision.candidate.workflow_uid)) {
@@ -1136,6 +1248,7 @@ export function ensureSnapshotAdoption(node = null) {
         return { action: "ambiguous", reason: "live_identity_conflict" };
       }
       applyAdoptedIdentity(graph, queuerNode, decision.candidate, boundPath);
+      markWorkflowDirty(graph);
       notifyAdoption(
         "ImageSequencer snapshot restored",
         "This workflow file had no complete saved identity, so the snapshot " +
@@ -1153,7 +1266,7 @@ export function ensureSnapshotAdoption(node = null) {
     }
     return decision;
   })();
-  _adoptionByGraph.set(graph, { boundPath, promise });
+  _adoptionByGraph.set(graph, { boundPath, workflowUid: readWorkflowUid(graph), promise });
   return promise;
 }
 
@@ -1168,7 +1281,7 @@ export async function waitForSnapshotIdentity(node = null) {
     const bound = storedBoundPath(graph);
     if (currentPath && bound && currentPath !== bound) {
       registerGraphWithForkCheck(graph, currentPath);
-    } else if (currentPath && !bound && !peekGraphSession(graph)?.seenUnsaved) {
+    } else if (currentPath && !bound && !peekGraphSession(graph)?.unsavedProof) {
       registerGraphWithForkCheck(graph, currentPath);
     }
     const boundCheck = _boundChecksInFlight.get(graph);
@@ -1186,6 +1299,13 @@ let _legacyStoragePurged = false;
 
 export function reconcileGraphIdentity(graph) {
   if (!graph || typeof graph !== "object") return null;
+  if (isSubgraphGraph(graph)) {
+    const root = rootGraphFor(graph);
+    if (root && root !== graph) reconcileGraphIdentity(root);
+    const subResult = reconcileIdentity(graph);
+    if (subResult.persistChanged && root && root !== graph) markWorkflowDirty(root);
+    return subResult;
+  }
   if (!_legacyStoragePurged && typeof window !== "undefined") {
     _legacyStoragePurged = true;
     purgeLegacyStorage([window.sessionStorage, window.localStorage]);
@@ -1197,6 +1317,7 @@ export function reconcileGraphIdentity(graph) {
   if (result.renewed.length > 0) bumpGraphEpoch(graph);
   const info = inspectSavedWorkflowInfo({ graph });
   watchWorkflowPath(graph);
+  if (result.persistChanged) markWorkflowDirty(graph);
   registerGraphWithForkCheck(graph, info.workflow_path);
   // Adoption settles identity before member restores read their sections.
   ensureSnapshotAdoption(graph);
@@ -1214,7 +1335,7 @@ export function scheduleGraphIdentityReconcile(node = null) {
 }
 
 export function resolveWorkflowIdentity(node = null, { createIfMissing = true } = {}) {
-  const graph = node?.graph || null;
+  const graph = rootGraphFor(node?.graph || null);
   const empty = {
     workflow_uid: "",
     queuer_id: "",
@@ -1239,13 +1360,13 @@ export function resolveWorkflowIdentity(node = null, { createIfMissing = true } 
   const activeQueuer =
     node && isQueuerNodeInstance(node) && !node._iseqBlockedDuplicate && !node._iseqRejectedDuplicate
       ? node
-      : findActiveQueuerNode(node);
+      : findActiveQueuerNode({ graph });
   const queuerId = activeQueuer
     ? createIfMissing
       ? ensureQueuerId(activeQueuer)
       : readNodeUid(activeQueuer, "queuer")
     : "";
-  const extra = graphExtra(node, createIfMissing);
+  const extra = graphExtra({ graph }, createIfMissing);
   const workflowName =
     normalizeWorkflowTitle(info.workflow_name, uid) ||
     normalizeWorkflowTitle(extra?.workflow_name || "", uid) ||
@@ -1790,9 +1911,12 @@ function identityWriteBlocked(graph) {
   const bound = storedBoundPath(graph);
   if (currentPath && bound && currentPath !== bound) {
     registerGraphWithForkCheck(graph, currentPath);
-    return true;
+    // A synchronous rebind/rename settles identity; only a still-mismatched
+    // or pending bound path blocks the write.
+    return storedBoundPath(graph) !== currentPath ||
+      Boolean(peekGraphSession(graph)?.identityPending);
   }
-  if (currentPath && !bound && !peekGraphSession(graph)?.seenUnsaved) {
+  if (currentPath && !bound && !peekGraphSession(graph)?.unsavedProof) {
     registerGraphWithForkCheck(graph, currentPath);
     return Boolean(peekGraphSession(graph)?.identityPending || _boundChecksInFlight.has(graph));
   }
@@ -2002,7 +2126,7 @@ export async function clearViewerCacheEndpoint({ workflowUid = "", viewerUids = 
   const cleanUid = String(workflowUid || "").trim();
   const cleanViewers = [...new Set((viewerUids || []).map((v) => String(v || "").trim()).filter(Boolean))];
   if (!cleanUid || cleanViewers.length === 0) {
-    return { ok: false, removed: 0, error: "Missing cache scope identity; nothing was deleted." };
+    return { ok: false, removed: 0, error: "This Viewer's cache could not be identified, so nothing was deleted." };
   }
   const data = await cacheClear({ workflow_uid: cleanUid, viewer_uids: cleanViewers });
   return { ...data, ok: Boolean(data?.ok), removed: Number(data?.removed || 0) };
@@ -2018,6 +2142,8 @@ export function notifyUploadCleanupFailure(result = {}, summary = "ImageSeq Load
   }
   return detail;
 }
+
+const _clearScopeInFlight = new Map();
 
 export async function clearLoaderUploadScopeEndpoint({
   workflowUid = "",
@@ -2050,7 +2176,18 @@ export async function clearLoaderUploadScopeEndpoint({
     notifyUploadCleanupFailure(result, summary);
     return result;
   }
-  const data = await deleteUploadScope({ workflow_uid: workflow, node_uid: loader, reason });
+  // Concurrent identical cleanups share one request and one backend log line.
+  const flightKey = `${workflow}|${loader}|${reason}`;
+  let flight = _clearScopeInFlight.get(flightKey);
+  if (!flight) {
+    flight = deleteUploadScope({ workflow_uid: workflow, node_uid: loader, reason });
+    _clearScopeInFlight.set(flightKey, flight);
+    flight.then(
+      () => _clearScopeInFlight.delete(flightKey),
+      () => _clearScopeInFlight.delete(flightKey),
+    );
+  }
+  const data = await flight;
   const result = {
     ...data,
     ok: Boolean(data?.ok) && !(Array.isArray(data?.failed) && data.failed.length > 0),
@@ -2190,7 +2327,7 @@ function afterMemberParamsApplied(node, section, applied) {
 // not carry yet seed from the widget and are written back once. A node whose
 // checkpoint params were just applied keeps the frozen values until the user
 // edits a parameter again.
-function applyLiveMemberParams(node, section, state) {
+function applyLiveMemberParams(node, section, state, authority = "snapshot") {
   if (!state || typeof state !== "object" || !isParamsMember(node, section)) return;
   if (node._iseqParamsCheckpointId) return;
   const uid = readNodeUid(node, section);
@@ -2198,10 +2335,17 @@ function applyLiveMemberParams(node, section, state) {
   const { params, missingKeys } = resolveMemberParams(section, {
     live: state.params,
     widget: widgetParams,
+    authority,
   });
   node._iseqParamsSynced = true;
+  node._iseqParamsWasMember = true;
   afterMemberParamsApplied(node, section, applyMemberParams(node, section, params));
-  if (missingKeys.length && uid && (sectionHasSnapshotContent(section, state) || Object.keys(normalizeMemberParams(section, state.params)).length)) {
+  // A manual reconnect also writes the current values back, so the stale
+  // live section cannot flip them again on the next sync or reopen.
+  const liveParams = normalizeMemberParams(section, state.params);
+  const staleLive = authority === "widget" &&
+    Object.keys(params).some((key) => liveParams[key] !== params[key]);
+  if ((missingKeys.length || staleLive) && uid && (sectionHasSnapshotContent(section, state) || Object.keys(liveParams).length)) {
     const key = memberParamsKey(node, section, uid);
     _paramEditScheduler.schedule(`seed:${key}`, () => {
       if (!isParamsMember(node, section) || node._iseqParamsCheckpointId) return;
@@ -2259,11 +2403,19 @@ export function applyCheckpointMemberParams(queuerNode, ckpt) {
 // keeps its copy until the next checkpoint save. Running edits behave the
 // same, so a resumed batch never sees half-edited settings.
 export function notifyMemberParamEdit(node, section) {
-  if (!node || node._iseqApplyingMemberParams || !isParamsMember(node, section)) return;
+  if (!node || node._iseqApplyingMemberParams || nodeRole(node) !== section) return;
   // Widget callbacks also fire while the host configures a loaded workflow;
   // those values come from the workflow file, not a user edit, and must not
   // clear a frozen checkpoint or schedule a live-section write.
   if (app?.configuringGraph || node.graph?._iseqLoadingWorkflow || node.graph?._iseqSwitchingWorkflow) return;
+  if (!isParamsMember(node, section)) {
+    // A manual edit while general must survive the reconnect that follows:
+    // mark the transition so sync keeps the widget values over the stale
+    // live section instead of flipping them back (output_method included).
+    node._iseqParamsWasMember = false;
+    node._iseqParamsCheckpointId = "";
+    return;
+  }
   node._iseqParamsSynced = true;
   node._iseqParamsCheckpointId = "";
   const uid = readNodeUid(node, section);
@@ -2288,6 +2440,13 @@ export function notifyMemberParamEdit(node, section) {
 // Wraps each parameter widget callback once, chaining the node's own handler.
 export function attachMemberParamWatchers(node, section) {
   if (!node || !Array.isArray(node.widgets)) return;
+  // Watchers attach at node creation, before any link: a member-capable
+  // node starts general, so its first manual connection is a
+  // general-to-member transition (the Queuer itself is always a member).
+  // Restore-time links are guarded by the configuring check.
+  if (node._iseqParamsWasMember === undefined) {
+    node._iseqParamsWasMember = isParamsMember(node, section);
+  }
   for (const name of memberParamKeys(section)) {
     const widget = node.widgets.find((w) => w && w.name === name);
     if (!widget || widget._iseqParamWatched) continue;
@@ -2299,6 +2458,18 @@ export function attachMemberParamWatchers(node, section) {
       return result;
     };
   }
+}
+
+// A Clear writes the authoritative section itself; a debounced parameter
+// write queued just before it would only rewrite the whole snapshot again
+// (and could resurrect the cleared directory/prompt folder), so cancel it.
+export function cancelPendingMemberParamWrites(node, section) {
+  if (!node) return;
+  const uid = readNodeUid(node, section);
+  if (!uid) return;
+  const key = memberParamsKey(node, section, uid);
+  _paramEditScheduler.cancel(`edit:${key}`);
+  _paramEditScheduler.cancel(`seed:${key}`);
 }
 
 // Reset and section clears return authority to the widget values: pending
@@ -2317,7 +2488,7 @@ export function forgetMemberParams(node, section) {
 }
 
 
-export async function readSnapshotSectionState(node, section, nodeKey = "", _opts = {}) {
+export async function readSnapshotSectionState(node, section, nodeKey = "", opts = {}) {
   if (!section || !node?.graph) return null;
   await waitForSnapshotIdentity(node);
   if (identityPending(node)) return null;
@@ -2337,7 +2508,7 @@ export async function readSnapshotSectionState(node, section, nodeKey = "", _opt
   const state = doc.sections?.[sec]?.[uid];
   if (state && typeof state === "object") {
     rememberSectionState(node, sec, uid, state);
-    applyLiveMemberParams(node, sec, state);
+    applyLiveMemberParams(node, sec, state, opts.paramsAuthority || "snapshot");
     return { ...state, node_uid: uid };
   }
   return null;
@@ -2433,11 +2604,27 @@ export async function writeSnapshotSectionState(
   });
 }
 
-// Reconnecting as a member re-applies the snapshot params over any values
-// edited while the node was general; disconnecting keeps the last value.
+// Disconnecting keeps the last value. A manual reconnect keeps the current
+// widget values (edited while general, they are never flipped back by the
+// stale live section) and writes them into the section; restore-time
+// connection events keep snapshot authority for unsaved-reopen recovery.
 export async function syncMemberParams(node, section) {
-  if (!isParamsMember(node, section)) return null;
-  return readSnapshotSectionState(node, section, readNodeUid(node, section));
+  const member = isParamsMember(node, section);
+  const configuring = Boolean(
+    app?.configuringGraph || node?.graph?._iseqLoadingWorkflow ||
+    node?.graph?._iseqSwitchingWorkflow,
+  );
+  const authority = memberParamsAuthority({
+    wasMember: node?._iseqParamsWasMember,
+    isMember: member,
+    configuring,
+  });
+  if (node) node._iseqParamsWasMember = member;
+  if (!member) return null;
+  if (authority === "widget") node._iseqParamsSynced = true;
+  return readSnapshotSectionState(node, section, readNodeUid(node, section), {
+    paramsAuthority: authority,
+  });
 }
 
 // --- Per-Section Read/Write Convenience Helpers ---
@@ -2559,6 +2746,60 @@ export async function clearSnapshotSectionState(
     _snapshotHealCache.forgetSection(snapshotVersionKey(id), sec);
     return handleWriteResult(id, result, { expectedVersion: expectedSnapshotVersion(id) });
   });
+}
+
+// Reset clears every member section plus the checkpoint in one snapshot
+// mutation; per-member writes each rewrote the whole file serially and made
+// multi-node Reset take seconds. A stale backend falls back to the old path.
+export async function clearSnapshotSectionsState(queuerNode, entries = [], { clearCheckpoint = false } = {}) {
+  const activeQueuer = queuerNode && isQueuerNodeInstance(queuerNode)
+    ? queuerNode : findActiveQueuerNode(queuerNode);
+  if (!canQueuerWriteSnapshot(activeQueuer) || isWorkflowGraphSwitching(activeQueuer)) return false;
+  await waitForSnapshotIdentity(activeQueuer);
+  const id = resolveWorkflowIdentity(activeQueuer, { createIfMissing: false });
+  if (!id.workflow_uid || !id.queuer_id || identityPending(activeQueuer) || identityWriteBlocked(activeQueuer.graph)) return false;
+  const clears = [];
+  const seen = new Set();
+  for (const entry of entries || []) {
+    const sec = String(entry?.section || "").trim().toLowerCase();
+    const uid = normalizeSectionStateKey(sec, entry?.nodeKey || entry?.uid || "");
+    const key = `${sec}:${uid}`;
+    if (!sec || !uid || seen.has(key)) continue;
+    seen.add(key);
+    clears.push({ section: sec, node_key: uid });
+    const target = (activeQueuer.graph?._nodes || []).find((n) => readNodeUid(n) === uid);
+    if (target) forgetMemberParams(target, sec);
+  }
+  if (!clears.length && !clearCheckpoint) return true;
+  const result = await _snapshotWriteQueue.enqueue(async () => {
+    if (!_deletedSnapshotGuard.allowClear(snapshotVersionKey(id))) return { ok: true };
+    await ensureVersionKnown(id);
+    const expectedVersion = expectedSnapshotVersion(id);
+    const posted = await postSnapshot(HUB_SNAPSHOT_STATE_ENDPOINT, {
+      action: "clear_sections",
+      clears,
+      clear_checkpoint: Boolean(clearCheckpoint),
+      ...identityMeta(id),
+      expected_version: expectedVersion,
+      members: membersPayload(activeQueuer),
+    });
+    if (posted.status === 400) return posted;
+    if (!handleWriteResult(id, posted, { expectedVersion })) return { ok: false };
+    for (const c of clears) {
+      _snapshotHealCache.forgetSection(snapshotVersionKey(id), c.section, c.node_key);
+    }
+    if (clearCheckpoint) _snapshotHealCache.recordCheckpoint(snapshotVersionKey(id), null, null);
+    invalidateSnapshotDocCache(id);
+    return { ok: true };
+  });
+  if (result?.status !== 400) return Boolean(result?.ok);
+  // Stale backend without clear_sections: old serial path, still correct.
+  let ok = true;
+  for (const c of clears) {
+    ok = (await clearSnapshotSectionState(activeQueuer, c.section, c.node_key)) && ok;
+  }
+  if (clearCheckpoint) ok = (await clearCheckpointSnapshot(activeQueuer, { explicit: true })) && ok;
+  return ok;
 }
 
 export async function clearNodeSnapshotKeys(queuerNode, section = "saver", keys = []) {

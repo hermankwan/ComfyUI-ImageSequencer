@@ -2,19 +2,20 @@
 // web/js/nodes/loader_ui.js
 // Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
 // @layer ui
-// @version v1.0.5.20261223.2 | @date 2026-12-23 | warning box natural height, button never squeezed
+// @version v1.1.0.20261227.3 | @date 2026-12-27 | Clearing feedback; release comment polish
 
 import {
   createNodeUIDOMBox,
   INITIAL_NODE_WIDTH,
   LOADER_DROPZONE_EMPTY_TEXT,
-  LOADER_QUEUER_INITIAL_HEIGHT,
+  LOADER_INITIAL_HEIGHT,
 } from "../core/dombox.js";
 import { pinSingleLineWidget } from "./saver_ui.js";
+import { createPromptEditor } from "./prompt_editor_ui.js";
 
 const INITIAL_NODE_W = INITIAL_NODE_WIDTH;
-// Same initial height as Queuer (Herman 2026-12-22 alignment).
-export const LOADER_INITIAL_NODE_H = LOADER_QUEUER_INITIAL_HEIGHT;
+// Same initial height as Saver (Herman 2026-12-23), both renderers.
+export const LOADER_INITIAL_NODE_H = LOADER_INITIAL_HEIGHT;
 const INITIAL_NODE_H = LOADER_INITIAL_NODE_H;
 
 // Browse menu labels in click-handler order: files, folder, native, server.
@@ -58,6 +59,21 @@ export const LOADER_HINT_SEGMENTS = [
 export const LOADER_HINT_LINES = LOADER_HINT_SEGMENTS.map(
   (seg) => `${seg.bold} ${seg.body}`,
 );
+// Help lives on the control it describes, not on the prompt editor.
+export const LOADER_TOOLTIPS = Object.freeze({
+  SEQUENCE: "Output: File list only; no images are actually loaded.",
+  IMAGE: "Output: Batch tensor; requires matching image dimensions.",
+  PROMPTS: "Output: Prompt sequence from the prompt editor folder (prompts.json / single-prompt JSON); always active when prompts exist. Connect to the Queuer prompts input.",
+  TOTAL: "Output: Image count, or prompt count when no images are loaded.",
+  DIRECTORY: "Output: Image folder; in pure txt2img (no images, prompts loaded) the prompt folder instead, empty when that folder is named prompts. Wire to Viewer/Saver directory for %source_folder.",
+  output_method: "SEQUENCE: file list only. IMAGE: batch tensor. PROMPTS is always active alongside either.",
+  directory: "Image folder. Prompt JSON has its own folder, chosen with the open-folder icon in the prompt editor below.",
+  include_subfolders: "Also load images from subfolders.",
+  file_types: "Image file types to load.",
+  sort_order: "Order of images in the sequence.",
+  dropzone: "Select files / folder / Drag & drop: direct access when available; otherwise, scoped upload to ComfyUI/input.",
+  browse: "Select Native folder: system folder picker. Select Server folder: browse server folders within the node.",
+});
 // Hints stay subordinate: muted tones, one step under the panel text.
 export const LOADER_HINT_FONT_SIZE = "10px";
 
@@ -190,9 +206,12 @@ export function setupLoaderUI(nodeType) {
       flushUpper: false,
       flushLower: false,
       sideGap: 10,
-      bottomGap: 24,
+      bottomGap: 10,
       // Drop zone and buttons stay visible while hints and warnings scroll below this floor.
       minHeight: 150,
+      // Renderer switch rebuilds host slot rows and drops the inactive
+      // output grey/pointer lock; re-apply it for the new renderer.
+      onRendererChange: () => node._iseqSyncLoaderOutputGrey?.(),
     });
 
     const { upperDOM, lowerDOM } = dombox;
@@ -209,6 +228,7 @@ export function setupLoaderUI(nodeType) {
 
     const upperDOMDropZone = document.createElement("div");
     upperDOMDropZone.className = "iseq-loader-dropzone";
+    upperDOMDropZone.title = LOADER_TOOLTIPS.dropzone;
     upperDOMDropZone.style.cssText = `
       flex: 1 1 auto;
       padding: 8px 11px;
@@ -282,6 +302,7 @@ export function setupLoaderUI(nodeType) {
     const upperDOMBrowseMain = document.createElement("button");
     upperDOMBrowseMain.type = "button";
     upperDOMBrowseMain.textContent = "Browse...";
+    upperDOMBrowseMain.title = LOADER_TOOLTIPS.browse;
     upperDOMBrowseMain.style.cssText = `
       flex: 1;
       min-width: 0;
@@ -467,7 +488,7 @@ export function setupLoaderUI(nodeType) {
     lowerDOM.style.flexDirection = "column";
     lowerDOM.style.alignItems = "stretch";
     lowerDOM.style.justifyContent = "flex-start";
-    lowerDOM.style.padding = "8px 10px";
+    lowerDOM.style.padding = "8px 10px 10px";
     lowerDOM.style.fontFamily = "inherit";
     lowerDOM.style.fontSize = "11.5px";
     lowerDOM.style.lineHeight = "1.4";
@@ -527,16 +548,23 @@ export function setupLoaderUI(nodeType) {
     };
 
     lowerDOMHintWrap.append(...LOADER_HINT_SEGMENTS.map(buildBulletRow));
+    // Hints moved to tooltips; the lower container now hosts the prompt editor.
+    lowerDOMHintWrap.style.display = "none";
+    const promptEditor = createPromptEditor({
+      onAction: (action, payload) => node.onPromptEditorAction?.(action, payload),
+    });
+    node._iseqPromptEditor = promptEditor;
+    node.setPromptEditorState = (state) => promptEditor.setState(state);
+    node.followPromptEditor = (frameIndex) => promptEditor.followPrompt(frameIndex);
 
-    // Reserved blank zone: warnings appear here without moving the hints.
+    // No reserved blank: the prompt field fills this space until a warning shows.
     const lowerDOMWarnZone = document.createElement("div");
     lowerDOMWarnZone.className = "iseq-loader-warn-zone";
     lowerDOMWarnZone.style.cssText = `
-      flex: 1 1 auto;
-      min-height: 68px;
+      flex: 0 0 auto;
+      min-height: 0;
       width: 100%;
       min-width: 0;
-      margin-top: 6px;
       display: flex;
       flex-direction: column;
       align-items: flex-start;
@@ -547,8 +575,7 @@ export function setupLoaderUI(nodeType) {
     const lowerDOMErrorBox = document.createElement("div");
     lowerDOMErrorBox.className = "iseq-loader-error-box";
     lowerDOMErrorBox.style.cssText = `
-      display: flex;
-      visibility: hidden;
+      display: none;
       flex: 0 1 auto;
       align-items: flex-start;
       gap: 6px;
@@ -619,11 +646,20 @@ export function setupLoaderUI(nodeType) {
     lowerDOMWarnZone.append(lowerDOMErrorBox, lowerDOMBtnSubfolderReload);
     lowerDOM.append(
       lowerDOMHintWrap,
+      promptEditor.element,
       lowerDOMWarnZone,
       lowerDOMBrowserDrawer,
     );
 
     let drawerActive = false;
+    // Empty warn zone takes no space/gap: prompt field fills to the bottom.
+    const syncWarnZone = () => {
+      const show = !drawerActive && (
+        lowerDOMErrorBox.style.display === "flex" ||
+        lowerDOMBtnSubfolderReload.style.display !== "none"
+      );
+      lowerDOMWarnZone.style.display = show ? "flex" : "none";
+    };
     let lastBrowseData = null;
     let lastOnPickDir = null;
 
@@ -631,14 +667,15 @@ export function setupLoaderUI(nodeType) {
       if (node._iseqLoaderUiDisposed) return;
       const wasActive = drawerActive;
       drawerActive = !!active;
-      lowerDOMHintWrap.style.display = drawerActive ? "none" : "flex";
-      lowerDOMWarnZone.style.display = drawerActive ? "none" : "flex";
+      lowerDOMHintWrap.style.display = "none";
+      promptEditor.element.style.display = drawerActive ? "none" : "flex";
       if (drawerActive) {
-        lowerDOMErrorBox.style.visibility = "hidden";
+        lowerDOMErrorBox.style.display = "none";
       } else if (typeof node._iseqSyncDiagnostics === "function") {
         node._iseqSyncDiagnostics();
       }
       lowerDOMBrowserDrawer.style.display = drawerActive ? "flex" : "none";
+      syncWarnZone();
       // Every close path restores the loaded count instead of browsing text.
       if (wasActive && !drawerActive) node._iseqRestoreLoaderStatus?.();
     };
@@ -649,14 +686,15 @@ export function setupLoaderUI(nodeType) {
       if (node._iseqLoaderUiDisposed) return;
       const cleanMsg = String(message || "").trim();
       if (!drawerActive && cleanMsg) {
-        lowerDOMErrorBox.style.visibility = "visible";
+        lowerDOMErrorBox.style.display = "flex";
         errorText.textContent = cleanMsg;
         lowerDOMErrorBox.title = cleanMsg;
       } else {
-        lowerDOMErrorBox.style.visibility = "hidden";
+        lowerDOMErrorBox.style.display = "none";
         errorText.textContent = "";
         lowerDOMErrorBox.title = "";
       }
+      syncWarnZone();
       if (node.graph && typeof node.graph.setDirtyCanvas === "function") {
         node.graph.setDirtyCanvas(true, true);
       }
@@ -679,7 +717,7 @@ export function setupLoaderUI(nodeType) {
       upperDOMBrowseMain.textContent = active ? "Picking folder..." : "Browse...";
       upperDOMBrowseMain.title = active
         ? "Native folder picker is open on the server machine"
-        : "";
+        : LOADER_TOOLTIPS.browse;
       upperDOMBrowseSplitWrap.style.opacity = active ? "0.55" : "1";
       upperDOMBrowseSplitWrap.style.cursor = active ? "wait" : "";
       if (active) closeMenu();
@@ -703,6 +741,18 @@ export function setupLoaderUI(nodeType) {
 
     node.setReloadAvailable(false);
 
+    // Immediate feedback while Clear's upload/snapshot cleanup finishes in
+    // the background; the sequence itself is already gone from the node.
+    node.setClearBusy = function (busy) {
+      if (node._iseqLoaderUiDisposed) return;
+      const active = !!busy;
+      upperDOMBtnClear.disabled = active;
+      upperDOMBtnClear.textContent = active ? "Clearing..." : "Clear";
+      upperDOMBtnClear.style.opacity = active ? "0.55" : "1";
+      upperDOMBtnClear.style.cursor = active ? "wait" : "";
+      upperDOMBtnRescan.disabled = active;
+    };
+
     // The Add root button only renders the logic offer and forwards the click.
     node.setAddRootAvailable = function (dir = "") {
       if (node._iseqLoaderUiDisposed) return;
@@ -720,6 +770,7 @@ export function setupLoaderUI(nodeType) {
       lowerDOMBtnSubfolderReload.title = n > 0
         ? `${n} image(s) in subfolders; turn on include_subfolders and reload this folder`
         : "";
+      syncWarnZone();
     };
     const onSubfolderReloadClick = (e) => {
       e.stopPropagation();

@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_total.js
 // Pure Queuer total readout text shared by the logic layer and its tests.
 // @layer engine
-// @version v1.0.5.20261222.3 | @date 2026-12-22 | Mixed slot summary s/i kinds; total rename; five mixed slots
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Queuer info lines; release comment polish
 
 // (auto) means the total input is unconnected; a wired limit reads as max.
 export function formatQueuerTotalText({ total = 0, connected = false } = {}) {
@@ -10,22 +10,22 @@ export function formatQueuerTotalText({ total = 0, connected = false } = {}) {
   return connected ? `Total: ${safeTotal} (max)` : `Total: ${safeTotal} (auto)`;
 }
 
-// Slot counts are semicolon separated; Total follows a pipe separator.
+// Slot counts are semicolon separated; the prompt count follows a pipe.
+// Total sits on the Index line below, since it includes the prompts.
 // Each slot reads sN for a sequence list or iN for an image tensor; an
-// empty or unresolved slot reads sN=0.
+// empty or unresolved slot reads sN= 0.
 export function formatQueuerSlotSummary({
   slotCounts = [0, 0, 0, 0, 0],
   slotKinds = [],
-  total = 0,
-  connected = false,
+  promptCount = 0,
 } = {}) {
   const parts = [0, 1, 2, 3, 4].map((i) => {
     const count = Math.max(0, Math.floor(Number(slotCounts?.[i]) || 0));
     const prefix = slotKinds?.[i] === "image" ? "i" : "s";
-    return `${prefix}${i + 1}=${count}`;
+    return `${prefix}${i + 1}= ${count}`;
   });
-  const totalText = formatQueuerTotalText({ total, connected });
-  return `Slot: ${parts.join("; ")} | ${totalText}`;
+  const prompts = Math.max(0, Math.floor(Number(promptCount) || 0));
+  return `Slot: ${parts.join("; ")} | Prompts: ${prompts}`;
 }
 
 // A still-connected slot whose count cannot be resolved on a restore or

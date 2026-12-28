@@ -2,7 +2,7 @@
 // web/js/nodes/viewer_logic.js
 // Engine and controller layer for ImageSeqViewer: playlist, A/B compare, member restore.
 // @layer engine+controller
-// @version v1.0.5.20261222.1 | @date 2026-12-22 | Legacy interface migration
+// @version v1.1.0.20261226.1 | @date 2026-12-26 | Plain Viewer cache clear messages
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -1065,6 +1065,8 @@ export class ViewerPlaylistEngine {
           message.image_b_size_bytes ?? message.compare_size_bytes ?? message.image_b_file_size,
         );
     meta.comparePath = this.extractPathB(message);
+    meta.promptName = pickStr(message.prompt_name);
+    meta.promptText = pickStr(message.prompt_text);
 
     const directDir = pickStr(
       message.source_dir ?? message.directory ?? message.dir ?? message.subfolder,
@@ -2174,7 +2176,7 @@ export function registerViewerLogic(nodeType) {
       const workflowUid = getWorkflowUidFromNode(node);
       const viewerUid = readNodeUid(node, "viewer");
       if (!workflowUid || !viewerUid) {
-        notifyCache("Cache scope identity is missing; nothing was deleted.", "warn");
+        notifyCache("This Viewer's cache could not be identified, so nothing was deleted.", "warn");
         return;
       }
       const stats = await getViewerCacheStats();
@@ -2196,7 +2198,10 @@ export function registerViewerLogic(nodeType) {
         return;
       }
       markOwnCacheCleared();
-      notifyCache(`Cleared this Viewer's cache (${result.removed} files).`);
+      const leftover = Number(result.leftover_files || 0);
+      notifyCache(
+        `Cleared this Viewer's cached previews (${result.removed} files).${leftover ? " Some unrelated files were left untouched." : ""}`,
+      );
     };
 
     node.onClearAllViewerCacheClicked = async () => {
@@ -2219,8 +2224,8 @@ export function registerViewerLogic(nodeType) {
       markOwnCacheCleared();
       const skipped = Array.isArray(result.skipped) ? result.skipped.length : 0;
       notifyCache(
-        `Cleared all Viewer cache (${result.removed} files${skipped ? `, ${skipped} invalid scopes skipped` : ""}).`,
-        skipped ? "warn" : "info",
+        `Cleared all Viewer cache (${result.removed} files${skipped ? `, ${skipped} cache folder${skipped === 1 ? "" : "s"} left untouched` : ""}).`,
+        "info",
       );
     };
 
@@ -2348,7 +2353,9 @@ export function registerViewerLogic(nodeType) {
               ? matchedName
               : frame.displayFilename || meta.displayFilename || "",
           compareDisplayFilename: frame.compareDisplayFilename || meta.compareDisplayFilename || "",
-          sourceName: matchedName || meta.displayFilename || frame.displayFilename || "",
+          sourceName: matchedName || meta.displayFilename || frame.displayFilename || meta.promptName || "",
+          promptName: meta.promptName || "",
+          promptText: meta.promptText || "",
           sourcePath:
             meta.sourcePath ||
             (normMatched.includes("/") ? normMatched.slice(0, normMatched.lastIndexOf("/")) : ""),

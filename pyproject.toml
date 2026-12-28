@@ -3,8 +3,8 @@
 # torch and numpy come with ComfyUI itself; only these two are declared here.
 dependencies = ["aiohttp", "Pillow"]
 name = "comfyui-imagesequencer"
-description = "A modular image sequence toolkit for ComfyUI with five nodes to scan, schedule, preview, time, and save batch images."
-version = "1.0.5"
+description = "An all-purpose batch image generation toolkit for ComfyUI: text-to-image and image-to-image with prompt sequences, checkpoint resume, preview, timing, and saving."
+version = "1.1.0"
 license = "MIT"
 
 [project.urls]
@@ -29,9 +29,10 @@ includes = [
     "assets",
     "docs",
     "example_workflows",
+    "prompts",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
 ]
-# Tested on ComfyUI 0.46-0.49 (legacy and Nodes 2.0); no hard floor declared.
+# Tested on ComfyUI 0.46-0.50 (legacy and Nodes 2.0); no hard floor declared.
 # "requires-comfyui" = ">=0.46.0"

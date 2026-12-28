@@ -2,7 +2,7 @@
 # modules/cache_store.py
 # Scoped Viewer display-cache store: owner manifest, quotas, eviction, exact deletion.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Owner frames record original dimensions
+# @version v1.1.0.20261226.1 | @date 2026-12-26 | Recover missing Viewer cache owner manifest safely
 
 from __future__ import annotations
 
@@ -31,6 +31,9 @@ PROCESS_SESSION_ID = uuid.uuid4().hex
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FRAME_RE = re.compile(r"^s(\d{6})_(\d+)_([ab])_([0-9a-f]{12})\.jpg$")
+_TMP_RE = re.compile(
+    r"^\.(?:owner\.json|s\d{6}_\d+_[ab]_[0-9a-f]{12}\.jpg)\.\d+\.\d+\.tmp$"
+)
 _LOCK = threading.RLock()
 
 
@@ -128,6 +131,64 @@ def owner_matches(scope: Path, workflow_uid: str, viewer_uid: str) -> tuple[bool
     return True, ""
 
 
+def _known_cache_entry(entry: Path) -> bool:
+    """True only for files this cache itself creates inside one exact scope."""
+    if entry.is_symlink() or not entry.is_file():
+        return False
+    return bool(
+        parse_frame_filename(entry.name)
+        or _TMP_RE.fullmatch(entry.name)
+        or entry.name == OWNER_NAME
+    )
+
+
+def _recoverable_missing_owner(scope: Path) -> bool:
+    """A missing/corrupt manifest can heal only when no foreign file is present."""
+    if scope.is_symlink() or scope.parent.is_symlink() or not scope.is_dir():
+        return False
+    try:
+        entries = list(scope.iterdir())
+    except OSError:
+        return False
+    return all(_known_cache_entry(entry) for entry in entries)
+
+
+def _fresh_owner(scope: Path, workflow_uid: str, viewer_uid: str, stamp: float) -> dict[str, Any]:
+    frames = sorted(
+        entry.name
+        for entry in scope.iterdir()
+        if entry.is_file() and not entry.is_symlink() and parse_frame_filename(entry.name)
+    ) if scope.is_dir() else []
+    return {
+        "version": 2,
+        "workflow_uid": workflow_uid,
+        "viewer_uid": viewer_uid,
+        "created_at": stamp,
+        "has_checkpoint": False,
+        "referenced": frames,
+        "flagged": [],
+        "checkpoint_refs": [],
+        "frames": {},
+        "member": False,
+        "session_id": PROCESS_SESSION_ID,
+        "last_access": stamp,
+    }
+
+
+def _heal_missing_owner(
+    scope: Path, workflow_uid: str, viewer_uid: str, stamp: float
+) -> dict[str, Any] | None:
+    """Recreate a lost manifest in an exact scope containing only cache files."""
+    ok, reason = owner_matches(scope, workflow_uid, viewer_uid)
+    if ok:
+        return read_owner(scope) or {}
+    if reason != "owner_missing" or not _recoverable_missing_owner(scope):
+        return None
+    owner = _fresh_owner(scope, workflow_uid, viewer_uid, stamp)
+    _write_owner(scope, owner)
+    return owner
+
+
 def _write_owner(scope: Path, owner: dict[str, Any]) -> None:
     scope.mkdir(parents=True, exist_ok=True)
     tmp = scope / f".{OWNER_NAME}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -156,25 +217,14 @@ def ensure_scope(
     stamp = float(now if now is not None else time.time())
     with _LOCK:
         if scope.exists():
-            ok, reason = owner_matches(scope, wf, viewer)
-            if not ok:
+            owner = _heal_missing_owner(scope, wf, viewer, stamp)
+            if owner is None:
                 raise CacheScopeError(
-                    "owner_mismatch",
-                    f"Cache scope owner check failed ({reason}); nothing was changed.",
+                    "cache_unverified",
+                    "This Viewer's cache could not be verified, so nothing was changed.",
                 )
-            owner = read_owner(scope) or {}
         else:
-            owner = {
-                "version": 2,
-                "workflow_uid": wf,
-                "viewer_uid": viewer,
-                "created_at": stamp,
-                "has_checkpoint": False,
-                "referenced": [],
-                "flagged": [],
-                "checkpoint_refs": [],
-                "frames": {},
-            }
+            owner = _fresh_owner(scope, wf, viewer, stamp)
         owner["member"] = bool(member)
         owner["session_id"] = str(session_id or PROCESS_SESSION_ID)
         owner["last_access"] = stamp
@@ -199,11 +249,13 @@ def update_references(
     if not wf or not viewer:
         return False
     scope = scope_dir(root, wf, viewer)
+    if not scope.exists():
+        return False
     with _LOCK:
-        ok, _reason = owner_matches(scope, wf, viewer)
-        if not ok:
+        stamp = float(now if now is not None else time.time())
+        owner = _heal_missing_owner(scope, wf, viewer, stamp)
+        if owner is None:
             return False
-        owner = read_owner(scope) or {}
         if referenced is not None:
             owner["referenced"] = _name_list(referenced)
         if flagged is not None:
@@ -495,20 +547,29 @@ def save_display_copy(
 
 
 def _delete_scope_files(scope: Path) -> dict[str, Any]:
-    """Delete only frame files and the manifest; unknown files are left and reported."""
+    """Delete only cache files; unknown files and their manifest stay untouched."""
     removed = removed_bytes = 0
     leftover: list[str] = []
-    for entry in sorted(scope.iterdir()):
-        if entry.is_symlink() or not entry.is_file():
+    entries = sorted(scope.iterdir(), key=lambda entry: entry.name)
+    # The manifest goes last: if an unknown file keeps the folder alive, the
+    # scope stays verifiable instead of becoming an ownerless warning loop.
+    for entry in entries:
+        if entry.name == OWNER_NAME:
+            continue
+        if entry.is_symlink() or not entry.is_file() or not _known_cache_entry(entry):
             leftover.append(entry.name)
             continue
-        if parse_frame_filename(entry.name) or entry.name == OWNER_NAME:
-            size = entry.stat().st_size
-            entry.unlink()
-            removed += 1
-            removed_bytes += size
-        else:
-            leftover.append(entry.name)
+        size = entry.stat().st_size
+        entry.unlink()
+        removed += 1
+        removed_bytes += size
+    owner_path = scope / OWNER_NAME
+    if not leftover and owner_path.is_file() and not owner_path.is_symlink():
+        removed_bytes += owner_path.stat().st_size
+        owner_path.unlink()
+        removed += 1
+    elif owner_path.exists() or owner_path.is_symlink():
+        leftover.append(OWNER_NAME)
     scope_removed = False
     if not leftover:
         try:
@@ -520,7 +581,7 @@ def _delete_scope_files(scope: Path) -> dict[str, Any]:
     return {
         "removed_files": removed,
         "removed_bytes": removed_bytes,
-        "leftover": leftover,
+        "leftover": sorted(set(leftover)),
         "scope_removed": scope_removed,
     }
 
@@ -545,14 +606,15 @@ def clear_scopes(
                 plan.append((viewer, scope, False))
                 continue
             ok, reason = owner_matches(scope, wf, viewer)
-            if not ok:
+            recoverable = reason == "owner_missing" and _recoverable_missing_owner(scope)
+            if not ok and not recoverable:
                 raise CacheScopeError(
-                    "owner_mismatch",
-                    f"Cache scope {viewer} owner check failed ({reason}); nothing was deleted.",
+                    "cache_unverified",
+                    "This Viewer's cache could not be verified, so nothing was deleted.",
                 )
             plan.append((viewer, scope, True))
         results = []
-        removed_files = removed_bytes = 0
+        removed_files = removed_bytes = leftover_files = 0
         for viewer, scope, exists in plan:
             if not exists:
                 results.append({"viewer_uid": viewer, "ok": True, "removed_files": 0})
@@ -560,11 +622,13 @@ def clear_scopes(
             outcome = _delete_scope_files(scope)
             removed_files += outcome["removed_files"]
             removed_bytes += outcome["removed_bytes"]
+            leftover_files += len(outcome["leftover"])
             results.append({"viewer_uid": viewer, "ok": True, **outcome})
         return {
             "workflow_uid": wf,
             "removed_files": removed_files,
             "removed_bytes": removed_bytes,
+            "leftover_files": leftover_files,
             "results": results,
         }
 
@@ -622,7 +686,8 @@ def clear_all(root: str | Path | None = None) -> dict[str, Any]:
     with _LOCK:
         for wf, viewer, scope in _iter_scopes(base):
             ok, reason = owner_matches(scope, wf, viewer)
-            if not ok:
+            recoverable = reason == "owner_missing" and _recoverable_missing_owner(scope)
+            if not ok and not recoverable:
                 skipped.append(
                     {"workflow_uid": wf, "viewer_uid": viewer, "reason": reason}
                 )
@@ -668,6 +733,21 @@ def cleanup_orphans(
         for wf, viewer, scope in _iter_scopes(base):
             ok, reason = owner_matches(scope, wf, viewer)
             if not ok:
+                # An ownerless folder holding only cache files is a leftover
+                # from an interrupted clear; drop it once it is stale, but
+                # never touch one containing unknown files.
+                if reason == "owner_missing" and _recoverable_missing_owner(scope):
+                    try:
+                        latest = max(
+                            [scope.stat().st_mtime]
+                            + [entry.stat().st_mtime for entry in scope.iterdir()]
+                        )
+                    except OSError:
+                        latest = stamp
+                    if stamp - latest > orphan_age:
+                        _delete_scope_files(scope)
+                        removed.append({"workflow_uid": wf, "viewer_uid": viewer})
+                        continue
                 skipped.append(
                     {"workflow_uid": wf, "viewer_uid": viewer, "reason": reason}
                 )

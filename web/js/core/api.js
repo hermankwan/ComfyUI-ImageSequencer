@@ -2,7 +2,7 @@
 // web/js/core/api.js
 // Sole HTTP client for /iseq/* endpoints plus ComfyUI queue/history reads.
 // @layer core
-// @version v1.0.3.20261219.1 | @date 2026-12-19 | Delete calls carry an audit reason
+// @version v1.1.0.20261227.2 | @date 2026-12-27 | Bound-path check also returns the bound file identity
 
 // --- Error Type ---
 
@@ -162,21 +162,51 @@ export async function listImages({ dir, types = "all", subdirs = false, sort = "
   return apiGet("/list", { dir, types, subdirs: subdirs ? 1 : 0, sort }, { soft: true });
 }
 
-export async function browseDir({ dir = "" } = {}) {
-  return apiGet("/browse", { dir }, { soft: true });
+export async function browseDir({ dir = "", kind = "" } = {}) {
+  return apiGet("/browse", { dir, kind }, { soft: true });
 }
 
+// Image picker only. Prompt browsing/picking use their own endpoints
+// below so a stale backend (Python routes load at ComfyUI start; an
+// overlay + browser refresh updates JS only) 404s instead of silently
+// serving the image input folder / image dialog.
 export async function pickNativeFolder({ dir = "" } = {}) {
-  return apiPost("/pick-folder", { dir: dir || "" }, { soft: true });
+  return apiPost("/pick-folder", { dir: dir || "", kind: "images" }, { soft: true });
+}
+
+const PROMPT_BACKEND_STALE =
+  "Prompt backend endpoint unavailable; restart ComfyUI so the updated ImageSequencer backend loads, then try again.";
+
+export async function browsePromptDir({ dir = "" } = {}) {
+  const res = await apiGet("/browse-prompts", { dir }, { soft: true });
+  if (Number(res?.status) === 404) return { ok: false, status: 404, error: PROMPT_BACKEND_STALE };
+  return res;
+}
+
+export async function pickNativePromptFolder({ dir = "", mode = "" } = {}) {
+  const res = await apiPost("/pick-prompt-folder", { dir: dir || "", mode: mode || "" }, { soft: true });
+  if (Number(res?.status) === 404) {
+    return { ok: false, status: 404, code: "prompt_backend_stale", error: PROMPT_BACKEND_STALE };
+  }
+  return res;
 }
 
 export async function addMaterialRoot(path) {
   return apiPost("/roots", { action: "add", path }, { soft: true });
 }
 
-export async function identityPathExists(path) {
+// Exists plus the identity stamped in that file, so an already-forked
+// workflow can tell a stale bound path from a true copy sharing its UID.
+export async function identityPathInfo(path) {
   const data = await apiPost("/identity/path_exists", { path }, { soft: true });
-  return typeof data?.exists === "boolean" ? data.exists : null;
+  return {
+    exists: typeof data?.exists === "boolean" ? data.exists : null,
+    workflowUid: typeof data?.workflow_uid === "string" ? data.workflow_uid : "",
+  };
+}
+
+export async function identityPathExists(path) {
+  return (await identityPathInfo(path)).exists;
 }
 
 export async function uploadFiles(formData) {
@@ -190,6 +220,26 @@ export async function deleteFiles(files = [], scope = {}) {
 // Soft so partial deletion counts reach the caller for an explicit warning.
 export async function deleteUploadScope(scope = {}) {
   return apiPost("/delete", { clear_scope: true, ...scope }, { soft: true });
+}
+
+export async function listPrompts(dir) {
+  return apiGet("/prompts", { dir }, { soft: true });
+}
+
+export async function writePrompts(dir, file, items, options = {}) {
+  return apiPost("/prompts", { dir, file, items, ...options }, { soft: true });
+}
+
+export async function splitPrompts(dir, file, items) {
+  return apiPost("/prompts/split", { dir, file, items }, { soft: true });
+}
+
+export async function joinPrompts(dir, file, items, files) {
+  return apiPost("/prompts/join", { dir, file, items, files }, { soft: true });
+}
+
+export async function importPrompts(dir, text, filename = "", mode = "append") {
+  return apiPost("/prompts/import", { dir, text, filename, mode }, { soft: true });
 }
 
 export async function saverInfofields(payload) {

@@ -18,7 +18,7 @@
 
   * **image_b (`IMAGE`):** Secondary comparison image tensor. The `A/B` mode button is enabled only when both `image_a` and `image_b` are connected.
 
-  * **directory (`STRING`, forceInput):** Optional source directory, normally wired from the Loader `DIRECTORY` output, used to display the source filename, directory, and full-path tooltip. A member Viewer resolves the current frame file itself, so wiring the Loader `DIRECTORY` here still shows the source side's real file size; a generated side has no source file and shows dimensions only.
+  * **directory (`STRING`, forceInput):** Optional source directory, normally wired from the Loader `DIRECTORY` output, used to display the source filename, directory, and full-path tooltip. A member Viewer resolves the current frame file itself, so wiring the Loader `DIRECTORY` here still shows the source side's real file size; a generated side has no source file and shows dimensions only. In pure txt2img the Loader `DIRECTORY` carries the prompt project folder, shown as the frame source folder without inventing a source file (empty when the folder is the shared `prompts` root).
 
 ### 2.2 Output Slots
 
@@ -71,7 +71,7 @@
 
 * Suppresses ComfyUI's built-in image/text preview widgets to avoid overlapping the custom stage and filmstrip.
 
-* Only images with no readable source file are cached, as display copies (long side ≤ 2048, JPEG q90) under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion; a frame pixel-identical to the resolved source file (either side) is read in place via that path. Frame step is assigned internally from the Queuer run (member) or an internal counter (generic); there is no `step` input. Quotas evict unreferenced frames first and flagged/checkpoint frames last, leaving placeholders instead of broken images. Right-click offers clear-this-Viewer and clear-all-cache; Queuer Reset clears member Viewers only.
+* Only images with no readable source file are cached, as display copies (long side ≤ 2048, JPEG q90) under `.iseq_cache/v2/<workflowUid>/<viewerUid>/` with owner-checked deletion (if the owner manifest is lost or corrupt but the folder holds only cache files, it heals automatically and clear/Reset proceeds quietly; unknown files are never deleted, and an unverifiable cache deletes nothing with a plain-language message); a frame pixel-identical to the resolved source file (either side) is read in place via that path. Frame step is assigned internally from the Queuer run (member) or an internal counter (generic); there is no `step` input. Quotas evict unreferenced frames first and flagged/checkpoint frames last, leaving placeholders instead of broken images. Right-click offers clear-this-Viewer and clear-all-cache; Queuer Reset clears member Viewers only.
 
 ### 3.2 Third-Party Compatibility
 
@@ -84,6 +84,6 @@
 * **Dual-Input Requirement for A/B:** Both `image_a` and `image_b` must be connected to use `Wipe` or `Toggle` modes; disconnecting either input disables A/B comparison.
 
 * **A/B mode restore:** A member Viewer's A/B mode (`Off` / `Wipe` / `Toggle`) restores from the snapshot (see below); a generic Viewer starts at `Off` on configure (`splitRatio` restores from local storage if available, defaulting to `0.5`).
-* **Member parameters in the snapshot:** When this node is a member, its A/B compare mode (`Off` / `Wipe` / `Toggle`) is stored in its snapshot section and the snapshot is authoritative. Cycling the mode writes the live snapshot, so reopening an unsaved workflow restores the mode you last set instead of the value saved in the workflow file. Saving a checkpoint (💾) freezes a copy; changing the mode afterwards changes only the live value, and loading the checkpoint (🚩) restores the frozen one. Reset clears the stored mode with the snapshot section, so it no longer restores from the snapshot. A generic (unconnected) Viewer never reads or writes this snapshot parameter. Disconnecting stops snapshot writes and keeps the current mode; reconnecting as a member makes the snapshot authoritative again.
+* **Member parameters in the snapshot:** When this node is a member, its A/B compare mode (`Off` / `Wipe` / `Toggle`) is stored in its snapshot section and the snapshot is authoritative. Cycling the mode writes the live snapshot, so reopening an unsaved workflow restores the mode you last set instead of the value saved in the workflow file. Saving a checkpoint (💾) freezes a copy; changing the mode afterwards changes only the live value, and loading the checkpoint (🚩) restores the frozen one. Reset clears the stored mode with the snapshot section, so it no longer restores from the snapshot. A generic (unconnected) Viewer never reads or writes this snapshot parameter. Disconnecting stops snapshot writes and keeps the current mode; manually reconnecting as a member keeps the current mode, while reopening the workflow restores the snapshot mode.
 
 * **In-Session Flag Scope:** `Keep`, `Rework`, and `Reject` flags drive the UI button and thumbnail badges in the active session rather than writing external sidecar files on their own.

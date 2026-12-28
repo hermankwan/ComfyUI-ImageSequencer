@@ -2,7 +2,7 @@
 # nodes/saver.py
 # Batch image saver node with template naming, overwrite modes, and IMAGE / REPORT outputs.
 # @layer backend
-# @version v1.0.5.20261222.1 | @date 2026-12-22 | directory input; IMAGE_PATH output removed
+# @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
 
 from __future__ import annotations
 
@@ -22,7 +22,11 @@ import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from ..modules.member_source import resolve_source_path
+from ..modules.member_source import (
+    directory_input_is_prompt_folder,
+    resolve_member_prompt,
+    resolve_source_path,
+)
 from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
@@ -393,6 +397,21 @@ def render_saver_fields(
     )
 
 
+def _is_synthetic_upload_path(raw_path: Any = "") -> bool:
+    """True for folder-less scoped uploads (direct scope or legacy upload/)."""
+    parts = [p for p in str(raw_path or "").replace("\\", "/").split("/") if p]
+    if "iseq" in parts:
+        idx = parts.index("iseq")
+        if len(parts) - idx >= 3:
+            rest = parts[idx + 3:]
+            return (not rest or rest[0] == "upload" or
+                    (len(rest) == 1 and "." in rest[0]))
+    return (len(parts) >= 2 and parts[0] == "iseq" and
+            re.fullmatch(r"n\d+", parts[1]) is not None and
+            (len(parts) == 2 or parts[2] == "upload" or
+             (len(parts) == 3 and "." in parts[2])))
+
+
 def _parse_state_json(raw: Any) -> dict[str, Any]:
     """Parse the optional per-node state JSON widget value; invalid JSON means no state."""
     if isinstance(raw, dict):
@@ -493,6 +512,8 @@ def expand_embed_text(
     filename: str = "",
     index: int = 0,
     source_folder: str = "",
+    prompt_text: str = "",
+    prompt_name: str = "",
     user: str | None = None,
     year: int | None = None,
 ) -> str:
@@ -521,6 +542,8 @@ def expand_embed_text(
         .replace("%filename", filename)
         .replace("%index", str(index))
         .replace("%source_folder", source_folder)
+        .replace("%prompt_name", prompt_name)
+        .replace("%prompt", prompt_text)
     )
     return _COUNTER_RE.sub(replace_counter, expanded)
 
@@ -1054,8 +1077,8 @@ class ImageSeqSaver:
                         "default": "",
                         "multiline": True,
                         "tooltip": (
-                            "Embedded Description. Vars: %copyright %year %user "
-                            "%date %time %counter %filename %source_folder %index "
+                            "Embedded info. Vars: %copyright %year %user "
+                            "%date %time %counter %filename %source_folder %index %prompt_name %prompt "
                             "(%user = OS display name)"
                         ),
                     },
@@ -1117,9 +1140,14 @@ class ImageSeqSaver:
 
         # A wired DIRECTORY is a folder, never the source file: member
         # inference (Queuer slot + Loader sequence + index) names the frame.
+        raw_directory = str(directory or image_path or "").replace("\r", "").replace("\n", "")
+        prompt_folder_directory = directory_input_is_prompt_folder(
+            prompt, unique_id, raw_directory,
+        )
         clean_path = resolve_source_path(
-            str(directory or image_path or "").replace("\r", "").replace("\n", ""),
+            raw_directory,
             prompt, unique_id, ("images",), max(0, int(index)),
+            directory_is_label_only=prompt_folder_directory,
         )
         orig_stem, orig_ext, path_source_folder = DEFAULT_STEM, "", ""
         if clean_path:
@@ -1128,12 +1156,25 @@ class ImageSeqSaver:
             orig_stem = _sanitize_segment(stem_raw, fallback=DEFAULT_STEM)
             orig_ext = ext_raw.lower()
             parent_dir = os.path.dirname(norm_source_path)
-            if parent_dir and parent_dir != norm_source_path:
+            if parent_dir and parent_dir != norm_source_path and not _is_synthetic_upload_path(norm_source_path):
                 path_source_folder = _sanitize_segment(os.path.basename(parent_dir))
+        prompt_entry = resolve_member_prompt(prompt, unique_id, ("images",), max(0, int(index)))
+        if not clean_path and prompt_entry["name"]:
+            orig_stem = _sanitize_segment(prompt_entry["name"], fallback=DEFAULT_STEM)
         # A checkpoint source label wins over the current path so moved folders keep one output folder.
-        source_folder = _sanitize_segment(
-            str(state.get("source_label") or "").strip()
-        ) or path_source_folder
+        # Pure txt2img: DIRECTORY carries the prompt folder and no source
+        # file exists, so the folder leaf itself is %source_folder. The
+        # shared prompts root is not a project name and stays empty.
+        directory_leaf = os.path.basename(raw_directory.strip().replace("\\", "/").rstrip("/"))
+        directory_source_folder = (
+            _sanitize_segment(directory_leaf)
+            if prompt_folder_directory and directory_leaf.casefold() != "prompts"
+            else ""
+        )
+        state_label = _sanitize_segment(str(state.get("source_label") or "").strip())
+        if state_label in ("upload", "iseq") and _is_synthetic_upload_path(clean_path):
+            state_label = ""
+        source_folder = state_label or path_source_folder or directory_source_folder
 
         fmt_choice = str(format or "original").lower()
         out_ext = (
@@ -1171,6 +1212,7 @@ class ImageSeqSaver:
                 .replace("%index", str(safe_index))
                 .replace("%date", effective_date)
                 .replace("%time", time_str)
+                .replace("%prompt_name", prompt_entry["name"])
             )
             rendered = _COUNTER_RE.sub(replace_counter, rendered)
             if counter_value > 0 and not has_counter_token:
@@ -1235,6 +1277,8 @@ class ImageSeqSaver:
                 filename=base_filename,
                 index=safe_index,
                 source_folder=source_folder,
+                prompt_text=prompt_entry["prompt"],
+                prompt_name=prompt_entry["name"],
             )
             metadata_kwargs, metadata_status, embed_status = _metadata_save_kwargs(
                 out_ext, bool(save_workflow), prompt, extra_pnginfo, description

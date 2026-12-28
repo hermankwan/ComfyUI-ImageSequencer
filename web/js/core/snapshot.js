@@ -2,7 +2,7 @@
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core
-// @version v1.0.5.20261223.2 | @date 2026-12-23 | checkpoint manifest restore after include-subfolders toggle
+// @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
 
 import { canonicalNodeUid, isUnsavedPlaceholderPath, normalizeBoundPath } from "./identity.js";
 import { normalizeMemberParams } from "./member_params.js";
@@ -63,10 +63,35 @@ export function normalizePath(raw = "") {
   return str(raw).replace(/\\/g, "/").replace(/\/+$/g, "").normalize("NFC");
 }
 
+// Pure txt2img source label: the prompt folder leaf, except the shared
+// prompts root, which is not a project name and yields no label.
+export function promptSourceLabelFor(promptDirectory = "") {
+  const leaf = normalizePath(promptDirectory).split("/").filter(Boolean).pop() || "";
+  return leaf.toLowerCase() === "prompts" ? "" : leaf;
+}
+
+// Files picked without a folder land in a synthetic scoped segment named
+// "upload"; that storage detail is not a source folder, so %source_folder
+// stays empty instead of inventing an upload output folder.
+export function isSyntheticUploadPath(rawPath = "") {
+  const parts = normalizePath(rawPath).split("/").filter(Boolean);
+  const idx = parts.indexOf("iseq");
+  if (idx >= 0 && parts.length - idx >= 3) {
+    // Folder-less files sit directly in the node scope (or legacy upload/).
+    const rest = parts.slice(idx + 3);
+    return rest.length === 0 || rest[0] === "upload" ||
+      (rest.length === 1 && /\.[a-z0-9]+$/i.test(rest[0]));
+  }
+  return parts[0] === "iseq" && /^n\d+$/.test(parts[1] || "") &&
+    (parts.length === 2 || parts[2] === "upload" ||
+      (parts.length === 3 && /\.[a-z0-9]+$/i.test(parts[2])));
+}
+
 export function sourceLabelFor(directory = "", files = []) {
   const dir = normalizePath(directory);
-  if (dir) return dir.split("/").filter(Boolean).pop() || "";
+  if (dir) return isSyntheticUploadPath(dir) ? "" : dir.split("/").filter(Boolean).pop() || "";
   const first = normalizePath(files?.[0]?.rel || files?.[0]?.path || files?.[0] || "");
+  if (isSyntheticUploadPath(first)) return "";
   const parts = first.split("/").filter(Boolean);
   return parts.length >= 2 ? parts[parts.length - 2] : "";
 }
@@ -134,6 +159,10 @@ export function normalizeLoaderSection(payload = {}) {
   const rawFiles = active.files || active.items || base.files || base.items ||
     active.uploadedFiles || active.uploaded_files || [];
   const files = normalizeFiles(rawFiles, directory);
+  const rawPrompts = active.prompt_items || base.prompt_items || base.promptItems || [];
+  const prompt_items = (Array.isArray(rawPrompts) ? rawPrompts : [])
+    .filter((e) => e && typeof e === "object" && str(e.prompt).trim())
+    .map((e) => ({ name: str(e.name), prompt: str(e.prompt) }));
   // A stored section carries source_kind at the top level; dropping it turned
   // restored uploads into references with no uploaded file list to delete.
   const sourceKindRaw = str(
@@ -142,15 +171,29 @@ export function normalizeLoaderSection(payload = {}) {
   );
   const source_kind = sourceKindRaw === "upload" || sourceKindRaw === "uploaded" ? "upload" : "reference";
   // A cleared Loader keeps no counts; stale total/index must not look like a sequence.
-  const hasSequence = Boolean(directory || files.length > 0);
+  const prompt_directory = normalizePath(active.prompt_directory ?? base.prompt_directory ?? base.params?.prompt_directory ?? "");
+  const prompt_file = str(active.prompt_file ?? base.prompt_file ?? "");
+  const hasSequence = Boolean(directory || files.length > 0 || prompt_items.length > 0 || prompt_directory);
+  const storedLabel = str(active.source_label || active.sourceLabel || base.source_label);
+  const explicitLabel = source_kind === "upload" &&
+    ["upload", "iseq"].includes(storedLabel) &&
+    isSyntheticUploadPath(directory) ? "" : storedLabel;
   return {
     directory,
     include_subfolders: Boolean(active.include_subfolders ?? active.includeSubfolders ?? base.include_subfolders ?? false),
     file_types: str(active.file_types || active.fileTypes || base.file_types || "all") || "all",
     sort_order: str(active.sort_order || active.sortOrder || base.sort_order || "natural") || "natural",
-    output_method: str(active.output_method || active.outputMethod || base.output_method || "sequence") || "sequence",
+    output_method: ["sequence", "image"].includes(str(active.output_method || active.outputMethod || base.output_method)) ? str(active.output_method || active.outputMethod || base.output_method) : "sequence",
+    prompt_directory,
+    prompt_file,
+    prompt_items,
+    prompt_total: prompt_items.length,
     source_kind,
-    source_label: str(active.source_label || active.sourceLabel || base.source_label) || sourceLabelFor(directory, files),
+    source_label: files.length > 0
+      ? explicitLabel || sourceLabelFor(directory, files)
+      : prompt_items.length > 0
+        ? promptSourceLabelFor(prompt_directory)
+        : explicitLabel || sourceLabelFor(directory, files),
     files,
     signature: sequenceSignature(files),
     pending: isPending && files.length > 0,
@@ -169,6 +212,7 @@ export function normalizeLoaderSection(payload = {}) {
       file_types: str(active.file_types || active.fileTypes || base.file_types || "all") || "all",
       sort_order: str(active.sort_order || active.sortOrder || base.sort_order || "natural") || "natural",
       output_method: str(active.output_method || active.outputMethod || base.output_method || "sequence") || "sequence",
+      prompt_directory,
     } : {}),
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
@@ -197,11 +241,14 @@ export function canonicalUploadedPath(rawPath = "", directory = "") {
 export function parseUploadScope(rawPath = "") {
   const parts = normalizePath(rawPath).split("/").filter(Boolean);
   const idx = parts.indexOf("iseq");
-  if (idx < 0 || parts.length - idx < 4) return null;
+  if (idx < 0 || parts.length - idx < 3) return null;
+  const rest = parts.slice(idx + 3);
+  const sourceFolder = rest.length === 0 || rest[0] === "upload" ||
+    (rest.length === 1 && /\.[a-z0-9]+$/i.test(rest[0])) ? "" : rest[0];
   return {
     workflowUid: parts[idx + 1],
     loaderUid: parts[idx + 2],
-    sourceFolder: parts[idx + 3] || "",
+    sourceFolder,
   };
 }
 
@@ -228,6 +275,9 @@ export function loaderSectionToSequence(section = {}) {
     sortOrder: s.sort_order,
     sort_order: s.sort_order,
     outputMethod: s.output_method,
+    prompt_directory: s.prompt_directory,
+    prompt_file: s.prompt_file,
+    prompt_items: s.prompt_items,
     sourceType: s.source_kind === "upload" ? "uploaded" : "local_path",
     source_label: s.source_label,
     total: items.length,
@@ -815,6 +865,17 @@ function migrateCheckpoint(raw, queuerUid, dropped) {
   for (const [uid, entry] of Object.entries(loaders)) {
     if (entry.source_label) sourceLabels[uid] = entry.source_label;
   }
+  // A frozen synthetic "upload" label must not resurrect on resume.
+  for (const [uid, label] of Object.entries(obj(raw.source_labels))) {
+    if (label && !(["upload", "iseq"].includes(label) && isSyntheticUploadPath(loaders[uid]?.directory))) {
+      sourceLabels[uid] = label;
+    }
+  }
+  if (Object.values(loaders).some((entry) => isSyntheticUploadPath(entry.directory))) {
+    for (const saver of Object.values(savers)) {
+      if (["upload", "iseq"].includes(saver.source_label)) saver.source_label = "";
+    }
+  }
   return {
     checkpoint_id: str(raw.checkpoint_id || raw.checkpointId),
     snapshot_step: Math.max(0, int(raw.snapshot_step ?? raw.snapshotStep ?? raw.index)),
@@ -824,7 +885,7 @@ function migrateCheckpoint(raw, queuerUid, dropped) {
     total: Math.max(0, int(raw.total)),
     slot_counts: [0, 1, 2, 3, 4].map((i) => Math.max(0, int((raw.slot_counts || raw.slotCounts || [])[i]))),
     members,
-    source_labels: { ...sourceLabels, ...obj(raw.source_labels) },
+    source_labels: sourceLabels,
     loader: loaders,
     queuer: normalizeQueuerSection(obj(raw.queuer)),
     viewers,

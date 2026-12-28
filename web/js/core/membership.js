@@ -2,7 +2,7 @@
 // web/js/core/membership.js
 // Pure topology membership: connected nodes are Queuer members, others are generic.
 // @layer core
-// @version v1.0.5.20261222.3 | @date 2026-12-22 | Queuer mixed sequence/image slots; Loader output order; five mixed slots
+// @version v1.1.0.20261227.1 | @date 2026-12-27 | Loader inactive output row selection; release comment polish
 
 import { nodeRole, readNodeUid, readWorkflowUid } from "./identity.js";
 
@@ -174,6 +174,7 @@ function emptyMembers(graph, queuerNode) {
     queuerNodeUid: queuerNode ? readNodeUid(queuerNode, "queuer") : "",
     loaders: new Map(),
     loaderNodes: [],
+    promptLoader: null,
     viewers: new Set(),
     viewerNodes: [],
     savers: new Set(),
@@ -218,6 +219,19 @@ export function computeMembers(graph, queuerNode) {
       result.loaders.set(slot, { node: upstream.node, nodeUid: uid, slot, inputName });
     }
     if (!result.loaderNodes.includes(upstream.node)) result.loaderNodes.push(upstream.node);
+  }
+
+  // A Loader feeding the prompt slot is a member too (txt2img).
+  // prompts is current; prompt_sequence is the pre-rename serialized name.
+  const promptInputName = (queuerNode.inputs || []).some((i) => i?.name === "prompts")
+    ? "prompts" : "prompt_sequence";
+  const promptUpstream = upstreamThroughReroutes(graph, queuerNode, promptInputName);
+  if (promptUpstream && nodeRole(promptUpstream.node) === "loader") {
+    const uid = addMember(promptUpstream.node, "loader");
+    if (uid) {
+      result.promptLoader = { node: promptUpstream.node, nodeUid: uid, inputName: promptInputName };
+      if (!result.loaderNodes.includes(promptUpstream.node)) result.loaderNodes.push(promptUpstream.node);
+    }
   }
 
   // Timers fed by the Queuer MAX_TOTAL output are members.
@@ -318,6 +332,7 @@ export function describeMembers(members) {
   if (!members) return { loaders: [], viewers: [], savers: [], timers: [] };
   return {
     loaders: [...members.loaders.values()].map((e) => ({ node_uid: e.nodeUid, slot: e.slot })),
+    prompt_loader: members.promptLoader ? members.promptLoader.nodeUid : null,
     viewers: [...members.viewers],
     savers: [...members.savers],
     timers: [...members.timers],
@@ -334,6 +349,10 @@ export function connectedLoaderSlot(graph, queuerNode, loaderNode) {
     const upstream = upstreamThroughReroutes(graph, queuerNode, inputName);
     if (upstream?.node === loaderNode) return { slot, inputName };
   }
+  for (const inputName of ["prompts", "prompt_sequence"]) {
+    const promptUpstream = upstreamThroughReroutes(graph, queuerNode, inputName);
+    if (promptUpstream?.node === loaderNode) return { slot: 0, inputName };
+  }
   return null;
 }
 
@@ -343,8 +362,8 @@ export function connectedLoaderSlot(graph, queuerNode, loaderNode) {
 // the method never disconnects a restored or existing link by itself.
 export function loaderOutputDisabledState(outputs, outputMethod = "sequence") {
   const list = Array.isArray(outputs) ? outputs : [];
-  const active = String(outputMethod || "sequence").toLowerCase() === "image"
-    ? "IMAGE" : "SEQUENCE";
+  const method = String(outputMethod || "sequence").toLowerCase();
+  const active = method === "image" ? "IMAGE" : "SEQUENCE";
   const state = {};
   for (const name of ["IMAGE", "SEQUENCE"]) {
     const slot = list.find((s) => String(s?.name || "").toUpperCase() === name);
@@ -360,8 +379,8 @@ export function canConnectLoaderOutput(outputs, targetName, outputMethod = "sequ
   if (configuring) return true;
   const name = String(targetName || "").toUpperCase();
   if (name !== "IMAGE" && name !== "SEQUENCE") return true;
-  const active = String(outputMethod || "sequence").toLowerCase() === "image"
-    ? "IMAGE" : "SEQUENCE";
+  const method = String(outputMethod || "sequence").toLowerCase();
+  const active = method === "image" ? "IMAGE" : "SEQUENCE";
   return name === active;
 }
 
@@ -371,4 +390,19 @@ export function canWriteSnapshotSection(members, section, queuerNode, targetNode
   if (section === "queuer") return Boolean(queuerNode) && targetNode === queuerNode;
   if (!targetNode) return false;
   return isMemberNode(targetNode, members);
+}
+
+// Host slot DOM may carry the slot name on both a row and a nested dot;
+// pick the outermost matching element so grey/pointer-events land once.
+export function selectLoaderSlotRow(rows, name) {
+  const target = String(name || "").toUpperCase();
+  const matches = (Array.isArray(rows) ? rows : []).filter((row) => {
+    const declared = row?.dataset?.slotName || row?.getAttribute?.("data-slot-name");
+    if (declared) return String(declared).toUpperCase() === target;
+    return new RegExp(`(^|[^a-z0-9_])${target}([^a-z0-9_]|$)`).test(
+      String(row?.textContent || ""),
+    );
+  });
+  if (!matches.length) return null;
+  return matches.find((row) => !matches.some((other) => other !== row && other.contains?.(row))) || matches[0];
 }
