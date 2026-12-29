@@ -2,7 +2,7 @@
 # nodes/saver.py
 # Batch image saver node with template naming, overwrite modes, and IMAGE / REPORT outputs.
 # @layer backend
-# @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | Parameter order fixed, date_override removed, %date always today
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from ..modules.member_source import (
     resolve_member_prompt,
     resolve_source_path,
 )
+from ..modules.atomic_file import write_text_atomic
 from ..modules.path_registry import register_sources
 from ..utils.helpers import clamp
 
@@ -92,10 +93,8 @@ def _get_config_path() -> str:
 
 
 def _atomic_write_text(path: str, content: str) -> None:
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
+    # Shared helper: unique tmp plus WinError 5/32/33 replace retry.
+    write_text_atomic(Path(path), content)
 
 
 def _strip_line_comments(raw_text: str) -> str:
@@ -1062,15 +1061,11 @@ class ImageSeqSaver:
                 "prefix": ("STRING", {"default": "images/%date/%source_folder"}),
                 "suffix": ("STRING", {"default": "_generated"}),
                 "filename_template": ("STRING", {"default": "%filename%suffix"}),
-                "date_override": ("STRING", {"default": "%date"}),
-                "format": (["original", "png", "jpg", "webp"], {"default": "original"}),
-                "quality": ("INT", {"default": 95, "min": 1, "max": 100, "step": 1}),
-                "save_workflow": ("BOOLEAN", {"default": False}),
-                "overwrite_mode": (
-                    ["unique", "overwrite", "skip"],
-                    {"default": "unique"},
-                ),
-                # Appended last so saved widget order stays stable.
+                # Parameter order after filename_template is fixed:
+                # embed_text, overwrite_mode, format, quality, and
+                # save_workflow always last. Old workflows migrate their
+                # saved widget values by name on load (date_override,
+                # removed in 1.1.1, is dropped).
                 "embed_text": (
                     "STRING",
                     {
@@ -1083,6 +1078,13 @@ class ImageSeqSaver:
                         ),
                     },
                 ),
+                "overwrite_mode": (
+                    ["unique", "overwrite", "skip"],
+                    {"default": "unique"},
+                ),
+                "format": (["original", "png", "jpg", "webp"], {"default": "original"}),
+                "quality": ("INT", {"default": 95, "min": 1, "max": 100, "step": 1}),
+                "save_workflow": ("BOOLEAN", {"default": False}),
             },
             "optional": {
                 # Per-node state JSON: source_label, fields, base counts, and total.
@@ -1104,12 +1106,11 @@ class ImageSeqSaver:
         prefix: str,
         suffix: str,
         filename_template: str,
-        date_override: str,
-        format: str,
-        quality: int,
-        save_workflow: bool,
-        overwrite_mode: str = "unique",
         embed_text: str = "",
+        overwrite_mode: str = "unique",
+        format: str = "original",
+        quality: int = 95,
+        save_workflow: bool = False,
         state_json: str = "",
         image_path: str | None = None,
         prompt: Any = None,
@@ -1127,16 +1128,11 @@ class ImageSeqSaver:
         )
 
         now = time.localtime()
-        sys_date_str = time.strftime("%Y-%m-%d", now)
+        # %date is always today: prefix decides whether a date layer
+        # exists at all (images/%date/%source_folder keeps one,
+        # videos/%source_folder has none). No date_override parameter.
+        effective_date = time.strftime("%Y-%m-%d", now)
         time_str = time.strftime("%H%M%S", now)
-        raw_override = str(date_override or "").strip()
-        if not raw_override or raw_override.lower() == "%date":
-            effective_date = sys_date_str
-        else:
-            effective_date = _sanitize_segment(
-                raw_override.replace("%date", sys_date_str).replace("%time", time_str),
-                fallback=sys_date_str,
-            )
 
         # A wired DIRECTORY is a folder, never the source file: member
         # inference (Queuer slot + Loader sequence + index) names the frame.

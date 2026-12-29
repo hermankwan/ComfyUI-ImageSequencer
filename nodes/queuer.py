@@ -2,7 +2,7 @@
 # nodes/queuer.py
 # Multi-slot sequence and image queue controller node for ImageSequencer.
 # @layer backend
-# @version v1.1.0.20261227.1 | @date 2026-12-27 | Prompts before total, PROMPT before INDEX/MAX_TOTAL; release comment polish
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | Executed return echoes total_counts
 
 from __future__ import annotations
 
@@ -390,7 +390,7 @@ class ImageSeqQueuer:
         return {
             "ui": {
                 "current_index": [safe_idx],
-                "total_images": [effective_total],
+                "total_counts": [effective_total],
                 "total_source": [total_source],
                 "truncated": [truncated],
                 "total": [cap],

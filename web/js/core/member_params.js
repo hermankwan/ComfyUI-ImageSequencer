@@ -2,7 +2,7 @@
 // web/js/core/member_params.js
 // Member node parameters in the snapshot: whitelist, collect, silent apply.
 // @layer core
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Reconnect keeps manual params; release comment polish
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Saver order, date_override dropped, total_counts rename
 
 export const MEMBER_PARAM_DEBOUNCE_MS = 400;
 
@@ -23,20 +23,22 @@ export const MEMBER_PARAM_SPECS = Object.freeze({
     output_method: { type: "enum", values: ["sequence", "image"] },
     prompt_directory: { type: "string", maxLength: 4096 },
   }),
+  // Saver order matches the node: embed_text, overwrite_mode, format,
+  // quality, save_workflow last. A frozen pre-1.1.1 date_override has no
+  // spec left, so the whitelist drops it on restore.
   saver: Object.freeze({
     counter: { type: "int", min: 0, max: 999999 },
     prefix: { type: "string", maxLength: 4096 },
     suffix: { type: "string", maxLength: 4096 },
     filename_template: { type: "string", maxLength: 4096 },
-    date_override: { type: "string", maxLength: 4096 },
+    embed_text: { type: "string", maxLength: 100000 },
+    overwrite_mode: { type: "enum", values: ["unique", "overwrite", "skip"] },
     format: { type: "enum", values: ["original", "png", "jpg", "webp"] },
     quality: { type: "int", min: 1, max: 100 },
     save_workflow: { type: "bool" },
-    overwrite_mode: { type: "enum", values: ["unique", "overwrite", "skip"] },
-    embed_text: { type: "string", maxLength: 100000 },
   }),
   timer: Object.freeze({
-    total_images: { type: "int", min: 0, max: 999999 },
+    total_counts: { type: "int", min: 0, max: 999999 },
   }),
   viewer: Object.freeze({
     compare_mode: { type: "enum", values: ["off", "wipe", "toggle"], property: "compareMode" },
@@ -68,8 +70,13 @@ function validParamValue(spec, value) {
 // Whitelist validation: an invalid key is dropped, never the whole section,
 // so restore falls back to the widget value for that key only.
 export function normalizeMemberParams(section, raw) {
-  const specs = MEMBER_PARAM_SPECS[String(section || "").trim().toLowerCase()];
+  const sec = String(section || "").trim().toLowerCase();
+  const specs = MEMBER_PARAM_SPECS[sec];
   if (!specs || !raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  // Pre-1.1.1 snapshots froze the Timer total as total_images.
+  if (sec === "timer" && !("total_counts" in raw) && "total_images" in raw) {
+    raw = { ...raw, total_counts: raw.total_images };
+  }
   const out = {};
   for (const [key, spec] of Object.entries(specs)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;

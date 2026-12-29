@@ -2,7 +2,7 @@
 // web/js/nodes/saver_ui.js
 // View layer for ImageSeqSaver with Image, Status, and History tabs plus a path preview.
 // @layer ui
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Embed tooltip, Example middle truncation; release comment polish
+// @version v1.1.1.20261229.1 | @date 2026-12-29 | Example line sits closer to embed_text, not tight
 
 import {
   createNodeUIDOMBox,
@@ -37,7 +37,11 @@ export function pinSingleLineWidget(widget) {
 export const EMBED_TEXT_ROW_H = 30;
 export const EMBED_TEXT_TOOLTIP =
   "Embedded info. Vars: %copyright %year %user %date %time %counter %filename %source_folder %index %prompt_name %prompt (%user = OS display name)";
-export const EXAMPLE_PREVIEW_H = 26;
+// Closer to embed_text, not tight: the pinned row height is the spacing in
+// both renderers (Legacy margin cancels the DOM inset, Nodes 2.0 wrapper is
+// capped to this row), so 20px leaves about 6px of air under the 9px text
+// before the embed editor instead of the old 13px blank.
+export const EXAMPLE_PREVIEW_H = 20;
 // Example path display: shorten only the middle of the directory part so
 // the head (output/images/...) and the complete filename stay visible.
 export function truncateExamplePath(path, maxWidth = 58) {
@@ -65,7 +69,7 @@ const LEGACY_DOM_TOP_INSET = 10;
 // Pure DOM-widget offset so only the legacy inset is cancelled and Vue stays untouched.
 // Legacy positions a DOM element this far below its widget row top; without
 // cancelling it the element spills into the next widget row (the embed
-// editor covered date_override), while the row advance itself stays correct.
+// editor covered overwrite_mode), while the row advance itself stays correct.
 // Focused tab is a view preference: node properties for the saved workflow,
 // plus snapshot (member) / browser storage (general) so an unsaved reopen
 // keeps it too.
@@ -208,19 +212,20 @@ export async function copyEmbedText(text, nav, doc) {
   return false;
 }
 
-// Places the non-serialized editor just before date_override (after the
-// Example line under filename_template). Only the visible order moves:
-// the hidden host widget keeps its backend position, so saved widget
-// values in old workflows still land on the same parameters.
+// Places the non-serialized editor just before overwrite_mode (after the
+// Example line under filename_template), so the visible order reads
+// embed_text, overwrite_mode, format, quality, save_workflow last. Only
+// the visible order moves: the hidden host widget keeps its backend
+// position, so saved widget values still land on the same parameters.
 export function placeEmbedEditorWidget(node, editorWidget, hostWidget) {
   const widgets = node?.widgets;
   if (!Array.isArray(widgets) || !editorWidget || !hostWidget) return false;
   const from = widgets.indexOf(editorWidget);
-  const anchor = widgets.findIndex((w) => w?.name === "date_override");
+  const anchor = widgets.findIndex((w) => w?.name === "overwrite_mode");
   if (from < 0 || anchor < 0 || !widgets.includes(hostWidget)) return false;
   if (from === anchor - 1) return true;
   widgets.splice(from, 1);
-  const insertAt = widgets.findIndex((w) => w?.name === "date_override");
+  const insertAt = widgets.findIndex((w) => w?.name === "overwrite_mode");
   widgets.splice(insertAt, 0, editorWidget);
   return true;
 }
@@ -541,7 +546,7 @@ export function createEmbedTextEditor({ hostWidget, tooltip, onChange } = {}) {
   };
 }
 
-// Moves the non-serialized Example widget between filename_template and date_override.
+// Moves the non-serialized Example widget right under filename_template.
 export function placeExamplePreviewWidget(node, previewWidget) {
   const widgets = node?.widgets;
   if (!Array.isArray(widgets) || !previewWidget) return false;
@@ -557,7 +562,7 @@ export function placeExamplePreviewWidget(node, previewWidget) {
 
 // Restores the visible widget order after a renderer hot switch remounts
 // DOM widgets (they can land at the end of the list): Example hugs
-// filename_template, the embed editor sits before date_override, and the
+// filename_template, the embed editor sits before overwrite_mode, and the
 // hidden host widget keeps its backend position for serialization.
 export function reorderSaverWidgets(node, previewWidget, editorWidget, hostWidget) {
   let ok = true;
@@ -1056,7 +1061,7 @@ export function setupSaverUI(nodeType) {
     node._iseqSaverUiInitialized = true;
     node._iseqSaverUiDisposed = false;
 
-    // One quiet Example line under filename_template, above date_override.
+    // One quiet Example line under filename_template, above embed_text.
     const previewLine = document.createElement("div");
     previewLine.className = "iseq-saver-preview";
     previewLine.style.cssText = `
@@ -1117,7 +1122,7 @@ export function setupSaverUI(nodeType) {
       if (embedEditorWidget && pinLost(embedEditorWidget, EMBED_TEXT_ROW_H)) {
         pinEmbedEditorWidget(embedEditorWidget);
       }
-      // Cancel the legacy DOM top inset or the editor covers date_override.
+      // Cancel the legacy DOM top inset or the editor covers overwrite_mode.
       if (embedEditor?.element && renderer) {
         const marginTop = `${embedEditorMarginTop(renderer)}px`;
         if (appliedEmbedMarginTop !== marginTop) {

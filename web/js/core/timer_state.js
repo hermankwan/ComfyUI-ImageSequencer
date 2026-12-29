@@ -2,7 +2,7 @@
 // web/js/core/timer_state.js
 // Pure per-instance Timer state: one object per Timer node, never shared between nodes.
 // @layer core
-// @version v1.0.3.20261220.8 | @date 2026-12-20 | ETA samples only on completion, never on progress sync
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Linked-total candidates include total_counts
 
 const MAX_DISPLAY_MS = (99 * 3600 + 99 * 60 + 99) * 1000;
 
@@ -79,6 +79,7 @@ export function resolveGenericTimerTotal({
 // a wrong idle guess is corrected by the backend return, but a knob that is
 // not a total at all would mislead until then.
 const LINKED_TOTAL_WIDGET_NAMES = [
+  "total_counts",
   "total_images",
   "total_count",
   "image_count",
@@ -489,7 +490,7 @@ export class TimerInstanceState {
     return this.status;
   }
 
-  // The backend return carries the actual wired total_images value, which
+  // The backend return carries the actual wired total_counts value, which
   // is the only trustworthy denominator for a third-party link the
   // frontend could not read while idle. Applying it never touches the
   // widget or the clocks, except that a round which finished against the

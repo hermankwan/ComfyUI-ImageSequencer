@@ -2,7 +2,7 @@
 // web/js/nodes/saver_logic.js
 // State merge, widget sync, field config, and member snapshot restore for ImageSeqSaver.
 // @layer engine+controller
-// @version v1.1.0.20261227.2 | @date 2026-12-27 | Empty source folder preview collapses
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Preview %date always today, legacy widget values migrate
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -38,7 +38,10 @@ import {
 } from "../core/hub.js";
 import { readNodeUid, readWorkflowUid } from "../core/identity.js";
 import { isMemberNode } from "../core/membership.js";
-import { migrateLegacyInterface } from "../core/interface_migration.js";
+import {
+  migrateLegacyInterface,
+  migrateSaverWidgetValues,
+} from "../core/interface_migration.js";
 import {
   lookupPromptEntryFast,
   promptEntryBelongsToNode,
@@ -219,10 +222,9 @@ function buildPathPreview(widgets = {}, state = {}) {
   const now = new Date();
   const sysDate = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
   const time = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
-  const rawOverride = String(widgets.date_override || "").trim();
-  const date = !rawOverride || rawOverride.toLowerCase() === "%date"
-    ? sysDate
-    : sanitizePathSegment(rawOverride.replaceAll("%date", sysDate).replaceAll("%time", time)) || sysDate;
+  // %date is always today; the prefix decides whether a date layer
+  // exists (images/%date/%source_folder) or not (videos/%source_folder).
+  const date = sysDate;
   const sourceName = String(state.sourceName || "").trim();
   const sourceStem = sourceName ? sourceName.replace(/\.[^.]+$/, "") : "filename";
   const sourceExt = sourceName.includes(".") ? sourceName.split(".").pop().toLowerCase() : "";
@@ -2847,6 +2849,10 @@ export function registerSaverLogic(nodeType) {
   };
 
   nodeType.prototype.onConfigure = function (info) {
+    // Positional widget values remap by name before the host assigns
+    // them: date_override drops, embed_text/overwrite_mode/format/
+    // quality/save_workflow land in the 1.1.1 order with values kept.
+    migrateSaverWidgetValues(info);
     const retCfg = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
     migrateLegacyInterface(this, "ImageSeqSaver", info);
     if (this._iseqSaverDisposed) return retCfg;

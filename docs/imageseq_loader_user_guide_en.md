@@ -14,7 +14,7 @@
 * **IMAGE (`IMAGE`):** Outputs image tensors when `output_method` is set to image mode; requires consistent image resolution across loaded items (a red warning is shown if a resolution mismatch is detected, recommending `SEQUENCE` or resizing before loading).
 * **DIRECTORY (`STRING`):** Normalized target directory path using forward slashes (`/`). With reference images loaded it is the image folder; in pure txt2img (no image items, prompt sequence loaded) it is the prompt folder instead, so wiring it to the Viewer/Saver `directory` input makes the prompt folder leaf the `%source_folder` value. When the prompt folder itself is named `prompts` (the shared root, not a project), `DIRECTORY` is empty.
 * **PROMPTS (`STRING`):** Prompt sequence from the prompt editor folder, always active when prompts exist; connect it to the Queuer `prompts` input (see Prompt sequences below).
-* **TOTAL (`INT`):** Total number of matched images in the current sequence (or the prompt count when no images are loaded). Wiring it directly to an ImageSeq Timer `total_images` makes the Timer follow this count (see the Timer guide).
+* **TOTAL (`INT`):** Total number of matched images in the current sequence (or the prompt count when no images are loaded). Wiring it directly to an ImageSeq Timer `total_counts` makes the Timer follow this count (see the Timer guide).
 
 ### 2.2 Parameters (Widgets)
 * **output_method (Dropdown):** `sequence` (default) or `image`. The inactive `IMAGE`/`SEQUENCE` output is greyed and refuses new links, so the wrong output cannot be wired for the mode; switching the method never disconnects an existing link, and a still-connected inactive output blocks the run with an explicit error until disconnected or the method is switched back.

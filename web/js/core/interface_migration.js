@@ -1,8 +1,8 @@
 // © 2026 Herman Kwan | Released under the MIT License
 // web/js/core/interface_migration.js
-// Legacy slot migration: removed IMAGE_PATH, directory rename, mixed Queuer slots, Loader output order.
+// Legacy slot migration: removed IMAGE_PATH, directory rename, mixed Queuer slots, Loader output order, Saver order, Timer total rename.
 // @layer core
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Slot order: Loader TOTAL last, Queuer prompts before total, PROMPT before INDEX/MAX_TOTAL; release comment polish
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Saver order/date_override and Timer total_counts migration
 
 import { applyQueuerSlotLabels, queuerSlotInputLabel } from "./membership.js";
 
@@ -192,6 +192,155 @@ export function renameLegacyDirectoryInput(node) {
   return true;
 }
 
+// --- Saver Parameter Order / date_override Removal (1.1.1) ---
+
+// Serialized widget values are positional. Pre-1.1.1 Savers saved
+// [directory, index, counter, prefix, suffix, filename_template,
+// date_override, format, quality, save_workflow, overwrite_mode,
+// embed_text, state_json, ...extras]; 1.1.1 drops date_override and
+// orders embed_text, overwrite_mode, format, quality, save_workflow
+// (always last). Values remap by name before the host assigns them, so
+// every kept parameter keeps its saved value in its new position.
+export const SAVER_WIDGET_ORDER = Object.freeze([
+  "directory", "index", "counter", "prefix", "suffix", "filename_template",
+  "embed_text", "overwrite_mode", "format", "quality", "save_workflow",
+  "state_json",
+]);
+const LEGACY_SAVER_WIDGET_ORDER = Object.freeze([
+  "directory", "index", "counter", "prefix", "suffix", "filename_template",
+  "date_override", "format", "quality", "save_workflow", "overwrite_mode",
+  "embed_text", "state_json",
+]);
+const SAVER_WIDGET_DEFAULTS = Object.freeze({
+  directory: "", index: 0, counter: 1, prefix: "images/%date/%source_folder",
+  suffix: "_generated", filename_template: "%filename%suffix",
+  embed_text: "", overwrite_mode: "unique", format: "original",
+  quality: 95, save_workflow: false, state_json: "",
+});
+
+export function migrateSaverWidgetValues(info) {
+  // Named values restore by name, so only the removed key needs dropping.
+  const named = info?.widgets_values_named;
+  if (named && typeof named === "object" && "date_override" in named) {
+    delete named.date_override;
+  }
+  const values = info?.widgets_values;
+  if (!Array.isArray(values) || values.length < 7) return false;
+  const inputNames = Array.isArray(info?.inputs)
+    ? info.inputs.map((input) => String(input?.name || ""))
+    : [];
+  let legacy = inputNames.includes("date_override");
+  if (!legacy && inputNames.length === 0) {
+    // No serialized rows to trust: the enum positions tell the layouts
+    // apart (legacy format@7 + overwrite@10, current overwrite@7 +
+    // format@8); the two enum sets never overlap.
+    const formats = ["original", "png", "jpg", "webp"];
+    const modes = ["unique", "overwrite", "skip"];
+    legacy = formats.includes(values[7]) && modes.includes(values[10]);
+  }
+  if (!legacy) return false;
+  const byName = new Map(LEGACY_SAVER_WIDGET_ORDER.map((name, i) => [name, values[i]]));
+  info.widgets_values = [
+    ...SAVER_WIDGET_ORDER.map((name) =>
+      byName.has(name) && byName.get(name) !== undefined
+        ? byName.get(name)
+        : SAVER_WIDGET_DEFAULTS[name]),
+    ...values.slice(LEGACY_SAVER_WIDGET_ORDER.length),
+  ];
+  // Serialized input rows follow the same order, date_override dropped;
+  // each row keeps its link id, target slots are fixed after configure.
+  if (Array.isArray(info.inputs)) {
+    const rows = new Map(info.inputs.map((input) => [String(input?.name || ""), input]));
+    const ordered = ["images", ...SAVER_WIDGET_ORDER]
+      .map((name) => rows.get(name))
+      .filter(Boolean);
+    const rest = info.inputs.filter((input) =>
+      input?.name !== "date_override" && !ordered.includes(input));
+    info.inputs = [...ordered, ...rest];
+  }
+  return true;
+}
+
+// After configure, drop any surviving date_override row/widget, put the
+// input rows in the current order by name, and point every moved link at
+// its row's new target slot. Idempotent.
+export function migrateSaverInputs(node) {
+  if (!node) return false;
+  let changed = false;
+  const widgets = Array.isArray(node.widgets) ? node.widgets : [];
+  const staleWidget = widgets.findIndex((w) => w?.name === "date_override");
+  if (staleWidget >= 0) { widgets.splice(staleWidget, 1); changed = true; }
+  const current = (Array.isArray(node.inputs) ? node.inputs : [])
+    .filter((input) => input?.name !== "date_override");
+  if (current.length !== (node.inputs || []).length) changed = true;
+  const ordered = ["images", ...SAVER_WIDGET_ORDER]
+    .map((name) => current.find((input) => input?.name === name))
+    .filter(Boolean);
+  const rest = current.filter((input) => !ordered.includes(input));
+  const rebuilt = [...ordered, ...rest];
+  if (rebuilt.length !== (node.inputs || []).length ||
+      rebuilt.some((input, i) => input !== node.inputs[i])) {
+    node.inputs = rebuilt;
+    changed = true;
+  }
+  for (const [index, input] of rebuilt.entries()) {
+    if (input?.link == null) continue;
+    for (const link of graphLinkEntries(node.graph)) {
+      if (!link || typeof link !== "object" || linkIdOf(link) !== input.link) continue;
+      const targetNode = Array.isArray(link) ? link[3] : link.target_id;
+      if (String(targetNode) !== String(node.id)) continue;
+      if (Array.isArray(link)) {
+        if (link[4] !== index) { link[4] = index; changed = true; }
+      } else if (link.target_slot !== index) {
+        link.target_slot = index;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+// --- Timer total_images -> total_counts Rename (1.1.1) ---
+
+// The count covers prompt-only frames too, so the input is total_counts.
+// The slot index and link stay exactly where they were; only the
+// serialized row/widget name changes, and the saved value is untouched.
+export function migrateTimerTotalInput(node, info) {
+  let changed = false;
+  const named = info?.widgets_values_named;
+  if (named && typeof named === "object" && "total_images" in named) {
+    if (!("total_counts" in named)) named.total_counts = named.total_images;
+    delete named.total_images;
+    changed = true;
+  }
+  for (const row of Array.isArray(info?.inputs) ? info.inputs : []) {
+    if (row?.name === "total_images") {
+      row.name = "total_counts";
+      if (row.label === "total_images") row.label = "total_counts";
+      if (row.localized_name === "total_images") row.localized_name = "total_counts";
+      if (row.widget?.name === "total_images") row.widget.name = "total_counts";
+      changed = true;
+    }
+  }
+  for (const input of Array.isArray(node?.inputs) ? node.inputs : []) {
+    if (input?.name === "total_images") {
+      input.name = "total_counts";
+      if (input.label === "total_images") input.label = "total_counts";
+      if (input.localized_name === "total_images") input.localized_name = "total_counts";
+      if (input.widget?.name === "total_images") input.widget.name = "total_counts";
+      changed = true;
+    }
+  }
+  for (const widget of Array.isArray(node?.widgets) ? node.widgets : []) {
+    if (widget?.name === "total_images") {
+      widget.name = "total_counts";
+      if (widget.label === "total_images") widget.label = "total_counts";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 // --- Queuer Mixed Slot Input Migration ---
 
 // Basic legacy migration only: old image_N/sequence_N links move onto the
@@ -323,6 +472,8 @@ export function applyLegacyQueuerInputMigration(node, plan) {
 export function migrateLegacyInterface(node, nodeTypeName, info) {
   const applyAll = () => {
     renameLegacyDirectoryInput(node);
+    if (nodeTypeName === "ImageSeqSaver") migrateSaverInputs(node);
+    if (nodeTypeName === "ImageSeqTimer") migrateTimerTotalInput(node, info);
     if (nodeTypeName === "ImageSeqLoader") reorderLoaderInputs(node);
     if (nodeTypeName === "ImageSeqQueuer") {
       const inputPlan = planLegacyQueuerInputMigration(info?.inputs) ||

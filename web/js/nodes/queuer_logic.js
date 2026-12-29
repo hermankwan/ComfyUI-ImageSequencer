@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.1.0.20261227.5 | @date 2026-12-27 | No duplicate Loader write on Clear; release comment polish
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Executed intake reads total_counts echo
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -3571,9 +3571,8 @@ export function registerQueuerLogic(nodeType) {
           node._iseqMode === MODE.STOPPING,
       );
       if (!hasOwnActivity) return;
-      const rawTotal = Array.isArray(message.total_images)
-        ? message.total_images[0]
-        : message.total_images;
+      const echoedTotal = message.total_counts ?? message.total_images;
+      const rawTotal = Array.isArray(echoedTotal) ? echoedTotal[0] : echoedTotal;
       if (Number.isFinite(Number(rawTotal)) && Number(rawTotal) > 0) {
         node._iseqTotal = Math.floor(Number(rawTotal));
       }

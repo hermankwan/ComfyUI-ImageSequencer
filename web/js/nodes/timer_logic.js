@@ -2,7 +2,7 @@
 // web/js/nodes/timer_logic.js
 // Engine and controller layer for ImageSeqTimer with one isolated state per node.
 // @layer engine+controller
-// @version v1.0.5.20261221.1 | @date 2026-12-21 | Member params watchers for manual total
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | total_counts input, legacy row renamed on configure
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -49,6 +49,18 @@ import {
   timerRunSessionKey,
 } from "../core/timer_state.js";
 import { setupTimerUI } from "./timer_ui.js";
+import { migrateLegacyInterface } from "../core/interface_migration.js";
+
+// total_counts covers image and prompt-only frames; total_images is the
+// pre-1.1.1 serialized name, honoured until configure renames the row.
+const TOTAL_INPUT_NAME = "total_counts";
+const LEGACY_TOTAL_INPUT_NAME = "total_images";
+const isTotalInputName = (name) =>
+  name === TOTAL_INPUT_NAME || name === LEGACY_TOTAL_INPUT_NAME;
+const totalSlotOf = (node) =>
+  (node?.inputs || []).find((input) => input?.name === TOTAL_INPUT_NAME) ||
+  (node?.inputs || []).find((input) => input?.name === LEGACY_TOTAL_INPUT_NAME) ||
+  null;
 
 const DOUBLE_CLICK_MS = 350;
 const FLASH_DURATION_MS = 130;
@@ -58,7 +70,9 @@ const PERSIST_DEBOUNCE_MS = 250;
 // --- Per-Node Helpers ---
 
 function totalWidget(node) {
-  return (node?.widgets || []).find((w) => w && w.name === "total_images") || null;
+  return (node?.widgets || []).find((w) => w && w.name === TOTAL_INPUT_NAME) ||
+    (node?.widgets || []).find((w) => w && w.name === LEGACY_TOTAL_INPUT_NAME) ||
+    null;
 }
 
 // The widget is the manual total seed; program code rewrites it only for
@@ -82,7 +96,7 @@ function slotLinkIds(slot) {
 // Direct total link origin only; reroutes and math nodes are third-party,
 // so a Loader reached through one counts per prompt, never as a batch.
 function totalLinkOrigin(node) {
-  const slot = (node?.inputs || []).find((input) => input?.name === "total_images");
+  const slot = totalSlotOf(node);
   const linkId = slotLinkIds(slot)[0];
   if (linkId == null || !node?.graph) return null;
   const link = linkById(node.graph, linkId);
@@ -115,6 +129,7 @@ function knownLinkedOutput(link) {
   const wanted = new Set([
     String(link.originSlotName || "").toLowerCase(),
     "total",
+    "total_counts",
     "total_images",
     "total_count",
     "count",
@@ -128,14 +143,14 @@ function knownLinkedOutput(link) {
   return null;
 }
 
-// Any wire on total_images counts as linked for the jump decision, even if
+// Any wire on total_counts counts as linked for the jump decision, even if
 // its origin cannot be resolved yet; only the slot link itself matters.
 function hasTotalLink(node) {
-  const slot = (node?.inputs || []).find((input) => input?.name === "total_images");
+  const slot = totalSlotOf(node);
   return slotLinkIds(slot).length > 0;
 }
 
-// Topology proof of member intent: total_images wired to a Queuer
+// Topology proof of member intent: total_counts wired to a Queuer
 // MAX_TOTAL output, directly or through reroutes. Counting guards use
 // this beside identity membership, because identity fail-closed (a
 // missing or duplicated UID, an unsettled workflow UID) must never let
@@ -146,7 +161,7 @@ function queuerTotalLink(node) {
   if (!node?.graph) return null;
   const seen = new Set();
   let current = node;
-  let inputName = "total_images";
+  let inputName = totalSlotOf(node)?.name || TOTAL_INPUT_NAME;
   while (current && !seen.has(current)) {
     seen.add(current);
     const slot = (current.inputs || []).find((input) => input?.name === inputName);
@@ -173,7 +188,7 @@ function isMemberTimer(node) {
   return isMemberNode(node) || Boolean(queuerTotalLink(node));
 }
 
-// Identity of the current total_images wiring. A remount or wheel-zoom
+// Identity of the current total_counts wiring. A remount or wheel-zoom
 // rebuild can refire connection events for an unchanged link; only a
 // signature change is a manual connect or disconnect that may reset a
 // stopped generic Timer.
@@ -491,7 +506,7 @@ export function registerTimerLogic(nodeType) {
 
     // A manual total edit resets an idle generic Timer to [0/N] or [0/0].
     const bindTotalWidget = () => {
-      const widget = (node.widgets || []).find((w) => w?.name === "total_images");
+      const widget = totalWidget(node);
       if (!widget || widget._iseqTimerBound) return;
       widget._iseqTimerBound = true;
       const origCallback = widget.callback;
@@ -998,7 +1013,7 @@ export function registerTimerLogic(nodeType) {
         );
         pushState();
       };
-      // The backend return echoes the actual wired total_images value.
+      // The backend return echoes the actual wired total_counts value.
       // Intake runs here, prompt-checked like Viewer/Saver, never through
       // the identity-less onExecuted: another workflow's prompt must not
       // set this Timer's denominator. Only a third-party link consumes it;
@@ -1009,9 +1024,8 @@ export function registerTimerLogic(nodeType) {
         if (String(detail.node) !== String(node.id) || !detail.output) return;
         const promptId = promptIdFromEvent(event);
         if (!promptId) return;
-        const raw = Array.isArray(detail.output.total_images)
-          ? detail.output.total_images[0]
-          : detail.output.total_images;
+        const echoed = detail.output.total_counts ?? detail.output.total_images;
+        const raw = Array.isArray(echoed) ? echoed[0] : echoed;
         const total = Math.floor(Number(raw));
         if (!Number.isFinite(total) || total <= 0) return;
         const link = totalLinkOrigin(node);
@@ -1098,8 +1112,12 @@ export function registerTimerLogic(nodeType) {
     return ret;
   };
 
-  nodeType.prototype.onConfigure = function () {
+  nodeType.prototype.onConfigure = function (info) {
+    // Rename a pre-1.1.1 total_images row in place: slot, link, and the
+    // saved widget value all stay exactly where they were.
+    migrateLegacyInterface(this, "ImageSeqTimer", info);
     const ret = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+    migrateLegacyInterface(this, "ImageSeqTimer", info);
     scheduleGraphIdentityReconcile(this);
     if (!this._iseqTimerDisposed) {
       // Restored links are not a manual connection and must not reset state.
@@ -1141,7 +1159,7 @@ export function registerTimerLogic(nodeType) {
       this._iseqPushTimerState?.();
       return ret;
     }
-    const linkSignature = inputName === "total_images" ? totalLinkSignature(this) : null;
+    const linkSignature = isTotalInputName(inputName) ? totalLinkSignature(this) : null;
     const sameLinkSignature =
       linkSignature != null && linkSignature === this._iseqTimerTotalLinkSignature;
     if (linkSignature != null) this._iseqTimerTotalLinkSignature = linkSignature;
@@ -1151,7 +1169,7 @@ export function registerTimerLogic(nodeType) {
       this._iseqPushTimerState?.();
       return ret;
     }
-    if (inputName && inputName !== "total_images") {
+    if (inputName && !isTotalInputName(inputName)) {
       this._iseqPushTimerState?.();
       return ret;
     }
@@ -1169,7 +1187,7 @@ export function registerTimerLogic(nodeType) {
       }
     } else if (
       !this._iseqTimerRestoring &&
-      inputName === "total_images" &&
+      isTotalInputName(inputName) &&
       !sameLinkSignature
     ) {
       // Manual connect or disconnect re-initializes a stopped generic Timer.

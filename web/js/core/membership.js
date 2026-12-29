@@ -2,7 +2,7 @@
 // web/js/core/membership.js
 // Pure topology membership: connected nodes are Queuer members, others are generic.
 // @layer core
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Loader inactive output row selection; release comment polish
+// @version v1.1.1.20261228.1 | @date 2026-12-28 | Timer membership reads total_counts, legacy name honoured
 
 import { nodeRole, readNodeUid, readWorkflowUid } from "./identity.js";
 
@@ -237,7 +237,10 @@ export function computeMembers(graph, queuerNode) {
   // Timers fed by the Queuer MAX_TOTAL output are members.
   for (const node of nodes) {
     if (nodeRole(node) !== "timer") continue;
-    const upstream = upstreamThroughReroutes(graph, node, "total_images");
+    // total_counts is current; total_images is the pre-1.1.1 serialized
+    // name, still honoured until configure renames the row.
+    const upstream = upstreamThroughReroutes(graph, node, "total_counts") ||
+      upstreamThroughReroutes(graph, node, "total_images");
     if (!upstream || upstream.node !== queuerNode) continue;
     const outSlot = (queuerNode.outputs || [])[linkOriginSlot(upstream.link)];
     if (String(outSlot?.name || "").toUpperCase() !== "MAX_TOTAL") continue;

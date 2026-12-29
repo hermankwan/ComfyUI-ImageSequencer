@@ -2,7 +2,7 @@
 # nodes/timer.py
 # Batch execution timer node with an optional ANY pass-through slot.
 # @layer backend
-# @version v1.0.3.20261220.6 | @date 2026-12-20 | Echo wired total for third-party denominator
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | total_images renamed total_counts, legacy kwarg honoured
 
 from __future__ import annotations
 
@@ -14,9 +14,10 @@ from ..utils.helpers import clamp
 class ImageSeqTimer:
     """Monitor batch execution time; the frontend owns counting and clocks.
 
-    The ui return echoes the actual total_images value this prompt ran
+    The ui return echoes the actual total_counts value this prompt ran
     with, so a generic Timer wired to any third-party total output can
-    adopt it as its per-prompt denominator on the first frame.
+    adopt it as its per-prompt denominator on the first frame. The count
+    covers image frames and prompt-only frames alike.
     """
 
     CATEGORY = "image/sequencer"
@@ -29,22 +30,31 @@ class ImageSeqTimer:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "total_images": ("INT", {"default": 0, "min": 0, "max": 999999}),
+                "total_counts": ("INT", {"default": 0, "min": 0, "max": 999999}),
             },
             "optional": {
                 "passthrough": ("*",),
             },
         }
 
-    def timer(self, total_images: int = 0, passthrough: Any = None) -> dict[str, Any]:
+    def timer(
+        self,
+        total_counts: int = 0,
+        passthrough: Any = None,
+        total_images: int | None = None,
+    ) -> dict[str, Any]:
+        # total_images is the pre-1.1.1 input name; an old API payload
+        # still naming it keeps its value instead of falling back to 0.
+        if total_images is not None:
+            total_counts = total_images
         try:
-            raw_val = int(total_images)
+            raw_val = int(total_counts)
         except (TypeError, ValueError):
             raw_val = 0
 
         safe_total = clamp(raw_val, 0, 999999)
         return {
-            "ui": {"total_images": [safe_total]},
+            "ui": {"total_counts": [safe_total]},
             "result": (passthrough,),
         }
 

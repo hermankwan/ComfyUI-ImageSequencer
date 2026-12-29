@@ -2,7 +2,7 @@
 # modules/path_registry.py
 # Configurable material roots and registered source paths gating browse/list/image/thumb.
 # @layer backend
-# @version v1.0.3.20261219.1 | @date 2026-12-19 | Timestamped registry with missing and stale cleanup
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | Registry writes use shared atomic helper with lock retry
 
 from __future__ import annotations
 
@@ -12,6 +12,17 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
+
+try:
+    from .atomic_file import write_text_atomic
+except ImportError:  # Standalone load: unit tests exec this file directly.
+    import importlib.util as _ilu
+
+    _atomic_spec = _ilu.spec_from_file_location(
+        "_iseq_atomic_file", Path(__file__).with_name("atomic_file.py"))
+    _atomic_mod = _ilu.module_from_spec(_atomic_spec)
+    _atomic_spec.loader.exec_module(_atomic_mod)
+    write_text_atomic = _atomic_mod.write_text_atomic
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _CONFIG_DIR = _PLUGIN_ROOT / "config"
@@ -52,10 +63,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    # Retried replace rides out brief Windows locks; failure still raises.
+    write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 # --- Material roots ---

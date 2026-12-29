@@ -14,7 +14,7 @@
 * **IMAGE（`IMAGE`）：** 当 `output_method` 设为输出图像模式时输出的图像张量序列/批次；使用该输出时需保证图像分辨率一致（若检测到分辨率不一致，会显示红色警告提示，建议改用 `SEQUENCE` 或在加载前统一尺寸）。
 * **DIRECTORY（`STRING`）：** 规范化后的当前目标目录路径（使用正斜杠 `/` 分隔）。载有参考图时它是图片文件夹；纯文生图（无图片条目、已载入提示词序列）时它改为提示词文件夹，把它接到 Viewer/Saver 的 `directory` 输入，提示词文件夹末级名即成为 `%source_folder` 的值。提示词文件夹本身名为 `prompts`（共享根目录、非项目）时，`DIRECTORY` 为空。
 * **PROMPTS（`STRING`）：** 提示词编辑器文件夹中的提示词序列，有提示词时永久激活；连到 Queuer 的 `prompts` 输入（见下方提示词序列）。
-* **TOTAL（`INT`）：** 当前序列匹配到的图像总数量（无图像时计提示词数）。将其直连 ImageSeq Timer 的 `total_images`，Timer 会跟随此数量计数（见 Timer 指南）。
+* **TOTAL（`INT`）：** 当前序列匹配到的图像总数量（无图像时计提示词数）。将其直连 ImageSeq Timer 的 `total_counts`，Timer 会跟随此数量计数（见 Timer 指南）。
 
 ### 2.2 输入参数（Widgets）
 * **output_method（下拉选择）：** `sequence`（默认）或 `image`。未激活的 `IMAGE`/`SEQUENCE` 输出会变灰并拒绝新连线，连错模式的输出无法接上；切换方法永不自动断开已有连线，仍连着未激活输出时会以明确错误阻止运行，断开或切回方法即可。

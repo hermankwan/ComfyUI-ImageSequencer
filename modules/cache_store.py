@@ -2,7 +2,7 @@
 # modules/cache_store.py
 # Scoped Viewer display-cache store: owner manifest, quotas, eviction, exact deletion.
 # @layer backend
-# @version v1.1.0.20261226.1 | @date 2026-12-26 | Recover missing Viewer cache owner manifest safely
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | Owner manifest write retries, in-place fallback, warn once
 
 from __future__ import annotations
 
@@ -16,6 +16,18 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from PIL import Image
+
+try:
+    from .atomic_file import replace_with_retry, write_text_atomic
+except ImportError:  # Standalone load: unit tests exec this file directly.
+    import importlib.util as _ilu
+
+    _atomic_spec = _ilu.spec_from_file_location(
+        "_iseq_atomic_file", Path(__file__).with_name("atomic_file.py"))
+    _atomic_mod = _ilu.module_from_spec(_atomic_spec)
+    _atomic_spec.loader.exec_module(_atomic_mod)
+    replace_with_retry = _atomic_mod.replace_with_retry
+    write_text_atomic = _atomic_mod.write_text_atomic
 
 CACHE_DIR_NAME = ".iseq_cache"
 CACHE_VERSION_DIR = "v2"
@@ -32,8 +44,10 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FRAME_RE = re.compile(r"^s(\d{6})_(\d+)_([ab])_([0-9a-f]{12})\.jpg$")
 _TMP_RE = re.compile(
-    r"^\.(?:owner\.json|s\d{6}_\d+_[ab]_[0-9a-f]{12}\.jpg)\.\d+\.\d+\.tmp$"
+    r"^\.(?:owner\.json|s\d{6}_\d+_[ab]_[0-9a-f]{12}\.jpg)"
+    r"\.(?:\d+\.\d+|\d+\.[0-9a-f]{12})\.tmp$"
 )
+_OWNER_WARNED: set[str] = set()
 _LOCK = threading.RLock()
 
 
@@ -189,11 +203,23 @@ def _heal_missing_owner(
     return owner
 
 
-def _write_owner(scope: Path, owner: dict[str, Any]) -> None:
+def _write_owner(scope: Path, owner: dict[str, Any]) -> bool:
+    """Persist the manifest; a locked owner.json must not break generation.
+
+    The manifest is rebuildable cache metadata, so after retried replace
+    and an in-place fallback it warns once per scope and returns False;
+    the next sync rewrites it once the lock clears.
+    """
     scope.mkdir(parents=True, exist_ok=True)
-    tmp = scope / f".{OWNER_NAME}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(owner, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, scope / OWNER_NAME)
+    ok = write_text_atomic(
+        scope / OWNER_NAME,
+        json.dumps(owner, ensure_ascii=False, indent=2) + "\n",
+        fallback_in_place=True,
+    )
+    if not ok and str(scope) not in _OWNER_WARNED:
+        _OWNER_WARNED.add(str(scope))
+        print(f"[ImageSeq] Viewer cache owner.json is locked, will retry: {scope}")
+    return ok
 
 
 def _name_list(raw: Any) -> list[str]:
@@ -271,8 +297,7 @@ def update_references(
             # workflow switch must not expose a member scope to orphan cleanup.
             owner["member"] = bool(member) or bool(owner.get("member"))
         owner["last_access"] = float(now if now is not None else time.time())
-        _write_owner(scope, owner)
-        return True
+        return _write_owner(scope, owner)
 
 
 def set_checkpoint_marks(
@@ -491,7 +516,7 @@ def save_display_copy(
             tmp = scope / f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
                 shown.save(tmp, format="JPEG", quality=JPEG_QUALITY)
-                os.replace(tmp, target)
+                replace_with_retry(tmp, target)
             finally:
                 tmp.unlink(missing_ok=True)
         # A rerun of the same frame removes its previous digest file.

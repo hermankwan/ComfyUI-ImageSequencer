@@ -1,1 +1,1606 @@
-{"id":"iseq-example-single-txt2img","revision":0,"last_node_id":15,"last_link_id":23,"nodes":[{"id":1,"type":"MarkdownNote","pos":[111.25602441406228,0],"size":[396.9861999511719,636],"flags":{},"order":0,"mode":0,"properties":{},"inputs":[],"outputs":[],"title":"Start here — pure txt2img, no model needed","widgets_values":["## ImageSequencer — pure txt2img demo\n\nNo third-party model or node pack is needed. Native **Empty Image** + **Image Composite Masked** + **Blur Image** paint a simple sample scene (sky, meadow, sun) and native **Draw Text Overlay** adds each dispatched prompt as a small strip along the bottom, so the full ImageSequencer mechanism runs end to end.\n\n### Try it\n1. In **ImageSeq Loader**, use the prompt-folder icon and choose this package's bundled `prompts` folder (six named prompts), or any folder of prompt JSON. Leave the image `directory` empty — this is pure txt2img.\n2. Press **Queue all** on **ImageSeq Queuer**. Watch the Loader highlight each prompt, the Viewer filmstrip fill frame by frame, and the Timer count `[x/6]` with ETA.\n3. **Checkpoint resume:** press **Stop** mid-run, wait for the current frame, click 💾, refresh or reopen the workflow, click 🚩, then **Queue all** — it resumes at the next unfinished prompt.\n4. **Hold:** switch Hold on and press ComfyUI Queue repeatedly to re-run one prompt without advancing; switch it off to continue.\n5. In **Viewer**, flag frames Keep / Rework / Reject and A/B compare the sample scene with its prompt strip (A) against its inverted copy (B).\n6. **Saver** names each file from the prompt `name`, embeds `%prompt_name` / `%prompt`, and records every save in History. Put the prompts in a project subfolder (not a folder literally named `prompts`) and its name also becomes `%source_folder`.\n\n### Make it real txt2img\nReplace the **native sample-scene nodes + Draw Text Overlay + Invert Image** with your model chain and wire Queuer `PROMPT` into your CLIP text encode node. Everything else — checkpoint, Hold, Viewer, Timer, Saver — stays exactly as wired."],"widgets_values_named":{"text":"## ImageSequencer — pure txt2img demo\n\nNo third-party model or node pack is needed. Native **Empty Image** + **Image Composite Masked** + **Blur Image** paint a simple sample scene (sky, meadow, sun) and native **Draw Text Overlay** adds each dispatched prompt as a small strip along the bottom, so the full ImageSequencer mechanism runs end to end.\n\n### Try it\n1. In **ImageSeq Loader**, use the prompt-folder icon and choose this package's bundled `prompts` folder (six named prompts), or any folder of prompt JSON. Leave the image `directory` empty — this is pure txt2img.\n2. Press **Queue all** on **ImageSeq Queuer**. Watch the Loader highlight each prompt, the Viewer filmstrip fill frame by frame, and the Timer count `[x/6]` with ETA.\n3. **Checkpoint resume:** press **Stop** mid-run, wait for the current frame, click 💾, refresh or reopen the workflow, click 🚩, then **Queue all** — it resumes at the next unfinished prompt.\n4. **Hold:** switch Hold on and press ComfyUI Queue repeatedly to re-run one prompt without advancing; switch it off to continue.\n5. In **Viewer**, flag frames Keep / Rework / Reject and A/B compare the sample scene with its prompt strip (A) against its inverted copy (B).\n6. **Saver** names each file from the prompt `name`, embeds `%prompt_name` / `%prompt`, and records every save in History. Put the prompts in a project subfolder (not a folder literally named `prompts`) and its name also becomes `%source_folder`.\n\n### Make it real txt2img\nReplace the **native sample-scene nodes + Draw Text Overlay + Invert Image** with your model chain and wire Queuer `PROMPT` into your CLIP text encode node. Everything else — checkpoint, Hold, Viewer, Timer, Saver — stays exactly as wired."},"color":"#432","bgcolor":"#653"},{"id":2,"type":"ImageSeqLoader","pos":[581.1280122070311,0],"size":[370,636],"flags":{},"order":1,"mode":0,"properties":{"cnr_id":"comfyui-imagesequencer","ver":"b329923178c0fdef6dc872852ab89298f6e9ae7f","Node name for S&R":"ImageSeqLoader","iseq_node_uid":"my5ctsibnta1tmxmyl7w","iseq_owner_workflow_uid":"my3uuoayk81uaduhxsbh","iseqPromptFile":"","iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json"},"inputs":[{"localized_name":"output_method","name":"output_method","type":"COMBO","widget":{"name":"output_method"},"link":null},{"localized_name":"directory","name":"directory","type":"STRING","widget":{"name":"directory"},"link":null},{"localized_name":"include_subfolders","name":"include_subfolders","type":"BOOLEAN","widget":{"name":"include_subfolders"},"link":null},{"localized_name":"file_types","name":"file_types","type":"COMBO","widget":{"name":"file_types"},"link":null},{"localized_name":"sort_order","name":"sort_order","type":"COMBO","widget":{"name":"sort_order"},"link":null},{"localized_name":"prompt_directory","name":"prompt_directory","shape":7,"type":"STRING","widget":{"name":"prompt_directory"},"link":null}],"outputs":[{"localized_name":"SEQUENCE","name":"SEQUENCE","type":"STRING","links":null},{"color_off":"#4a4a4a","color_on":"#4a4a4a","localized_name":"IMAGE","locked":true,"name":"IMAGE","type":"IMAGE","links":null},{"localized_name":"DIRECTORY","name":"DIRECTORY","type":"STRING","links":[2,3]},{"localized_name":"PROMPTS","name":"PROMPTS","type":"STRING","links":[1]},{"localized_name":"TOTAL","name":"TOTAL","type":"INT","links":null}],"title":"1 · Prompt sequence (choose the prompts folder)","widgets_values":["sequence","",false,"all","natural","",""],"widgets_values_named":{"output_method":"sequence","directory":"","include_subfolders":false,"file_types":"all","sort_order":"natural","prompt_directory":"","iseq_loader_dombox":""}},{"id":3,"type":"ImageSeqQueuer","pos":[1001,0],"size":[370,520],"flags":{},"order":2,"mode":0,"properties":{"cnr_id":"comfyui-imagesequencer","ver":"b329923178c0fdef6dc872852ab89298f6e9ae7f","Node name for S&R":"ImageSeqQueuer","iseq_node_uid":"my3uuo4t2k6chaf5ctma","iseq_owner_workflow_uid":"my3uuoayk81uaduhxsbh","iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json"},"inputs":[{"localized_name":"index","name":"index","type":"INT","widget":{"name":"index"},"link":null},{"localized_name":"delay_sec","name":"delay_sec","type":"FLOAT","widget":{"name":"delay_sec"},"link":null},{"localized_name":"uniform_max_side","name":"uniform_max_side","type":"BOOLEAN","widget":{"name":"uniform_max_side"},"link":null},{"localized_name":"target_max_side","name":"target_max_side","type":"INT","widget":{"name":"target_max_side"},"link":null},{"localized_name":"proportional_only","name":"proportional_only","type":"BOOLEAN","widget":{"name":"proportional_only"},"link":null},{"label":"sequence / image_1","localized_name":"sequence / image_1","name":"sequence_image_1","shape":7,"type":"*","link":null},{"label":"sequence / image_2","localized_name":"sequence / image_2","name":"sequence_image_2","shape":7,"type":"*","link":null},{"label":"sequence / image_3","localized_name":"sequence / image_3","name":"sequence_image_3","shape":7,"type":"*","link":null},{"label":"sequence / image_4","localized_name":"sequence / image_4","name":"sequence_image_4","shape":7,"type":"*","link":null},{"label":"sequence / image_5","localized_name":"sequence / image_5","name":"sequence_image_5","shape":7,"type":"*","link":null},{"label":"prompts","localized_name":"prompts","name":"prompts","shape":7,"type":"STRING","link":1},{"localized_name":"total","name":"total","shape":7,"type":"INT","link":null}],"outputs":[{"localized_name":"IMAGE_1","name":"IMAGE_1","type":"IMAGE","links":null},{"localized_name":"IMAGE_2","name":"IMAGE_2","type":"IMAGE","links":null},{"localized_name":"IMAGE_3","name":"IMAGE_3","type":"IMAGE","links":null},{"localized_name":"IMAGE_4","name":"IMAGE_4","type":"IMAGE","links":null},{"localized_name":"IMAGE_5","name":"IMAGE_5","type":"IMAGE","links":null},{"localized_name":"PROMPT","name":"PROMPT","type":"STRING","links":[18]},{"localized_name":"INDEX","name":"INDEX","type":"INT","links":[10]},{"localized_name":"MAX_TOTAL","name":"MAX_TOTAL","type":"INT","links":[11]}],"title":"2 · Queue all / Hold / checkpoint 💾 🚩","widgets_values":[0,0,false,1024,true,""],"widgets_values_named":{"index":0,"delay_sec":0,"uniform_max_side":false,"target_max_side":1024,"proportional_only":true,"iseq_queuer_dombox":""}},{"id":7,"type":"ImageSeqTimer","pos":[1420.8719877929689,243],"size":[280,214],"flags":{},"order":4,"mode":0,"properties":{"cnr_id":"comfyui-imagesequencer","ver":"b329923178c0fdef6dc872852ab89298f6e9ae7f","Node name for S&R":"ImageSeqTimer","activeColor":"#FFFFFF","displayMode":"COMPUTE","iseq_node_uid":"my3uuoay51jk3ysdx9jz","iseq_owner_workflow_uid":"my3uuoayk81uaduhxsbh","iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json"},"inputs":[{"localized_name":"total_images","name":"total_images","type":"INT","widget":{"name":"total_images"},"link":11},{"localized_name":"passthrough","name":"passthrough","shape":7,"type":"*","link":null}],"outputs":[{"localized_name":"PASSTHROUGH","name":"PASSTHROUGH","type":"*","links":null}],"widgets_values":[0,""],"widgets_values_named":{"total_images":0,"iseq_timer_dombox":""}},{"id":8,"type":"ImageSeqViewer","pos":[1750.7439755859377,0],"size":[500,636],"flags":{},"order":5,"mode":0,"properties":{"cnr_id":"comfyui-imagesequencer","ver":"b329923178c0fdef6dc872852ab89298f6e9ae7f","Node name for S&R":"ImageSeqViewer","userLocked":false,"compareMode":"wipe","splitRatio":0.5,"iseq_node_uid":"my3uuoay89a9ctq948j3","iseq_owner_workflow_uid":"my3uuoayk81uaduhxsbh","iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json"},"inputs":[{"localized_name":"image_a","name":"image_a","type":"IMAGE","link":20},{"localized_name":"image_b","name":"image_b","shape":7,"type":"IMAGE","link":23},{"localized_name":"directory","name":"directory","shape":7,"type":"STRING","link":2}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[9]}],"title":"3 · Review: filmstrip, flags, A/B wipe","widgets_values":[""],"widgets_values_named":{"iseq_viewer_dombox":""}},{"id":9,"type":"ImageSeqSaver","pos":[2300.6159633789066,0],"size":[370,636],"flags":{},"order":6,"mode":0,"properties":{"cnr_id":"comfyui-imagesequencer","ver":"b329923178c0fdef6dc872852ab89298f6e9ae7f","Node name for S&R":"ImageSeqSaver","iseq_saver_active_tab":"history","iseq_node_uid":"my3uuo5m45fua8dqwvhx","iseq_saver_fields":{"file_name":true,"file_type":true,"location":true,"full_path":false,"resolution":true,"file_size":true,"created":true,"color_mode":false,"status_text":true,"saved_count":true,"skipped_count":true,"completed_count":false,"completed_text":true,"index":false,"counter":true,"total_text":false,"overwrite_mode":false,"format":false,"quality":false,"save_workflow":false,"extra_info":false},"iseq_saver_state":{"source_label":"","fields":{"file_name":true,"file_type":true,"location":true,"full_path":false,"resolution":true,"file_size":true,"created":true,"color_mode":false,"status_text":true,"saved_count":true,"skipped_count":true,"completed_count":false,"completed_text":true,"index":false,"counter":true,"total_text":false,"overwrite_mode":false,"format":false,"quality":false,"save_workflow":false,"extra_info":false},"na_text":"n/a","resolution_unit":"pixels","total":0,"counter_next":1,"overwrite_mode_override":"","history":[],"base":{"saved":0,"skipped":0,"completed":0}},"iseq_owner_workflow_uid":"my3uuoayk81uaduhxsbh","iseq_saver_config":{"node_key":"my3uuo5m45fua8dqwvhx","na_text":"n/a","resolution_unit":"pixels","fields":{"file_name":true,"file_type":true,"location":true,"full_path":false,"resolution":true,"file_size":true,"created":true,"color_mode":false,"status_text":true,"saved_count":true,"skipped_count":true,"completed_count":false,"completed_text":true,"index":false,"counter":true,"total_text":false,"overwrite_mode":false,"format":false,"quality":false,"save_workflow":false,"extra_info":false}},"iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json"},"inputs":[{"localized_name":"images","name":"images","type":"IMAGE","link":9},{"localized_name":"directory","name":"directory","type":"STRING","widget":{"name":"directory"},"link":3},{"localized_name":"index","name":"index","type":"INT","widget":{"name":"index"},"link":10},{"localized_name":"counter","name":"counter","type":"INT","widget":{"name":"counter"},"link":null},{"localized_name":"prefix","name":"prefix","type":"STRING","widget":{"name":"prefix"},"link":null},{"localized_name":"suffix","name":"suffix","type":"STRING","widget":{"name":"suffix"},"link":null},{"localized_name":"filename_template","name":"filename_template","type":"STRING","widget":{"name":"filename_template"},"link":null},{"localized_name":"date_override","name":"date_override","type":"STRING","widget":{"name":"date_override"},"link":null},{"localized_name":"format","name":"format","type":"COMBO","widget":{"name":"format"},"link":null},{"localized_name":"quality","name":"quality","type":"INT","widget":{"name":"quality"},"link":null},{"localized_name":"save_workflow","name":"save_workflow","type":"BOOLEAN","widget":{"name":"save_workflow"},"link":null},{"localized_name":"overwrite_mode","name":"overwrite_mode","type":"COMBO","widget":{"name":"overwrite_mode"},"link":null},{"localized_name":"embed_text","name":"embed_text","type":"STRING","widget":{"name":"embed_text"},"link":null},{"localized_name":"state_json","name":"state_json","shape":7,"type":"STRING","widget":{"name":"state_json"},"link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":null},{"localized_name":"REPORT","name":"REPORT","type":"STRING","links":null}],"title":"4 · Save by prompt name + embed prompt","widgets_values":["",0,1,"images/%date/%source_folder","_txt2img","%prompt_name%suffix","%date","png",95,false,"unique","%copyright %year %user | %prompt_name | %prompt","{\"source_label\":\"\",\"fields\":{\"file_name\":true,\"file_type\":true,\"location\":true,\"full_path\":false,\"resolution\":true,\"file_size\":true,\"created\":true,\"color_mode\":false,\"status_text\":true,\"saved_count\":true,\"skipped_count\":true,\"completed_count\":false,\"completed_text\":true,\"index\":false,\"counter\":true,\"total_text\":false,\"overwrite_mode\":false,\"format\":false,\"quality\":false,\"save_workflow\":false,\"extra_info\":false},\"na_text\":\"n/a\",\"resolution_unit\":\"pixels\",\"total\":0,\"counter_next\":1,\"overwrite_mode_override\":\"\",\"history\":[],\"base\":{\"saved\":0,\"skipped\":0,\"completed\":0}}",""],"widgets_values_named":{"directory":"","index":0,"counter":1,"prefix":"images/%date/%source_folder","suffix":"_txt2img","filename_template":"%prompt_name%suffix","date_override":"%date","format":"png","quality":95,"save_workflow":false,"overwrite_mode":"unique","embed_text":"%copyright %year %user | %prompt_name | %prompt","state_json":"{\"source_label\":\"\",\"fields\":{\"file_name\":true,\"file_type\":true,\"location\":true,\"full_path\":false,\"resolution\":true,\"file_size\":true,\"created\":true,\"color_mode\":false,\"status_text\":true,\"saved_count\":true,\"skipped_count\":true,\"completed_count\":false,\"completed_text\":true,\"index\":false,\"counter\":true,\"total_text\":false,\"overwrite_mode\":false,\"format\":false,\"quality\":false,\"save_workflow\":false,\"extra_info\":false},\"na_text\":\"n/a\",\"resolution_unit\":\"pixels\",\"total\":0,\"counter_next\":1,\"overwrite_mode_override\":\"\",\"history\":[],\"base\":{\"saved\":0,\"skipped\":0,\"completed\":0}}","iseq_saver_dombox":""}},{"id":15,"type":"b73b19c9-91f6-49c1-a39c-38f107fe9f54","pos":[1420.8719877929689,0],"size":[280,144.00000832297576],"flags":{},"order":3,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","previewExposures":[]},"inputs":[{"localized_name":"text","name":"text","type":"STRING","widget":{"name":"text"},"link":18}],"outputs":[{"localized_name":"images","name":"images","type":"IMAGE","links":[20]},{"name":"IMAGE","type":"IMAGE","links":[23]}],"widgets_values":[""],"widgets_values_named":{"text":""}}],"links":[[1,2,3,3,10,"STRING"],[2,2,2,8,2,"STRING"],[3,2,2,9,1,"STRING"],[9,8,0,9,0,"IMAGE"],[10,3,6,9,2,"INT"],[11,3,7,7,0,"INT"],[18,3,5,15,0,"STRING"],[20,15,0,8,0,"IMAGE"],[23,15,1,8,1,"IMAGE"]],"groups":[],"definitions":{"subgraphs":[{"id":"b73b19c9-91f6-49c1-a39c-38f107fe9f54","version":1,"state":{"lastGroupId":0,"lastNodeId":15,"lastLinkId":23,"lastRerouteId":0},"revision":0,"config":{},"name":"New Subgraph","inputNode":{"id":-10,"bounding":[1267.8719877929689,338.1125024547577,128,100]},"outputNode":{"id":-20,"bounding":[2348.9805,344.1125024547577,128,88]},"inputs":[{"id":"8b3e7582-19b7-44a0-b9dc-e173f2f6d591","name":"text","type":"STRING","linkIds":[4],"localized_name":"text","pos":[1395.8719826299464,368.11249212871286]}],"outputs":[{"id":"6d02548a-7805-4ed7-89c0-01478c52d808","name":"images","type":"IMAGE","linkIds":[6],"localized_name":"images","pos":[2348.9805,374.11249832433896]},{"id":"fa1ad9b9-d99e-4fb7-ab54-c9f419759a1d","name":"IMAGE","type":"IMAGE","linkIds":[22],"pos":[2348.9805,394.1125024547577]}],"widgets":[],"nodes":[{"id":4,"type":"EmptyImage","pos":[1455.8719334283965,-13.22500000000003],"size":[426,145.9999897993894],"flags":{},"order":0,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"EmptyImage"},"inputs":[{"localized_name":"width","name":"width","type":"INT","widget":{"name":"width"},"link":null},{"localized_name":"height","name":"height","type":"INT","widget":{"name":"height"},"link":null},{"localized_name":"batch_size","name":"batch_size","type":"INT","widget":{"name":"batch_size"},"link":null},{"localized_name":"color","name":"color","type":"INT","widget":{"name":"color"},"link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[12]}],"title":"Native sample scene · sky (replace with your model chain)","widgets_values":[1024,640,1,8893910],"widgets_values_named":{"width":1024,"height":640,"batch_size":1,"color":8893910}},{"id":10,"type":"EmptyImage","pos":[1456.7581104125977,195.00000163650517],"size":[425.1138773803712,146.000013092041],"flags":{},"order":1,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"EmptyImage"},"inputs":[{"localized_name":"width","name":"width","type":"INT","widget":{"name":"width"},"link":null},{"localized_name":"height","name":"height","type":"INT","widget":{"name":"height"},"link":null},{"localized_name":"batch_size","name":"batch_size","type":"INT","widget":{"name":"batch_size"},"link":null},{"localized_name":"color","name":"color","type":"INT","widget":{"name":"color"},"link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[13]}],"title":"Native sample scene · meadow","widgets_values":[1024,190,1,4881497],"widgets_values_named":{"width":1024,"height":190,"batch_size":1,"color":4881497}},{"id":11,"type":"EmptyImage","pos":[1455.8719877929689,403.2250032730103],"size":[425.99999999999994,146.00001309204097],"flags":{},"order":2,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"EmptyImage"},"inputs":[{"localized_name":"width","name":"width","type":"INT","widget":{"name":"width"},"link":null},{"localized_name":"height","name":"height","type":"INT","widget":{"name":"height"},"link":null},{"localized_name":"batch_size","name":"batch_size","type":"INT","widget":{"name":"batch_size"},"link":null},{"localized_name":"color","name":"color","type":"INT","widget":{"name":"color"},"link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[14]}],"title":"Native sample scene · sun","widgets_values":[150,150,1,15909198],"widgets_values_named":{"width":150,"height":150,"batch_size":1,"color":15909198}},{"id":12,"type":"ImageCompositeMasked","pos":[1948.2930000000001,-13.22500000000003],"size":[340.6875,158],"flags":{},"order":3,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"ImageCompositeMasked"},"inputs":[{"localized_name":"destination","name":"destination","type":"IMAGE","link":12},{"localized_name":"source","name":"source","type":"IMAGE","link":13},{"localized_name":"x","name":"x","type":"INT","widget":{"name":"x"},"link":null},{"localized_name":"y","name":"y","type":"INT","widget":{"name":"y"},"link":null},{"localized_name":"resize_source","name":"resize_source","type":"BOOLEAN","widget":{"name":"resize_source"},"link":null},{"localized_name":"mask","name":"mask","shape":7,"type":"MASK","link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[16]}],"title":"Native sample scene · compose meadow","widgets_values":[0,450,false],"widgets_values_named":{"x":0,"y":450,"resize_source":false}},{"id":13,"type":"ImageCompositeMasked","pos":[1948.2930000000001,209.9740427246092],"size":[340.6875,158],"flags":{},"order":4,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"ImageCompositeMasked"},"inputs":[{"localized_name":"destination","name":"destination","type":"IMAGE","link":16},{"localized_name":"source","name":"source","type":"IMAGE","link":14},{"localized_name":"x","name":"x","type":"INT","widget":{"name":"x"},"link":null},{"localized_name":"y","name":"y","type":"INT","widget":{"name":"y"},"link":null},{"localized_name":"resize_source","name":"resize_source","type":"BOOLEAN","widget":{"name":"resize_source"},"link":null},{"localized_name":"mask","name":"mask","shape":7,"type":"MASK","link":null}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[17]}],"title":"Native sample scene · compose sun","widgets_values":[760,70,false],"widgets_values_named":{"x":760,"y":70,"resize_source":false}},{"id":14,"type":"ImageBlur","pos":[1948.2930000000001,433.17308544921843],"size":[340.6875,90],"flags":{},"order":5,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"ImageBlur"},"inputs":[{"localized_name":"image or mask","name":"image","type":"IMAGE,MASK","link":17},{"localized_name":"blur_radius","name":"blur_radius","type":"INT","widget":{"name":"blur_radius"},"link":null},{"localized_name":"sigma","name":"sigma","type":"FLOAT","widget":{"name":"sigma"},"link":null}],"outputs":[{"localized_name":"blurred","name":"blurred","type":"IMAGE","links":[15]}],"title":"Native soften sample scene","widgets_values":[18,6],"widgets_values_named":{"blur_radius":18,"sigma":6}},{"id":6,"type":"ImageInvert","pos":[1951.5898750000001,588.3721281738276],"size":[337.390625,43.627871826172395],"flags":{},"order":7,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"ImageInvert"},"inputs":[{"localized_name":"image","name":"image","type":"IMAGE","link":7}],"outputs":[{"localized_name":"IMAGE","name":"IMAGE","type":"IMAGE","links":[22]}],"title":"Native A/B variant for Viewer"},{"id":5,"type":"TextOverlay","pos":[1455.8719877929689,611.4500049095154],"size":[425.11387738037115,208],"flags":{},"order":6,"mode":0,"properties":{"cnr_id":"comfy-core","ver":"0.50.0","Node name for S&R":"TextOverlay"},"inputs":[{"localized_name":"images","name":"images","type":"IMAGE","link":15},{"localized_name":"text","name":"text","type":"STRING","widget":{"name":"text"},"link":4},{"localized_name":"font_size","name":"font_size","type":"FLOAT","widget":{"name":"font_size"},"link":null},{"localized_name":"color","name":"color","type":"COLOR","widget":{"name":"color"},"link":null},{"localized_name":"position","name":"position","type":"COMBO","widget":{"name":"position"},"link":null},{"localized_name":"align","name":"align","type":"COMBO","widget":{"name":"align"},"link":null},{"localized_name":"outline","name":"outline","type":"BOOLEAN","widget":{"name":"outline"},"link":null}],"outputs":[{"localized_name":"images","name":"images","type":"IMAGE","links":[6,7]}],"title":"Native prompt strip (small, bottom)","widgets_values":["",3,"#ffffff","bottom","left",true],"widgets_values_named":{"text":"","font_size":3,"color":"#ffffff","position":"bottom","align":"left","outline":true}}],"groups":[],"links":[{"id":12,"origin_id":4,"origin_slot":0,"target_id":12,"target_slot":0,"type":"IMAGE"},{"id":13,"origin_id":10,"origin_slot":0,"target_id":12,"target_slot":1,"type":"IMAGE"},{"id":16,"origin_id":12,"origin_slot":0,"target_id":13,"target_slot":0,"type":"IMAGE"},{"id":14,"origin_id":11,"origin_slot":0,"target_id":13,"target_slot":1,"type":"IMAGE"},{"id":17,"origin_id":13,"origin_slot":0,"target_id":14,"target_slot":0,"type":"IMAGE"},{"id":7,"origin_id":5,"origin_slot":0,"target_id":6,"target_slot":0,"type":"IMAGE"},{"id":15,"origin_id":14,"origin_slot":0,"target_id":5,"target_slot":0,"type":"IMAGE"},{"id":6,"origin_id":5,"origin_slot":0,"target_id":-20,"target_slot":0,"type":"IMAGE"},{"id":22,"origin_id":6,"origin_slot":0,"target_id":-20,"target_slot":1,"type":"IMAGE"},{"id":4,"origin_id":-10,"origin_slot":0,"target_id":5,"target_slot":1,"type":"STRING"}],"extra":{}}]},"config":{},"extra":{"ds":{"scale":0.8264462809917354,"offset":[84.61563408993973,373.8435592216289]},"iseq_saved_view_state_v1":{"queuer":{"my3uuo4t2k6chaf5ctma":{"index":0,"completedCount":0,"total":0,"slotCounts":[0,0,0,0,0],"snapshotMarkerStep":0,"isFinished":false,"checkpointLoaded":false,"hold":false,"holdIndex":0,"resumeIndex":null,"filename":"","hasCheckpoint":false,"updated_at":1798442858852,"_iseq_queuer_uid":"my3uuo4t2k6chaf5ctma"}},"timer":{"my3uuoay51jk3ysdx9jz":{"node_uid":"my3uuoay51jk3ysdx9jz","workflow_uid":"my3uuoayk81uaduhxsbh","checkpoint_id":"","checkpointId":"","status":"READY","phase":"IDLE","current":0,"completed_steps":0,"completedSteps":0,"total":0,"total_count":0,"compute_ms":0,"computeMs":0,"total_ms":0,"totalMs":0,"eta_ms":0,"etaMs":0,"compute":{"accumulatedMs":0,"isPaused":false},"totalClock":{"accumulatedMs":0},"eta":{"accumulatedMs":0},"progress":{"current":0,"total":0,"startStep":1,"completedSteps":0,"status":"READY","isCompleted":false},"isCheckpointResume":false,"run_id":"","active_prompt_ids":[],"total_source":"member","batch_full":false,"updatedAt":1798347651493,"updated_at":1798347651493,"_iseq_queuer_uid":"my3uuo4t2k6chaf5ctma"}},"saver":{"my3uuo5m45fua8dqwvhx":{"stateKey":"my3uuo5m45fua8dqwvhx","checkpointId":"","isCheckpointResume":false,"active_tab":"history","output_dir":"","outputDir":"","source_label":"","counter":0,"stats":{"completed":0,"saved":0,"skipped":0,"completed_count":0,"saved_count":0,"skipped_count":0,"current_index":0,"total_count":0,"counter":0,"overwrite_mode":"unique","format":"n/a","quality":95,"status":"idle"},"last_image":{"filename":"","fileName":"","full_path":"","fullPath":"","path":"","location":"","resolution":"","file_size":"","fileSize":"","created":"","step_index":0},"batchStats":{"totalCount":0,"completedCount":0,"savedCount":0,"skippedCount":0,"currentIndex":0,"counter":0,"statusText":"n/a","overwriteMode":"unique","format":"n/a","quality":95,"saveWorkflow":"Disabled","extraInfo":"","status":"idle"},"updatedAt":1798442858765,"updated_at":1798442858765,"_iseq_queuer_uid":"my3uuo4t2k6chaf5ctma"}}},"iseq_workflow_uid":"my3uuoayk81uaduhxsbh","iseq_bound_workflow_path":"workflows/imgseq_single_instance_example.json","iseq_last_snapshot_path":"snapshots/ss_my3uuoayk81uaduhxsbh_my3uuo4t2k6chaf5ctma_d6c15357.json","workflow_name":"imgseq_single_instance_example"},"version":0.4}
+{
+  "id": "iseq-example-single-txt2img",
+  "revision": 0,
+  "last_node_id": 15,
+  "last_link_id": 23,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        111.25602441406228,
+        0
+      ],
+      "size": [
+        396.8999938964844,
+        636
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {},
+      "inputs": [],
+      "outputs": [],
+      "title": "Start here — pure txt2img, no model needed",
+      "widgets_values": [
+        "## ImageSequencer — pure txt2img demo\n\nNo third-party model or node pack is needed. Native **Empty Image** + **Image Composite Masked** + **Blur Image** paint a simple sample scene (sky, meadow, sun) and native **Draw Text Overlay** adds each dispatched prompt as a small strip along the bottom, so the full ImageSequencer mechanism runs end to end.\n\n### Try it\n1. In **ImageSeq Loader**, use the prompt-folder icon and choose this package's bundled `prompts` folder (six named prompts), or any folder of prompt JSON. Leave the image `directory` empty — this is pure txt2img.\n2. Press **Queue all** on **ImageSeq Queuer**. Watch the Loader highlight each prompt, the Viewer filmstrip fill frame by frame, and the Timer count `[x/6]` with ETA.\n3. **Checkpoint resume:** press **Stop** mid-run, wait for the current frame, click 💾, refresh or reopen the workflow, click 🚩, then **Queue all** — it resumes at the next unfinished prompt.\n4. **Hold:** switch Hold on and press ComfyUI Queue repeatedly to re-run one prompt without advancing; switch it off to continue.\n5. In **Viewer**, flag frames Keep / Rework / Reject and A/B compare the sample scene with its prompt strip (A) against its inverted copy (B).\n6. **Saver** names each file from the prompt `name`, embeds `%prompt_name` / `%prompt`, and records every save in History. Put the prompts in a project subfolder (not a folder literally named `prompts`) and its name also becomes `%source_folder`.\n\n### Make it real txt2img\nReplace the **native sample-scene nodes + Draw Text Overlay + Invert Image** with your model chain and wire Queuer `PROMPT` into your CLIP text encode node. Everything else — checkpoint, Hold, Viewer, Timer, Saver — stays exactly as wired."
+      ],
+      "widgets_values_named": {
+        "text": "## ImageSequencer — pure txt2img demo\n\nNo third-party model or node pack is needed. Native **Empty Image** + **Image Composite Masked** + **Blur Image** paint a simple sample scene (sky, meadow, sun) and native **Draw Text Overlay** adds each dispatched prompt as a small strip along the bottom, so the full ImageSequencer mechanism runs end to end.\n\n### Try it\n1. In **ImageSeq Loader**, use the prompt-folder icon and choose this package's bundled `prompts` folder (six named prompts), or any folder of prompt JSON. Leave the image `directory` empty — this is pure txt2img.\n2. Press **Queue all** on **ImageSeq Queuer**. Watch the Loader highlight each prompt, the Viewer filmstrip fill frame by frame, and the Timer count `[x/6]` with ETA.\n3. **Checkpoint resume:** press **Stop** mid-run, wait for the current frame, click 💾, refresh or reopen the workflow, click 🚩, then **Queue all** — it resumes at the next unfinished prompt.\n4. **Hold:** switch Hold on and press ComfyUI Queue repeatedly to re-run one prompt without advancing; switch it off to continue.\n5. In **Viewer**, flag frames Keep / Rework / Reject and A/B compare the sample scene with its prompt strip (A) against its inverted copy (B).\n6. **Saver** names each file from the prompt `name`, embeds `%prompt_name` / `%prompt`, and records every save in History. Put the prompts in a project subfolder (not a folder literally named `prompts`) and its name also becomes `%source_folder`.\n\n### Make it real txt2img\nReplace the **native sample-scene nodes + Draw Text Overlay + Invert Image** with your model chain and wire Queuer `PROMPT` into your CLIP text encode node. Everything else — checkpoint, Hold, Viewer, Timer, Saver — stays exactly as wired."
+      },
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 2,
+      "type": "ImageSeqLoader",
+      "pos": [
+        581.1280122070311,
+        0
+      ],
+      "size": [
+        370,
+        636
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfyui-imagesequencer",
+        "ver": "13cc147043c991fc5115532bfa931ba8460e4c8a",
+        "Node name for S&R": "ImageSeqLoader"
+      },
+      "inputs": [
+        {
+          "localized_name": "output_method",
+          "name": "output_method",
+          "type": "COMBO",
+          "widget": {
+            "name": "output_method"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "directory",
+          "name": "directory",
+          "type": "STRING",
+          "widget": {
+            "name": "directory"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "include_subfolders",
+          "name": "include_subfolders",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "include_subfolders"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "file_types",
+          "name": "file_types",
+          "type": "COMBO",
+          "widget": {
+            "name": "file_types"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "sort_order",
+          "name": "sort_order",
+          "type": "COMBO",
+          "widget": {
+            "name": "sort_order"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "prompt_directory",
+          "name": "prompt_directory",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "prompt_directory"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "SEQUENCE",
+          "name": "SEQUENCE",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "color_off": "#4a4a4a",
+          "color_on": "#4a4a4a",
+          "localized_name": "IMAGE",
+          "locked": true,
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "DIRECTORY",
+          "name": "DIRECTORY",
+          "type": "STRING",
+          "links": [
+            2,
+            3
+          ]
+        },
+        {
+          "localized_name": "PROMPTS",
+          "name": "PROMPTS",
+          "type": "STRING",
+          "links": [
+            1
+          ]
+        },
+        {
+          "localized_name": "TOTAL",
+          "name": "TOTAL",
+          "type": "INT",
+          "links": null
+        }
+      ],
+      "title": "1 · Prompt sequence (choose the prompts folder)",
+      "widgets_values": [
+        "sequence",
+        "",
+        false,
+        "all",
+        "natural",
+        "",
+        ""
+      ],
+      "widgets_values_named": {
+        "output_method": "sequence",
+        "directory": "",
+        "include_subfolders": false,
+        "file_types": "all",
+        "sort_order": "natural",
+        "prompt_directory": "",
+        "iseq_loader_dombox": ""
+      }
+    },
+    {
+      "id": 3,
+      "type": "ImageSeqQueuer",
+      "pos": [
+        1001,
+        0
+      ],
+      "size": [
+        370,
+        520
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfyui-imagesequencer",
+        "ver": "13cc147043c991fc5115532bfa931ba8460e4c8a",
+        "Node name for S&R": "ImageSeqQueuer"
+      },
+      "inputs": [
+        {
+          "localized_name": "index",
+          "name": "index",
+          "type": "INT",
+          "widget": {
+            "name": "index"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "delay_sec",
+          "name": "delay_sec",
+          "type": "FLOAT",
+          "widget": {
+            "name": "delay_sec"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "uniform_max_side",
+          "name": "uniform_max_side",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "uniform_max_side"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "target_max_side",
+          "name": "target_max_side",
+          "type": "INT",
+          "widget": {
+            "name": "target_max_side"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "proportional_only",
+          "name": "proportional_only",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "proportional_only"
+          },
+          "link": null
+        },
+        {
+          "label": "sequence / image_1",
+          "localized_name": "sequence / image_1",
+          "name": "sequence_image_1",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        },
+        {
+          "label": "sequence / image_2",
+          "localized_name": "sequence / image_2",
+          "name": "sequence_image_2",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        },
+        {
+          "label": "sequence / image_3",
+          "localized_name": "sequence / image_3",
+          "name": "sequence_image_3",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        },
+        {
+          "label": "sequence / image_4",
+          "localized_name": "sequence / image_4",
+          "name": "sequence_image_4",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        },
+        {
+          "label": "sequence / image_5",
+          "localized_name": "sequence / image_5",
+          "name": "sequence_image_5",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        },
+        {
+          "label": "prompts",
+          "localized_name": "prompts",
+          "name": "prompts",
+          "shape": 7,
+          "type": "STRING",
+          "link": 1
+        },
+        {
+          "localized_name": "total",
+          "name": "total",
+          "shape": 7,
+          "type": "INT",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "IMAGE_1",
+          "name": "IMAGE_1",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "IMAGE_2",
+          "name": "IMAGE_2",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "IMAGE_3",
+          "name": "IMAGE_3",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "IMAGE_4",
+          "name": "IMAGE_4",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "IMAGE_5",
+          "name": "IMAGE_5",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "PROMPT",
+          "name": "PROMPT",
+          "type": "STRING",
+          "links": [
+            18
+          ]
+        },
+        {
+          "localized_name": "INDEX",
+          "name": "INDEX",
+          "type": "INT",
+          "links": [
+            10
+          ]
+        },
+        {
+          "localized_name": "MAX_TOTAL",
+          "name": "MAX_TOTAL",
+          "type": "INT",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "title": "2 · Queue all / Hold / checkpoint 💾 🚩",
+      "widgets_values": [
+        0,
+        0,
+        false,
+        1024,
+        true,
+        ""
+      ],
+      "widgets_values_named": {
+        "index": 0,
+        "delay_sec": 0,
+        "uniform_max_side": false,
+        "target_max_side": 1024,
+        "proportional_only": true,
+        "iseq_queuer_dombox": ""
+      }
+    },
+    {
+      "id": 7,
+      "type": "ImageSeqTimer",
+      "pos": [
+        1420.8719877929689,
+        243
+      ],
+      "size": [
+        280,
+        214
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfyui-imagesequencer",
+        "ver": "13cc147043c991fc5115532bfa931ba8460e4c8a",
+        "Node name for S&R": "ImageSeqTimer",
+        "activeColor": "#FFFFFF",
+        "displayMode": "COMPUTE"
+      },
+      "inputs": [
+        {
+          "localized_name": "total_counts",
+          "name": "total_counts",
+          "type": "INT",
+          "widget": {
+            "name": "total_counts"
+          },
+          "link": 11
+        },
+        {
+          "localized_name": "passthrough",
+          "name": "passthrough",
+          "shape": 7,
+          "type": "*",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "PASSTHROUGH",
+          "name": "PASSTHROUGH",
+          "type": "*",
+          "links": null
+        }
+      ],
+      "widgets_values": [
+        0,
+        ""
+      ],
+      "widgets_values_named": {
+        "total_counts": 0,
+        "iseq_timer_dombox": ""
+      }
+    },
+    {
+      "id": 8,
+      "type": "ImageSeqViewer",
+      "pos": [
+        1750.7439755859377,
+        0
+      ],
+      "size": [
+        500,
+        636
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfyui-imagesequencer",
+        "ver": "13cc147043c991fc5115532bfa931ba8460e4c8a",
+        "Node name for S&R": "ImageSeqViewer",
+        "userLocked": false,
+        "compareMode": "wipe",
+        "splitRatio": 0.5
+      },
+      "inputs": [
+        {
+          "localized_name": "image_a",
+          "name": "image_a",
+          "type": "IMAGE",
+          "link": 20
+        },
+        {
+          "localized_name": "image_b",
+          "name": "image_b",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 23
+        },
+        {
+          "localized_name": "directory",
+          "name": "directory",
+          "shape": 7,
+          "type": "STRING",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "IMAGE",
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "title": "3 · Review: filmstrip, flags, A/B wipe",
+      "widgets_values": [
+        ""
+      ],
+      "widgets_values_named": {
+        "iseq_viewer_dombox": ""
+      }
+    },
+    {
+      "id": 9,
+      "type": "ImageSeqSaver",
+      "pos": [
+        2300.6159633789066,
+        0
+      ],
+      "size": [
+        370,
+        636
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfyui-imagesequencer",
+        "ver": "13cc147043c991fc5115532bfa931ba8460e4c8a",
+        "Node name for S&R": "ImageSeqSaver",
+        "iseq_saver_active_tab": "history"
+      },
+      "inputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "localized_name": "directory",
+          "name": "directory",
+          "type": "STRING",
+          "widget": {
+            "name": "directory"
+          },
+          "link": 3
+        },
+        {
+          "localized_name": "index",
+          "name": "index",
+          "type": "INT",
+          "widget": {
+            "name": "index"
+          },
+          "link": 10
+        },
+        {
+          "localized_name": "counter",
+          "name": "counter",
+          "type": "INT",
+          "widget": {
+            "name": "counter"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "prefix",
+          "name": "prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "prefix"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "suffix",
+          "name": "suffix",
+          "type": "STRING",
+          "widget": {
+            "name": "suffix"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "filename_template",
+          "name": "filename_template",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_template"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "embed_text",
+          "name": "embed_text",
+          "type": "STRING",
+          "widget": {
+            "name": "embed_text"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "overwrite_mode",
+          "name": "overwrite_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "overwrite_mode"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "format",
+          "name": "format",
+          "type": "COMBO",
+          "widget": {
+            "name": "format"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "quality",
+          "name": "quality",
+          "type": "INT",
+          "widget": {
+            "name": "quality"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "save_workflow",
+          "name": "save_workflow",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "save_workflow"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "state_json",
+          "name": "state_json",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "state_json"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "IMAGE",
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "localized_name": "REPORT",
+          "name": "REPORT",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "title": "4 · Save by prompt name + embed prompt",
+      "widgets_values": [
+        "",
+        0,
+        1,
+        "images/%date/%source_folder",
+        "_txt2img",
+        "%prompt_name%suffix",
+        "%copyright %year %user | %prompt_name | %prompt",
+        "unique",
+        "png",
+        95,
+        false,
+        "{\"source_label\":\"\",\"fields\":{\"file_name\":true,\"file_type\":true,\"location\":true,\"full_path\":false,\"resolution\":true,\"file_size\":true,\"created\":true,\"color_mode\":false,\"status_text\":true,\"saved_count\":true,\"skipped_count\":true,\"completed_count\":false,\"completed_text\":true,\"index\":false,\"counter\":true,\"total_text\":false,\"overwrite_mode\":false,\"format\":false,\"quality\":false,\"save_workflow\":false,\"extra_info\":false},\"na_text\":\"n/a\",\"resolution_unit\":\"pixels\",\"total\":0,\"counter_next\":1,\"overwrite_mode_override\":\"\",\"history\":[],\"base\":{\"saved\":0,\"skipped\":0,\"completed\":0}}",
+        ""
+      ],
+      "widgets_values_named": {
+        "directory": "",
+        "index": 0,
+        "counter": 1,
+        "prefix": "images/%date/%source_folder",
+        "suffix": "_txt2img",
+        "filename_template": "%prompt_name%suffix",
+        "embed_text": "%copyright %year %user | %prompt_name | %prompt",
+        "overwrite_mode": "unique",
+        "format": "png",
+        "quality": 95,
+        "save_workflow": false,
+        "state_json": "{\"source_label\":\"\",\"fields\":{\"file_name\":true,\"file_type\":true,\"location\":true,\"full_path\":false,\"resolution\":true,\"file_size\":true,\"created\":true,\"color_mode\":false,\"status_text\":true,\"saved_count\":true,\"skipped_count\":true,\"completed_count\":false,\"completed_text\":true,\"index\":false,\"counter\":true,\"total_text\":false,\"overwrite_mode\":false,\"format\":false,\"quality\":false,\"save_workflow\":false,\"extra_info\":false},\"na_text\":\"n/a\",\"resolution_unit\":\"pixels\",\"total\":0,\"counter_next\":1,\"overwrite_mode_override\":\"\",\"history\":[],\"base\":{\"saved\":0,\"skipped\":0,\"completed\":0}}",
+        "iseq_saver_dombox": ""
+      }
+    },
+    {
+      "id": 15,
+      "type": "b73b19c9-91f6-49c1-a39c-38f107fe9f54",
+      "pos": [
+        1420.8719877929689,
+        0
+      ],
+      "size": [
+        280,
+        144.00000832297576
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.50.0",
+        "previewExposures": []
+      },
+      "inputs": [
+        {
+          "localized_name": "text",
+          "name": "text",
+          "type": "STRING",
+          "widget": {
+            "name": "text"
+          },
+          "link": 18
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            20
+          ]
+        },
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            23
+          ]
+        }
+      ],
+      "widgets_values": [
+        ""
+      ],
+      "widgets_values_named": {
+        "text": ""
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      3,
+      3,
+      10,
+      "STRING"
+    ],
+    [
+      2,
+      2,
+      2,
+      8,
+      2,
+      "STRING"
+    ],
+    [
+      3,
+      2,
+      2,
+      9,
+      1,
+      "STRING"
+    ],
+    [
+      9,
+      8,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      10,
+      3,
+      6,
+      9,
+      2,
+      "INT"
+    ],
+    [
+      11,
+      3,
+      7,
+      7,
+      0,
+      "INT"
+    ],
+    [
+      18,
+      3,
+      5,
+      15,
+      0,
+      "STRING"
+    ],
+    [
+      20,
+      15,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ],
+    [
+      23,
+      15,
+      1,
+      8,
+      1,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "definitions": {
+    "subgraphs": [
+      {
+        "id": "b73b19c9-91f6-49c1-a39c-38f107fe9f54",
+        "version": 1,
+        "state": {
+          "lastGroupId": 0,
+          "lastNodeId": 15,
+          "lastLinkId": 23,
+          "lastRerouteId": 0
+        },
+        "revision": 0,
+        "config": {},
+        "name": "New Subgraph",
+        "inputNode": {
+          "id": -10,
+          "bounding": [
+            1267.8719877929689,
+            338.1125024547577,
+            128,
+            100
+          ]
+        },
+        "outputNode": {
+          "id": -20,
+          "bounding": [
+            2348.9805,
+            344.1125024547577,
+            128,
+            88
+          ]
+        },
+        "inputs": [
+          {
+            "id": "8b3e7582-19b7-44a0-b9dc-e173f2f6d591",
+            "name": "text",
+            "type": "STRING",
+            "linkIds": [
+              4
+            ],
+            "localized_name": "text",
+            "pos": [
+              1395.8719826299464,
+              368.11249212871286
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "id": "6d02548a-7805-4ed7-89c0-01478c52d808",
+            "name": "images",
+            "type": "IMAGE",
+            "linkIds": [
+              6
+            ],
+            "localized_name": "images",
+            "pos": [
+              2348.9805,
+              374.11249832433896
+            ]
+          },
+          {
+            "id": "fa1ad9b9-d99e-4fb7-ab54-c9f419759a1d",
+            "name": "IMAGE",
+            "type": "IMAGE",
+            "linkIds": [
+              22
+            ],
+            "pos": [
+              2348.9805,
+              394.1125024547577
+            ]
+          }
+        ],
+        "widgets": [],
+        "nodes": [
+          {
+            "id": 4,
+            "type": "EmptyImage",
+            "pos": [
+              1455.8719334283965,
+              -13.22500000000003
+            ],
+            "size": [
+              426,
+              145.9999897993894
+            ],
+            "flags": {},
+            "order": 0,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "EmptyImage"
+            },
+            "inputs": [
+              {
+                "localized_name": "width",
+                "name": "width",
+                "type": "INT",
+                "widget": {
+                  "name": "width"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "height",
+                "name": "height",
+                "type": "INT",
+                "widget": {
+                  "name": "height"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "batch_size",
+                "name": "batch_size",
+                "type": "INT",
+                "widget": {
+                  "name": "batch_size"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "color",
+                "name": "color",
+                "type": "INT",
+                "widget": {
+                  "name": "color"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  12
+                ]
+              }
+            ],
+            "title": "Native sample scene · sky (replace with your model chain)",
+            "widgets_values": [
+              1024,
+              640,
+              1,
+              8893910
+            ],
+            "widgets_values_named": {
+              "width": 1024,
+              "height": 640,
+              "batch_size": 1,
+              "color": 8893910
+            }
+          },
+          {
+            "id": 10,
+            "type": "EmptyImage",
+            "pos": [
+              1456.7581104125977,
+              195.00000163650517
+            ],
+            "size": [
+              425.1138773803712,
+              146.000013092041
+            ],
+            "flags": {},
+            "order": 1,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "EmptyImage"
+            },
+            "inputs": [
+              {
+                "localized_name": "width",
+                "name": "width",
+                "type": "INT",
+                "widget": {
+                  "name": "width"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "height",
+                "name": "height",
+                "type": "INT",
+                "widget": {
+                  "name": "height"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "batch_size",
+                "name": "batch_size",
+                "type": "INT",
+                "widget": {
+                  "name": "batch_size"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "color",
+                "name": "color",
+                "type": "INT",
+                "widget": {
+                  "name": "color"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  13
+                ]
+              }
+            ],
+            "title": "Native sample scene · meadow",
+            "widgets_values": [
+              1024,
+              190,
+              1,
+              4881497
+            ],
+            "widgets_values_named": {
+              "width": 1024,
+              "height": 190,
+              "batch_size": 1,
+              "color": 4881497
+            }
+          },
+          {
+            "id": 11,
+            "type": "EmptyImage",
+            "pos": [
+              1455.8719877929689,
+              403.2250032730103
+            ],
+            "size": [
+              425.99999999999994,
+              146.00001309204097
+            ],
+            "flags": {},
+            "order": 2,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "EmptyImage"
+            },
+            "inputs": [
+              {
+                "localized_name": "width",
+                "name": "width",
+                "type": "INT",
+                "widget": {
+                  "name": "width"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "height",
+                "name": "height",
+                "type": "INT",
+                "widget": {
+                  "name": "height"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "batch_size",
+                "name": "batch_size",
+                "type": "INT",
+                "widget": {
+                  "name": "batch_size"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "color",
+                "name": "color",
+                "type": "INT",
+                "widget": {
+                  "name": "color"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  14
+                ]
+              }
+            ],
+            "title": "Native sample scene · sun",
+            "widgets_values": [
+              150,
+              150,
+              1,
+              15909198
+            ],
+            "widgets_values_named": {
+              "width": 150,
+              "height": 150,
+              "batch_size": 1,
+              "color": 15909198
+            }
+          },
+          {
+            "id": 12,
+            "type": "ImageCompositeMasked",
+            "pos": [
+              1948.2930000000001,
+              -13.22500000000003
+            ],
+            "size": [
+              340.6875,
+              158
+            ],
+            "flags": {},
+            "order": 3,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "ImageCompositeMasked"
+            },
+            "inputs": [
+              {
+                "localized_name": "destination",
+                "name": "destination",
+                "type": "IMAGE",
+                "link": 12
+              },
+              {
+                "localized_name": "source",
+                "name": "source",
+                "type": "IMAGE",
+                "link": 13
+              },
+              {
+                "localized_name": "x",
+                "name": "x",
+                "type": "INT",
+                "widget": {
+                  "name": "x"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "y",
+                "name": "y",
+                "type": "INT",
+                "widget": {
+                  "name": "y"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "resize_source",
+                "name": "resize_source",
+                "type": "BOOLEAN",
+                "widget": {
+                  "name": "resize_source"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "mask",
+                "name": "mask",
+                "shape": 7,
+                "type": "MASK",
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  16
+                ]
+              }
+            ],
+            "title": "Native sample scene · compose meadow",
+            "widgets_values": [
+              0,
+              450,
+              false
+            ],
+            "widgets_values_named": {
+              "x": 0,
+              "y": 450,
+              "resize_source": false
+            }
+          },
+          {
+            "id": 13,
+            "type": "ImageCompositeMasked",
+            "pos": [
+              1948.2930000000001,
+              209.9740427246092
+            ],
+            "size": [
+              340.6875,
+              158
+            ],
+            "flags": {},
+            "order": 4,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "ImageCompositeMasked"
+            },
+            "inputs": [
+              {
+                "localized_name": "destination",
+                "name": "destination",
+                "type": "IMAGE",
+                "link": 16
+              },
+              {
+                "localized_name": "source",
+                "name": "source",
+                "type": "IMAGE",
+                "link": 14
+              },
+              {
+                "localized_name": "x",
+                "name": "x",
+                "type": "INT",
+                "widget": {
+                  "name": "x"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "y",
+                "name": "y",
+                "type": "INT",
+                "widget": {
+                  "name": "y"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "resize_source",
+                "name": "resize_source",
+                "type": "BOOLEAN",
+                "widget": {
+                  "name": "resize_source"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "mask",
+                "name": "mask",
+                "shape": 7,
+                "type": "MASK",
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  17
+                ]
+              }
+            ],
+            "title": "Native sample scene · compose sun",
+            "widgets_values": [
+              760,
+              70,
+              false
+            ],
+            "widgets_values_named": {
+              "x": 760,
+              "y": 70,
+              "resize_source": false
+            }
+          },
+          {
+            "id": 14,
+            "type": "ImageBlur",
+            "pos": [
+              1948.2930000000001,
+              433.17308544921843
+            ],
+            "size": [
+              340.6875,
+              90
+            ],
+            "flags": {},
+            "order": 5,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "ImageBlur"
+            },
+            "inputs": [
+              {
+                "localized_name": "image or mask",
+                "name": "image",
+                "type": "IMAGE,MASK",
+                "link": 17
+              },
+              {
+                "localized_name": "blur_radius",
+                "name": "blur_radius",
+                "type": "INT",
+                "widget": {
+                  "name": "blur_radius"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "sigma",
+                "name": "sigma",
+                "type": "FLOAT",
+                "widget": {
+                  "name": "sigma"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "blurred",
+                "name": "blurred",
+                "type": "IMAGE",
+                "links": [
+                  15
+                ]
+              }
+            ],
+            "title": "Native soften sample scene",
+            "widgets_values": [
+              18,
+              6
+            ],
+            "widgets_values_named": {
+              "blur_radius": 18,
+              "sigma": 6
+            }
+          },
+          {
+            "id": 6,
+            "type": "ImageInvert",
+            "pos": [
+              1951.5898750000001,
+              588.3721281738276
+            ],
+            "size": [
+              337.390625,
+              43.627871826172395
+            ],
+            "flags": {},
+            "order": 7,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "ImageInvert"
+            },
+            "inputs": [
+              {
+                "localized_name": "image",
+                "name": "image",
+                "type": "IMAGE",
+                "link": 7
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  22
+                ]
+              }
+            ],
+            "title": "Native A/B variant for Viewer"
+          },
+          {
+            "id": 5,
+            "type": "TextOverlay",
+            "pos": [
+              1455.8719877929689,
+              611.4500049095154
+            ],
+            "size": [
+              425.11387738037115,
+              208
+            ],
+            "flags": {},
+            "order": 6,
+            "mode": 0,
+            "properties": {
+              "cnr_id": "comfy-core",
+              "ver": "0.50.0",
+              "Node name for S&R": "TextOverlay"
+            },
+            "inputs": [
+              {
+                "localized_name": "images",
+                "name": "images",
+                "type": "IMAGE",
+                "link": 15
+              },
+              {
+                "localized_name": "text",
+                "name": "text",
+                "type": "STRING",
+                "widget": {
+                  "name": "text"
+                },
+                "link": 4
+              },
+              {
+                "localized_name": "font_size",
+                "name": "font_size",
+                "type": "FLOAT",
+                "widget": {
+                  "name": "font_size"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "color",
+                "name": "color",
+                "type": "COLOR",
+                "widget": {
+                  "name": "color"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "position",
+                "name": "position",
+                "type": "COMBO",
+                "widget": {
+                  "name": "position"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "align",
+                "name": "align",
+                "type": "COMBO",
+                "widget": {
+                  "name": "align"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "outline",
+                "name": "outline",
+                "type": "BOOLEAN",
+                "widget": {
+                  "name": "outline"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "images",
+                "name": "images",
+                "type": "IMAGE",
+                "links": [
+                  6,
+                  7
+                ]
+              }
+            ],
+            "title": "Native prompt strip (small, bottom)",
+            "widgets_values": [
+              "",
+              3,
+              "#ffffff",
+              "bottom",
+              "left",
+              true
+            ],
+            "widgets_values_named": {
+              "text": "",
+              "font_size": 3,
+              "color": "#ffffff",
+              "position": "bottom",
+              "align": "left",
+              "outline": true
+            }
+          }
+        ],
+        "groups": [],
+        "links": [
+          {
+            "id": 12,
+            "origin_id": 4,
+            "origin_slot": 0,
+            "target_id": 12,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 13,
+            "origin_id": 10,
+            "origin_slot": 0,
+            "target_id": 12,
+            "target_slot": 1,
+            "type": "IMAGE"
+          },
+          {
+            "id": 16,
+            "origin_id": 12,
+            "origin_slot": 0,
+            "target_id": 13,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 14,
+            "origin_id": 11,
+            "origin_slot": 0,
+            "target_id": 13,
+            "target_slot": 1,
+            "type": "IMAGE"
+          },
+          {
+            "id": 17,
+            "origin_id": 13,
+            "origin_slot": 0,
+            "target_id": 14,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 7,
+            "origin_id": 5,
+            "origin_slot": 0,
+            "target_id": 6,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 15,
+            "origin_id": 14,
+            "origin_slot": 0,
+            "target_id": 5,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 6,
+            "origin_id": 5,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 22,
+            "origin_id": 6,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 1,
+            "type": "IMAGE"
+          },
+          {
+            "id": 4,
+            "origin_id": -10,
+            "origin_slot": 0,
+            "target_id": 5,
+            "target_slot": 1,
+            "type": "STRING"
+          }
+        ],
+        "extra": {}
+      }
+    ]
+  },
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9090909090909091,
+      "offset": [
+        23.634815908121702,
+        381.800468312538
+      ]
+    }
+  },
+  "version": 0.4
+}

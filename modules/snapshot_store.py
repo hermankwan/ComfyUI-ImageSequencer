@@ -2,7 +2,7 @@
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend
-# @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
+# @version v1.1.1.20261228.1 | @date 2026-12-28 | total_counts params, date_override dropped, atomic lock retry
 
 from __future__ import annotations
 
@@ -14,9 +14,19 @@ import threading
 from datetime import datetime
 import time
 import unicodedata
-import uuid
 from pathlib import Path
 from typing import Any
+
+try:
+    from .atomic_file import write_text_atomic
+except ImportError:  # Standalone load: unit tests exec this file directly.
+    import importlib.util as _ilu
+
+    _atomic_spec = _ilu.spec_from_file_location(
+        "_iseq_atomic_file", Path(__file__).with_name("atomic_file.py"))
+    _atomic_mod = _ilu.module_from_spec(_atomic_spec)
+    _atomic_spec.loader.exec_module(_atomic_mod)
+    write_text_atomic = _atomic_mod.write_text_atomic
 
 SCHEMA = 2
 SECTIONS = ("queuer", "loader", "viewer", "saver", "timer")
@@ -217,14 +227,13 @@ _MEMBER_PARAM_SPECS: dict[str, dict[str, tuple]] = {
         "prefix": ("string", 4096),
         "suffix": ("string", 4096),
         "filename_template": ("string", 4096),
-        "date_override": ("string", 4096),
+        "embed_text": ("string", 100000),
+        "overwrite_mode": ("enum", ("unique", "overwrite", "skip")),
         "format": ("enum", ("original", "png", "jpg", "webp")),
         "quality": ("int", 1, 100),
         "save_workflow": ("bool",),
-        "overwrite_mode": ("enum", ("unique", "overwrite", "skip")),
-        "embed_text": ("string", 100000),
     },
-    "timer": {"total_images": ("int", 0, 999999)},
+    "timer": {"total_counts": ("int", 0, 999999)},
     "viewer": {"compare_mode": ("enum", ("off", "wipe", "toggle"))},
 }
 
@@ -233,6 +242,11 @@ def normalize_member_params(section: str, raw: Any = None) -> dict[str, Any]:
     specs = _MEMBER_PARAM_SPECS.get(_str(section).lower())
     if not specs or not isinstance(raw, dict):
         return {}
+    # Pre-1.1.1 snapshots froze the Timer total as total_images; a frozen
+    # Saver date_override has no spec left and is dropped by the whitelist.
+    if _str(section).lower() == "timer" and "total_counts" not in raw \
+            and "total_images" in raw:
+        raw = {**raw, "total_counts": raw["total_images"]}
     out: dict[str, Any] = {}
     for key, spec in specs.items():
         if key not in raw:
@@ -901,16 +915,12 @@ def check_expected_version(doc: dict[str, Any], expected: Any) -> tuple[bool, in
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    try:
-        tmp.write_text(json.dumps(slim_snapshot_doc(payload), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Retried replace rides out brief Windows locks (WinError 5/32/33);
+    # a snapshot that still cannot be written raises, never silently lost.
+    write_text_atomic(
+        path,
+        json.dumps(slim_snapshot_doc(payload), ensure_ascii=False, separators=(",", ":")),
+    )
 
 
 class SnapshotStore:

@@ -42,13 +42,13 @@
   * 在 `TOTAL` / `ETA` 模式下，单击运行中状态会触发短促闪烁反馈。
 * **底部计数器区域：** 主要用于状态与进度只读展示。
 
-### 3.2 `total_images` 与 `passthrough`
-`ImageSeq Timer` 输入：`total_images`（`INT`，默认 `0`）与可选 ANY 透传 `passthrough`，原样输出到 `PASSTHROUGH`，方便把 Timer 串进任意链条；透传不改变成员判定、不进快照。
-* **`0` / 计数 `[0/0]`：** 新建 Timer 的 `total_images` 为 `0`、计数 `[0/0]`。只要 `total_images` 为 `0` 且无任何连线（非成员、非直连 Loader `TOTAL`、非第三方），直接运行一次时参数值本身自动跳为 `1` 并保留，此后按手动值 `1` 对待（重置后空闲 `[0/1]`，断开连线也回落 `1`），计数 `[1/1]`；默认 `0`、手动改回的 `0`、旧工作流存档的 `0` 一律如此。连第三方 total 节点时采用连线值作分母逐 prompt 计数（见下），不改写参数值；成员（连 Queuer）与直连 Loader `TOTAL` 同样不改写参数值。
+### 3.2 `total_counts` 与 `passthrough`
+`ImageSeq Timer` 输入：`total_counts`（`INT`，默认 `0`）与可选 ANY 透传 `passthrough`，原样输出到 `PASSTHROUGH`，方便把 Timer 串进任意链条；透传不改变成员判定、不进快照。
+* **`0` / 计数 `[0/0]`：** 新建 Timer 的 `total_counts` 为 `0`、计数 `[0/0]`。只要 `total_counts` 为 `0` 且无任何连线（非成员、非直连 Loader `TOTAL`、非第三方），直接运行一次时参数值本身自动跳为 `1` 并保留，此后按手动值 `1` 对待（重置后空闲 `[0/1]`，断开连线也回落 `1`），计数 `[1/1]`；默认 `0`、手动改回的 `0`、旧工作流存档的 `0` 一律如此。连第三方 total 节点时采用连线值作分母逐 prompt 计数（见下），不改写参数值；成员（连 Queuer）与直连 Loader `TOTAL` 同样不改写参数值。
 * **手动设 `N > 0`：** 多 prompt 批次计数：空闲 `[0/N]`，逐个 prompt 递增，超额自动开新一轮，手动值保留不被改写。手动改回 `0`：计数归零 `[0/0]`，下次无连线直接运行时与默认 `0` 一样自动跳 `1`，计数 `[1/1]`。
-* **直连 Loader `TOTAL`：** 只有 `total_images` 直连 ImageSeq Loader 的 `TOTAL` 才按 batch 张数处理：计数跟随 Loader 序列总数（空闲 `[0/N]`，序列变化即跟随）。`output_method = image` 时整个 batch 在一个 prompt 内完成、无逐张进度，运行即显示满格 `[N/N]`（运行色），完成变绿，中断/错误保留 `[N/N]` 变黄/红，此类 batch 的 ETA 保持 `--:--:--`；`sequence` 时逐 prompt 跳计数。无 Queuer、非成员同样生效，不进快照。
-* **连第三方 total：** 任意能提供图片数量的第三方节点（例如 SequentialImageLoader 一类节点的 total `INT` 输出）、reroute 或数学节点连到 `total_images`，通用模式即以连线值 `N` 为分母逐 prompt 计数 `[x/N]`，参数值不被改写、手动值保留作断开回落。空闲时能从上游同名 / total 类 widget 或已知输出推断出 `N` 就显示 `[0/N]` 并跟随 widget 变化；推断不到时（例如总数要扫描文件夹才算得出）空闲显示 `[0/0]`，首个 prompt 执行回传实际连线值后即校正为 `[1/N]`，此后记住该连线值，重置或重连同一上游时空闲 `[0/N]`（上游数量已变化则下次执行再校正）。连线值为 `0` 或无效时按单次 `[1/1]`。经 reroute / 数学节点转接 Loader `TOTAL` 也按第三方逐 prompt 计数，不作 `image` batch 满格；batch 满格只认直连。
-* **连接 / 断开：** 断开连线值回落到手动值（从未自动跳过即 `0`，下次无连线直跑再跳 `1`；已自动跳 `1` 则回落 `1`）。中断或完成状态下手动连接 `total_images` 会重置初始化、三时钟归零，准备新一轮计时：能推断 / 已记住连线值时 `[0/N]`，推断不到的第三方先 `[0/0]`、首帧校正 `[1/N]`；随工作流恢复的既有连线不触发重置，不会清掉断点。运行中连接/断开不打断在飞计时与计数，断开回落从下一 prompt / 下一轮起生效。
+* **直连 Loader `TOTAL`：** 只有 `total_counts` 直连 ImageSeq Loader 的 `TOTAL` 才按 batch 张数处理：计数跟随 Loader 序列总数（空闲 `[0/N]`，序列变化即跟随）。`output_method = image` 时整个 batch 在一个 prompt 内完成、无逐张进度，运行即显示满格 `[N/N]`（运行色），完成变绿，中断/错误保留 `[N/N]` 变黄/红，此类 batch 的 ETA 保持 `--:--:--`；`sequence` 时逐 prompt 跳计数。无 Queuer、非成员同样生效，不进快照。
+* **连第三方 total：** 任意能提供图片数量的第三方节点（例如 SequentialImageLoader 一类节点的 total `INT` 输出）、reroute 或数学节点连到 `total_counts`，通用模式即以连线值 `N` 为分母逐 prompt 计数 `[x/N]`，参数值不被改写、手动值保留作断开回落。空闲时能从上游同名 / total 类 widget 或已知输出推断出 `N` 就显示 `[0/N]` 并跟随 widget 变化；推断不到时（例如总数要扫描文件夹才算得出）空闲显示 `[0/0]`，首个 prompt 执行回传实际连线值后即校正为 `[1/N]`，此后记住该连线值，重置或重连同一上游时空闲 `[0/N]`（上游数量已变化则下次执行再校正）。连线值为 `0` 或无效时按单次 `[1/1]`。经 reroute / 数学节点转接 Loader `TOTAL` 也按第三方逐 prompt 计数，不作 `image` batch 满格；batch 满格只认直连。
+* **连接 / 断开：** 断开连线值回落到手动值（从未自动跳过即 `0`，下次无连线直跑再跳 `1`；已自动跳 `1` 则回落 `1`）。中断或完成状态下手动连接 `total_counts` 会重置初始化、三时钟归零，准备新一轮计时：能推断 / 已记住连线值时 `[0/N]`，推断不到的第三方先 `[0/0]`、首帧校正 `[1/N]`；随工作流恢复的既有连线不触发重置，不会清掉断点。运行中连接/断开不打断在飞计时与计数，断开回落从下一 prompt / 下一轮起生效。
 * **断点续跑：** 当与 `ImageSeq Queuer` 联动且从中间步数恢复时，计时器会按剩余步数调整进度与 `ETA` 估算跨度。
 * **计数与时钟解耦：** 通用模式下暂停 COMPUTE 或双击清时钟都不改变 `[x/N]`——计数是工作流事实，时钟是你的测量窗口；运行中双击后 ETA 只用新时钟窗口内完整完成的项估算。
 
@@ -63,4 +63,4 @@
 ### 4.2 与一般图生图工作流的通用性与兼容性
 * **无需 `ImageSeq Queuer` 也能用：** 在标准图生图、文生图或第三方工作流中，它自动挂接 ComfyUI 的 `executing`、`execution_success`、`execution_error`、`execution_interrupted` 事件并辅以 `/prompt` 轮询。
 * **非侵入放置：** 不要求连接 `IMAGE` 线，可直接放进现有图生图图里而不改采样或图像连线；也可把任意连线经 `passthrough` → `PASSTHROUGH` 串过 Timer 放在链条中间。
-* **成员参数进快照：** 成员 Timer 按定义即由 Queuer `MAX_TOTAL` 连入 `total_images`，而连线 total 永不存入快照，因此成员期间 Timer 没有参数以快照为准，分母跟随 Queuer 的有效总数。你手动设的 `total_images` 值留在 widget 中作断开回落，通用模式下保持 ComfyUI 原生语义。无连线直跑时 total 为 0 跳 `1` 的既定例外不变。
+* **成员参数进快照：** 成员 Timer 按定义即由 Queuer `MAX_TOTAL` 连入 `total_counts`，而连线 total 永不存入快照，因此成员期间 Timer 没有参数以快照为准，分母跟随 Queuer 的有效总数。你手动设的 `total_counts` 值留在 widget 中作断开回落，通用模式下保持 ComfyUI 原生语义。无连线直跑时 total 为 0 跳 `1` 的既定例外不变。
