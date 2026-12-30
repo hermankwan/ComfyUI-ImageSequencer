@@ -1,72 +1,133 @@
-# ImageSeq Loader User Guide (English)
+# ImageSeq Loader — User Guide
 
 ![ImageSeq Loader node UI](../assets/imgseq_loader_ui.png)
 
-## 1. Role and Core Functionality
-**ImageSeq Loader** (node `ImageSeqLoader`, category `image/sequencer`) is the sequence entry and file-list generator node in **ComfyUI-ImageSequencer**. It scans a target directory or accepts uploaded/dropped images, filters and sorts them, and outputs a structured sequence JSON string, image count, normalized directory path, and—when enabled via `output_method`—an `IMAGE` output.
+## What it does
 
----
+Loads the material for a batch:
 
-## 2. Interface, Slots, and Parameters
+- an image folder (or picked/dropped files), and
+- a prompt sequence (always available, alongside images).
 
-### 2.1 Output Slots
-* **SEQUENCE (`STRING`):** JSON-encoded list of sequence item objects containing `index`, `path`, `source_dir`, `filename`, `source_type`, and `size_bytes` (used by default with no `IMAGE` output unless configured otherwise).
-* **IMAGE (`IMAGE`):** Outputs image tensors when `output_method` is set to image mode; requires consistent image resolution across loaded items (a red warning is shown if a resolution mismatch is detected, recommending `SEQUENCE` or resizing before loading).
-* **DIRECTORY (`STRING`):** Normalized target directory path using forward slashes (`/`). With reference images loaded it is the image folder; in pure txt2img (no image items, prompt sequence loaded) it is the prompt folder instead, so wiring it to the Viewer/Saver `directory` input makes the prompt folder leaf the `%source_folder` value. When the prompt folder itself is named `prompts` (the shared root, not a project), `DIRECTORY` is empty.
-* **PROMPTS (`STRING`):** Prompt sequence from the prompt editor folder, always active when prompts exist; connect it to the Queuer `prompts` input (see Prompt sequences below).
-* **TOTAL (`INT`):** Total number of matched images in the current sequence (or the prompt count when no images are loaded). Wiring it directly to an ImageSeq Timer `total_counts` makes the Timer follow this count (see the Timer guide).
+One Loader can carry images, prompts, or both.
+Use more Loaders for more reference slots.
 
-### 2.2 Parameters (Widgets)
-* **output_method (Dropdown):** `sequence` (default) or `image`. The inactive `IMAGE`/`SEQUENCE` output is greyed and refuses new links, so the wrong output cannot be wired for the mode; switching the method never disconnects an existing link, and a still-connected inactive output blocks the run with an explicit error until disconnected or the method is switched back.
-* **directory (`STRING`):** Target directory path; can be typed directly, populated via folder selection/browsing, set after uploading files/folders, or combined using `@` path syntax.
-* **include_subfolders (`BOOLEAN`):** Controls whether subfolders are scanned recursively; defaults to `false`.
-  * If the folder root has no images but subfolders do and `include_subfolders` is off, the Loader warns `No images in the folder root. N image(s) found in subfolders.` and shows an **Include subfolders & reload** button; clicking it turns `include_subfolders` on and reloads the same folder. Unreferenced scoped uploads are cleaned up on reload so `input/iseq` does not accumulate stale copies.
-* **file_types (Dropdown):** Filters image files by extension: `all`, `png`, `jpg`, `webp`, `bmp`, `gif`, `tiff` (default: `all`).
-* **sort_order (Dropdown):** Controls image ordering: `natural`, `name`, `type`, `size`, `modified_time` (default: `natural`).
+## Outputs
 
-### 2.3 Custom Controls and Status Area
-* **On-node introduction:**
-- **SEQUENCE / IMAGE:** File list only; no images are actually loaded / Batch tensor; requires matching image dimensions.
-- **Select files / folder / Drag & drop:** Direct access when available; otherwise, scoped upload to ComfyUI/input.
-- **Select Native / Server folder:** Opens the system folder picker / Browses server folders within the node.
-* **Drop Zone & Status Banner:** Accepts dropped image files or folders (light-blue dashed border; empty-state text is muted grey). While images load it shows `Images loading...`, then `N images loaded` (e.g. `5 images loaded`); empty shows `Drag & drop folder / files here`, and problems show `⚠️` error/warning notices.
-* **Reload Button (Dark Green Arrow on Right):** Enabled when a previous sequence snapshot was saved during `Clear`; clicking restores that snapshot and consumes the pending-clear marker.
-* **Browse... Menu:**
-  * **Select files...:** Reads selected files in place when their real path is available; otherwise uploads them to this workflow's scoped upload folder.
-  * **Select folder...:** Same in-place-first rule for a selected folder (respecting `include_subfolders`).
-  * **Select Native folder...:** Opens the system folder picker on the server machine. The status area stays quiet while you pick; cancelling loads nothing, and when the picker is unavailable, fails, or the browser is remote, the inline server directory browser opens instead with the reason shown.
-  * **Select Server folder...:** Opens the inline server directory browser directly, without uploading. Whichever source you choose, loading then shows `Images loading...` until `N images loaded`.
-* **Rescan:** Re-scans the current `directory` with active filter and sort parameters.
-* **Clear:** Two-stage clear. The first click marks the sequence **pending** (full file list kept in the workflow snapshot, Reload lights up); the second click removes it for good and cleans up that pending sequence's scoped uploads (files still used by the current sequence are kept). Queuer Reset never clears the Loader sequence or pending list.
-* **Hint Area / Warning Banner / Server Browser Drawer:** Shows usage notes and warning alerts (styled with a translucent yellow background and `10.5px` red text), or switches to a path bar (`GO`, `✓`, `✕`) and directory list (`..` and subfolders) when browsing server folders.
+| Output | Meaning |
+|---|---|
+| `SEQUENCE` | Ordered file list (`output_method` = `sequence`) |
+| `IMAGE` | Image batch tensor (`output_method` = `image`) |
+| `DIRECTORY` | Image folder; in pure txt2img, the prompt project folder (empty if its leaf is `prompts`) |
+| `PROMPTS` | Prompt sequence, for Queuer `prompts` |
+| `TOTAL` | Image count; prompt count when no images are loaded |
 
----
+`SEQUENCE` / `IMAGE` are mutually exclusive: the inactive
+output greys out. `PROMPTS` is always active and parallel —
+it is not part of the `output_method` choice.
 
-## 3. Package Specificity, Third-Party Compatibility, and Limitations
+## Parameters
 
-### 3.1 Package Specificity
-* `SEQUENCE` outputs a custom JSON array schema tailored for downstream nodes such as **ImageSeq Queuer**.
-* Files with a real local path are read in place, never uploaded. Only when the browser cannot expose a path are files uploaded, into the scoped folder `ComfyUI/input/iseq/<workflowUid>/<nodeUid>/ (folder selections keep their source folder below it)`, so workflows never share or clear each other's uploads. Legacy `input/iseq/n<id>` sequences still load with a migration warning; nothing is moved or deleted automatically.
+| Parameter | Default | Meaning |
+|---|---|---|
+| `output_method` | `sequence` | `sequence` = file list. `image` = batch tensor |
+| `directory` | empty | Image folder. Prompt JSON has its own folder |
+| `include_subfolders` | off | Also load images from subfolders |
+| `file_types` | `all` | Image formats to load |
+| `sort_order` | `natural` | Order of images in the sequence |
 
-### 3.2 Third-Party Compatibility
-* `IMAGE`, `TOTAL` (`INT`), and `DIRECTORY` (`STRING`) connect with compatible built-in or third-party workflow nodes (`IMAGE` requires uniform resolution).
-* `SEQUENCE` is a JSON-formatted `STRING` rather than a raw file-path list, so third-party nodes expecting plain path lists will not consume it directly.
-
-### 3.3 Current Limitations
-* **Resolution Consistency for `IMAGE` Output:** `IMAGE` output requires consistent resolution across loaded images; if a resolution mismatch is detected, use `SEQUENCE` instead or resize images before loading.
-* **Uploads & Remote Sessions:** `Select files...`, `Select folder...`, and drag-and-drop upload files into the server's `input` directory; remote browser sessions cannot directly read arbitrary local client paths, and `Select Native folder...` falls back to server directory browsing (with the reason shown) in remote environments, while `Select Server folder...` opens that browser directly.
-* **Member vs generic:** A Loader wired into a Queuer slot is a member node and its list/pending state lives in the snapshot. An unconnected Loader is generic: it rescans its `directory` widget after reload and stores no file list in the workflow file, so shared workflows carry no paths.
-* **Member parameters in the snapshot:** When this node is a member, `directory`, `include_subfolders`, `file_types`, `sort_order`, and `output_method` are stored in its snapshot section and the snapshot is authoritative. Editing one writes the live snapshot (text edits are coalesced), so reopening an unsaved workflow restores your last values instead of the widget values saved in the workflow file. Saving a checkpoint (💾) freezes a copy; editing afterwards changes only the live values, and loading the checkpoint (🚩) restores the frozen ones. Reset clears the snapshot and returns authority to the current widget values. A generic (unconnected) node never reads or writes these snapshot parameters and keeps native ComfyUI widget behaviour. Disconnecting stops snapshot writes and keeps the last value; manually reconnecting as a member keeps your current values (never flipped back by the stored section) and writes them into the snapshot, while reopening the workflow restores the snapshot values. Linked inputs always win and are never stored.
-* **Checkpoint sequence restore:** Loading a checkpoint (🚩) restores the frozen parameters and, if the live sequence was emptied (for example by accidentally turning `include_subfolders` off for a subfolder sequence), rebuilds the sequence from the frozen checkpoint manifest and revalidates it against the folder, so the Loader shows the sequence again instead of reporting none while the Queuer shows the checkpoint ready.
-* **Change Detection Granularity:** `IS_CHANGED` hashes `directory`, `include_subfolders`, `file_types`, `sort_order`, and the target directory's `st_mtime_ns` and top-level entry count; deep subfolder changes may require clicking `Rescan`.
+- Browse offers **Select Native folder...** and
+  **Select Server folder...**; drag & drop and Select files
+  also work.
+- Root has no images but subfolders do? The warning area
+  offers **Include subfolders & reload** — one click turns
+  `include_subfolders` on and reloads.
+- Files picked without a folder have no source folder:
+  `%source_folder` stays empty in the Saver.
 
 ## Prompt sequences (txt2img)
 
-Prompt JSON lives in its own folder, separate from the image `directory` (which never shows a prompt folder); choose it with the folder icon in the prompt editor below (native **Select prompts folder** picker (JSON-filtered; pick a prompt JSON file and its folder is used, with that file made current in the editor (a blank file shows blank, ready for Add)); the expand window's directory tree is the fallback and starts at the bundled `prompts` example folder): `prompts.json` with `{"version": 1, "prompts": [{"name": "...", "prompt": "..."}]}` or any other top-level prompt `.json` file — multi-entry or single-prompt `{"name": "...", "prompt": "..."}`. Every top-level prompt JSON merges into one sequence (`prompts.json` first, the rest natural-sorted); `name` is optional and names the generated image. The format is strict — unknown fields, an empty `prompt`, or a `name` unusable as a file name is rejected with the file and entry named, and such a file is not editable in the editor. `PROMPTS` is always active alongside `sequence`/`image` — there is no prompt mode to select; it carries prompts whenever the prompt folder holds prompt JSON, and whether it is used is decided by wiring it to the Queuer `prompts` input. A prompt-only setup needs no images and shows no image warning (`TOTAL` then counts prompts), and one Loader can feed both an image slot and the prompt slot. Help text lives in tooltips on each output and control (hover `SEQUENCE`, `PROMPTS`, `output_method`, the drop zone, Browse...). The blue import icon opens the **Import prompts** dialog, which converts external prompts from any source — paste text (hint: **Paste prompts here, one per line — or separate entries with a blank line or ---.**), or **Pick a file (.txt / .csv / .json)…**; in detail: paste text (one per line, blank-line blocks, or `---` between entries), or pick a `.txt`/`.csv` (`name,prompt`)/`.json` (array or `{prompts:[...]}`) file — into `prompts.json`, appended or replacing it; a failed import writes nothing, keeps the loaded prompts and toolbar usable, shows the error in the import dialog for fix-and-retry, and leaves a dismissible message in the editor (cleared by its ✕, the next action, or a later success). The reload icon re-reads the prompt JSON from disk while prompts are loaded — use it after editing the files outside ComfyUI. The clear-loaded eraser icon (next to reload) is two-stage, like image Clear: the first click parks the loaded prompts as *pending* (`Prompts: 0`, Queuer prompt count back to 0, JSON files untouched), and the reload icon — tooltip **Reload cleared prompts** while pending — or the Queuer 🚩 checkpoint flag restores them, even after closing the tab without saving and reopening. Clicking Clear a second time while pending (tooltip **Clear cleared prompts permanently**) removes them for good; neither Reload, the flag, nor reopening brings them back. Clear stays usable even when the folder fails to load, and only asks first when unsaved edits would be discarded. This is different from the trash icon, which deletes only the selected entry as an edit (written on Save). A saved checkpoint keeps its frozen prompt copy untouched, but it never resurrects permanently cleared prompts: if the checkpoint was saved with prompts, 🚩 and **Queue all** refuse to resume promptless (`Prompts cleared permanently; checkpoint cannot resume. Reset or reload the matching prompts.`) until the prompts are reloaded or the checkpoint is Reset. The selected prompt folder and file are recorded in the snapshot and restored when the workflow loads again, like the other node parameters. Prompt entries freeze into the snapshot/checkpoint with the image manifest; if the prompt JSON changed or was deleted since the checkpoint, the Loader warns on resume (changed: resume uses the current files; missing: restore the files first). The lower container is a prompt editor: entries show as a table (number, name, source file; five rows visible, alternating shading; with more than five entries the table auto-scrolls so the highlighted entry always sits on the fifth visible row, whether clicked, followed during a run, or newly added), pick an entry, edit `name`/`prompt`, and use the blue toolbar icons (open folder, new file, import, add, delete entry, save, reload, clear loaded, expand). During a run the editor follows the current prompt: the entry the Queuer dispatched is highlighted (wrapping like the Queuer) in both the in-node list and the expand editor, completion keeps the last entry, and Reset returns to the first; follow pauses while you have unsaved edits or focus in the name/prompt fields, and clicking another entry overrides until the next dispatched frame. The expand icon opens a window whose left pane is a directory tree with icon toolbars above both boxes (native picker / use-this-folder check on the left, with a folder `...` row at the top of the directory list for going up to the parent folder (tooltip **Up to parent folder**), new file / import / split / join / add / delete entry / save / clear loaded on the right, all with tooltips): navigate subfolders, click a prompt JSON file to edit its entries (the file being edited stays highlighted in the tree, and entry numbers restart at 1 for that file; the in-node list numbers the merged sequence), or click the check button to use that folder as the prompts folder. The prompt folder never falls back to the image directory or ComfyUI `input`; an unset prompt folder means no prompts. The new-file icon creates a blank valid multi-entry JSON (folder editable and the file name edited without its extension (a fixed `.json` suffix shows at the right of the field) — the yellow folder button beside `Prompt folder:` opens the native folder picker and fills the path, including an empty folder; existing names are not overwritten silently) and makes it the current file in the editor (the previous file's entry no longer stays selected) so Add creates its first entry. The save disk saves directly to the original file(s) with no dialog (the New file dialog already chooses folder and name); a multi-entry document is accepted under any `.json` name and merges like `prompts.json`. In the expand editor toolbar only (the in-node toolbar has neither), between Import and Add entry sit two blue toggle icons, split then join at its right, one at a time (off by default; the filled background shows the on state). Split (four arrows out, tooltip **Split into <name>.json files on Save (original file is deleted), by default all entries stay in one file.**) is enabled only while the current prompt file is a consolidated multi-entry file; turning it on and clicking Save writes each entry as its own `<name>.json` single-prompt file in the same folder and then deletes the original multi-entry file (for example `prompts.json` with 12 named entries becomes 12 named files), and the merged sequence is refreshed at once (single files merge in natural filename order, so the sequence order follows the file names). Splitting requires every entry to have a non-empty, unique name usable as a file name and no target file to already exist — otherwise nothing is written and the original stays intact, with the reason shown in the editor. Join (four arrows in, tooltip **Join all files as entries into the prompts.json on Save (original files are deleted).**) is enabled only while the loaded folder holds at least two valid prompt files with at least one entry between them; turning it on and clicking Save writes every file's entries, in merge order and including the current file's unsaved edits, into `prompts.json` and then deletes the other original files (for example 12 named single files become one `prompts.json` with 12 entries). If the files changed on disk since the editor loaded, or any step fails, nothing is joined or deleted and the reason shows in the editor. After a successful join only `prompts.json` remains, so the join toggle turns itself off and disables silently. The expand editor can be resized by dragging any edge or corner (the bottom-right grip also takes arrow keys when focused, Home restores the default size) and the chosen size is remembered for the next open. Inside it, drag the splitter between the entry table and the edit fields to adjust their heights (remembered too); adding an entry highlights the new last entry, `Prompts: N` updates live as entries are added or deleted, and the current-folder path is shortened only in the middle so the final folder name always shows in full. Ctrl+mouse wheel (Cmd+wheel on macOS) inside the expand editor name/prompt edit fields zooms the text between 9px and 24px and the size is remembered; a plain wheel still scrolls, and the field tooltip shows the current size. The in-node prompt editor keeps its fixed default size and is not affected by the expand editor zoom. Right-clicking the in-node name/prompt edit fields opens the browser native text menu (Undo/Cut/Copy/Paste/Select all), the same as in the expand editor. The expand editor, Import, and New prompt file dialogs never close on an outside click; only their explicit close/cancel control (or Escape) closes them, asking **Keep editing** / **Discard unsaved changes** first when there are unsaved changes. A bundled example, `prompts/prompts.json` with six named prompts, ships with the package for testing — choose the `prompts` folder in the prompt editor or copy and edit it.
+Prompts are fully separate from images: own folder, own
+editor, own file filter. Use them with images, or alone
+for pure txt2img.
 
+### Where prompts live
 
-**One prompt folder = one merged sequence.** Every prompt JSON file directly inside the selected prompt folder contributes to the single `PROMPTS` sequence: `prompts.json` first, then the other JSON files in natural filename order, with the entry order inside each file preserved. Selecting or opening one JSON file only makes it the editor's current file for editing; it does not narrow the sequence, `Prompts: N`, or the Queuer prompt count to that file. Keep unrelated projects in separate folders or subfolders (for example `Documents/prompts/project-a/` and `Documents/prompts/project-b/`) and select the project folder you want to run. JSON files inside subfolders are not included until that subfolder itself is selected; conversely, if several project JSON files sit directly in `Documents/prompts/`, selecting `Documents/prompts/` merges all of them.
+- Pick the prompt folder in the prompt editor.
+- The image `directory` never shows the prompt folder.
+- In pure txt2img, Loader `DIRECTORY` carries the prompt
+  project folder; its leaf name becomes `%source_folder`
+  (empty when the folder is the shared `prompts` root).
 
-## All-purpose batch scenarios
+### File format
 
-With `PROMPTS` wired to the Queuer, one Loader (or several) covers: (1) no reference, single/sequence prompt — pure txt2img; (2) single reference + single prompt; (3) single reference + prompt sequence; (4) reference sequence + single prompt; (5) reference sequence + prompt sequence; (6) multiple references + single prompt; (7) multiple references + prompt sequence; (8) multiple reference sequences + single prompt; (9) multiple reference sequences + prompt sequence. The longest slot sets the total and shorter slots wrap; checkpoint resume, Hold, and prompt-name saving apply to all nine.
+Strict `{name, prompt}` entries, multi-line supported:
+
+```json
+{
+  "version": 1,
+  "prompts": [
+    { "name": "scene01", "prompt": "A harbour at dawn." },
+    { "name": "scene02", "prompt": "The same harbour at dusk." }
+  ]
+}
+```
+
+| Rule | Detail |
+|---|---|
+| One file, many prompts | A `prompts.json` with many entries |
+| Many files, one prompt each | Also fine — each file is one `{"name": …, "prompt": …}` entry; they merge into one sequence |
+| Merge order | `prompts.json` first, then other files in natural sort |
+| Different projects | Put each project in its own subfolder |
+| Bad format | Rejected; the error names the file and entry |
+| `name` | Names the saved image (`%prompt_name`) |
+| Seed / negative prompt | Not in the sequence. Use your usual seed node; for a negative sequence, use a second Loader |
+
+Selecting a file in the editor only sets the file you edit.
+The sequence is still every top-level JSON in the folder.
+
+### Editor
+
+| Tool | Does |
+|---|---|
+| In-node table | 5 rows, numbered; follows and highlights the running prompt |
+| Expand window | Folder tree (top `...` row = parent folder), full editing |
+| Open / New | Pick a prompt folder / create a blank prompt file |
+| Import prompts | Paste text, or **Pick a file (.txt / .csv / .json)…** — any source, no site binding |
+| Add / Delete / Save | Edit entries; Save writes the JSON |
+| Reload | Re-read after external edits |
+| Split / Join (expand toolbar) | Split into one `<name>.json` per entry, or join all files into `prompts.json`. Original file(s) deleted on Save |
+| Clear (eraser) | Two-stage clear, below. Never deletes files |
+
+- Expand dialogs do not close on outside click.
+- Unsaved changes ask **Keep editing** / **Discard** first.
+- Expand window and text size are adjustable and remembered.
+
+### Clearing prompts (two stages)
+
+| Action | Result |
+|---|---|
+| Clear once | Prompts park as pending (`Prompts: 0`). Prompt Reload or the Queuer 🚩 flag restores them, even after an unsaved reopen |
+| Clear again while pending | Removed permanently. If a checkpoint froze those prompts, 🚩 and Queue all refuse to resume promptless until prompts are reloaded or the checkpoint is Reset |
+
+It never resumes with an empty prompt.
+Reload with prompts loaded re-reads the JSON from disk.
+
+## Common wiring
+
+| Goal | Wiring |
+|---|---|
+| Image sequence | `SEQUENCE` → Queuer `sequence / image_1` |
+| Single / batch reference | `IMAGE` → any Queuer `image_x` slot |
+| Prompts | `PROMPTS` → Queuer `prompts` |
+| Source folder | `DIRECTORY` → Saver / Viewer `directory` |
+| Count only | `TOTAL` → Timer `total_counts` |
+
+## Notes
+
+- Connected to a Queuer = member: list and prompts freeze
+  into checkpoints and resume with the run. Prompt entries
+  changed or deleted on disk after freezing warn on resume.
+- Unconnected = generic loader for any workflow.
+- A plain JSON array of file paths is also accepted as a
+  sequence by the Queuer.
