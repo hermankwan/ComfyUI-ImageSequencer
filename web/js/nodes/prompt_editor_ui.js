@@ -2,7 +2,7 @@
 // web/js/nodes/prompt_editor_ui.js
 // Prompt sequence editor view: compact editor in the Loader lower container plus expand modal.
 // @layer ui
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Import dialog wording simplified; release comment polish
+// @version v1.1.2.20261229.1 | @date 2026-12-29 | Prompt pending clear Reload/Clear states
 
 import { makeDialogResizable } from "../core/dialog_resize.js";
 import { attachEditorFontZoom } from "../core/editor_font_zoom.js";
@@ -218,7 +218,7 @@ export function createPromptEditor({ onAction } = {}) {
   const btnImport = iconBtn("import", "Import external prompts: paste text or pick a .txt/.csv/.json file; converted to prompts.json", true);
   const btnAdd = iconBtn("add", "Add entry", true);
   const btnDelete = iconBtn("trash", "Delete selected entry (edit only; Save writes the file)", true);
-  const btnClear = iconBtn("clear", "Clear loaded prompts (unload the prompt folder; JSON files stay on disk)", true);
+  const btnClear = iconBtn("clear", "Clear loaded prompts (Reload restores them; Clear again to remove permanently)", true);
   const btnNew = iconBtn("newfile", "New prompt file (blank, valid format)", true);
   const btnSave = iconBtn("save", "Save prompts to the original file(s)", true);
   const btnRefresh = iconBtn("refresh", "Reload prompts from disk (pick up external edits to the JSON files)", true);
@@ -299,7 +299,7 @@ export function createPromptEditor({ onAction } = {}) {
   noteRow.append(note, btnDismiss);
   root.append(header, list, nameInput, promptInput, noteRow);
 
-  let state = { dir: "", promptFile: "", files: [], items: [], total: 0, error: "", warning: "", notice: "" };
+  let state = { dir: "", promptFile: "", files: [], items: [], total: 0, error: "", warning: "", notice: "", pendingPrompt: false };
   let entries = []; // merged view entries with file ownership
   let selected = -1;
   // Unsaved edits (typed, added, deleted) pause follow-current until a
@@ -330,17 +330,31 @@ export function createPromptEditor({ onAction } = {}) {
     // Only a blocking load error (no usable files) disables editing;
     // a transient notice or persistent warning never does.
     const editable = Boolean(state.dir) && !state.error;
-    for (const control of [nameInput, promptInput, btnAdd, btnDelete, btnSave, btnRefresh]) {
+    for (const control of [nameInput, promptInput, btnAdd, btnDelete, btnSave]) {
       control.disabled = !editable;
       control.style.opacity = editable ? "1" : "0.5";
       // A button disabled under the pointer loses its hover square.
       if (!editable && control.tagName === "BUTTON") control.style.background = "transparent";
     }
-    // Clear stays usable even on a blocking load error: it is the way
-    // out of a bad folder. Only "nothing loaded" disables it.
-    btnClear.disabled = !state.dir;
-    btnClear.style.opacity = state.dir ? "1" : "0.5";
-    if (!state.dir) btnClear.style.background = "transparent";
+    // Reload re-reads disk while loaded and restores pending prompts
+    // while empty-after-Clear; Clear stays usable on a blocking load
+    // error and again while pending (second Clear is permanent).
+    const canRefresh = editable || Boolean(state.pendingPrompt);
+    btnRefresh.disabled = !canRefresh;
+    btnRefresh.style.opacity = canRefresh ? "1" : "0.5";
+    if (!canRefresh) btnRefresh.style.background = "transparent";
+    btnRefresh.title = state.pendingPrompt && !state.dir
+      ? "Reload cleared prompts"
+      : "Reload prompts from disk (pick up external edits to the JSON files)";
+    btnRefresh.setAttribute("aria-label", btnRefresh.title);
+    const canClear = Boolean(state.dir || state.pendingPrompt);
+    btnClear.disabled = !canClear;
+    btnClear.style.opacity = canClear ? "1" : "0.5";
+    if (!canClear) btnClear.style.background = "transparent";
+    btnClear.title = state.pendingPrompt && !state.dir
+      ? "Clear cleared prompts permanently"
+      : "Clear loaded prompts (Reload restores them; Clear again to remove permanently)";
+    btnClear.setAttribute("aria-label", btnClear.title);
     title.textContent = `Prompts: ${state.dir ? entries.length : 0}`; // live: unsaved adds/deletes count at once
     // A join warning is stale once the folder is already joined
     // (one file left): clear it silently instead of leaving it under
@@ -391,7 +405,10 @@ export function createPromptEditor({ onAction } = {}) {
   };
   nameInput.addEventListener("input", markDirty);
   promptInput.addEventListener("input", markDirty);
-  btnRefresh.addEventListener("click", () => { clearNotice(); void onAction?.("refresh"); });
+  btnRefresh.addEventListener("click", () => {
+    clearNotice();
+    void onAction?.("refresh", { restorePending: true });
+  });
 
   // Unsaved-edit guard shared by every prompt dialog: clicking outside
   // a dialog never closes it (a stray click must not lose typed text);
@@ -657,7 +674,9 @@ export function createPromptEditor({ onAction } = {}) {
     const panel = el("div", `width:min(440px,92vw);background:${DIALOG_BG};border:1px solid #555;border-radius:6px;display:flex;flex-direction:column;padding:12px;gap:8px;color:${EDIT_TEXT};font-family:inherit;`);
     panel.append(el("span", "font-size:13px;", "Clear loaded prompts?"));
     panel.append(el("span", `font-size:11px;color:${FIXED_TEXT};line-height:1.5;`,
-      "The prompt folder is unloaded (Prompts: 0) and unsaved edits are discarded. The JSON files stay on disk; choose the folder again to reload them."));
+      state.pendingPrompt && !state.dir
+        ? "The cleared prompts are removed permanently and unsaved edits are discarded. The JSON files stay on disk."
+        : "The prompt folder is unloaded (Prompts: 0) and unsaved edits are discarded. Reload restores the prompts; Clear again removes them permanently. The JSON files stay on disk."));
     const row = el("div", "display:flex;gap:6px;");
     const btnConfirm = el("button", BTN, "Clear loaded prompts");
     const btnCancel = el("button", BTN, "Cancel");
@@ -860,7 +879,7 @@ export function createPromptEditor({ onAction } = {}) {
     const mDelete = iconBtn("trash", "Delete selected entry (edit only; Save writes the file)");
     const mNew = iconBtn("newfile", "New prompt file (blank, valid format)");
     const mSave = iconBtn("save", "Save this prompt file (or split/join the prompt files when a split/join toggle is on)");
-    const mClear = iconBtn("clear", "Clear loaded prompts (unload the prompt folder; JSON files stay on disk)");
+    const mClear = iconBtn("clear", "Clear loaded prompts (Reload restores them; Clear again to remove permanently)");
     entryHead.append(mTitle, mNote, mNew, mImport);
     // Draggable splitter between the entry table and the edit fields:
     // table height is remembered, the prompt field flexes to fill.
@@ -1018,9 +1037,14 @@ export function createPromptEditor({ onAction } = {}) {
       mJoin.style.cursor = canJoin ? "pointer" : "default";
       paintToggles();
       if (modalSaving) { mSave.disabled = true; mSave.style.opacity = "0.5"; }
-      mClear.disabled = !state.dir;
-      mClear.style.opacity = state.dir ? "1" : "0.5";
-      if (!state.dir) mClear.style.background = "transparent";
+      const canClear = Boolean(state.dir || state.pendingPrompt);
+      mClear.disabled = !canClear;
+      mClear.style.opacity = canClear ? "1" : "0.5";
+      if (!canClear) mClear.style.background = "transparent";
+      mClear.title = state.pendingPrompt && !state.dir
+        ? "Clear cleared prompts permanently"
+        : "Clear loaded prompts (Reload restores them; Clear again to remove permanently)";
+      mClear.setAttribute("aria-label", mClear.title);
       mNote.textContent = modalError || (currentFile?.error
         ? `${currentFile.name}: ${currentFile.error} (not editable)`
         : "");

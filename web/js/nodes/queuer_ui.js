@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.1.0.20261227.4 | @date 2026-12-27 | Resetting feedback; release comment polish
+// @version v1.1.2.20261229.1 | @date 2026-12-29 | Lower info area stretches with node height
 
 import { MODE } from "../core/hub.js";
 import {
@@ -192,6 +192,8 @@ function ensureQueuerStyles() {
       gap: 4px;
       width: 100%;
       min-width: 0;
+      flex: 1 1 auto;
+      min-height: 0;
     }
     .iseq-q-info-text {
       width: 100%;

@@ -2,7 +2,7 @@
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend
-# @version v1.1.1.20261228.1 | @date 2026-12-28 | total_counts params, date_override dropped, atomic lock retry
+# @version v1.1.2.20261229.1 | @date 2026-12-29 | Prompt pending clear schema and preservation guard
 
 from __future__ import annotations
 
@@ -277,6 +277,24 @@ def _params_field(section: str, base: dict[str, Any], fallback: dict[str, Any] |
     return {"params": params} if params else {}
 
 
+def _normalize_prompt_items(raw: Any) -> list[dict[str, str]]:
+    return [
+        {"name": _str(e.get("name")), "prompt": _str(e.get("prompt"))}
+        for e in raw if isinstance(e, dict) and _str(e.get("prompt")).strip()
+    ] if isinstance(raw, list) else []
+
+
+def _pending_prompt(section: dict[str, Any]) -> dict[str, Any] | None:
+    # A pending prompt clear keeps folder/file/items beside empty active fields.
+    if not section.get("prompt_pending_clear") or section.get("prompt_cleared"):
+        return None
+    directory = normalize_path(section.get("pending_prompt_directory", ""))
+    items = _normalize_prompt_items(section.get("pending_prompt_items"))
+    if not directory and not items:
+        return None
+    return {"directory": directory, "file": _str(section.get("pending_prompt_file", "")), "items": items}
+
+
 def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
     base = _obj(payload)
     seq = _obj(base.get("sequence"))
@@ -295,17 +313,29 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
         or active.get("uploadedFiles") or active.get("uploaded_files") or []
     )
     files = normalize_files(raw_files, directory)
-    # Prompt items freeze with the section/checkpoint like the image manifest,
-    # so a changed or deleted prompt JSON is detectable on resume.
-    raw_prompts = active.get("prompt_items") or base.get("prompt_items") or base.get("promptItems") or []
-    prompt_items = [
-        {"name": _str(e.get("name")), "prompt": _str(e.get("prompt"))}
-        for e in raw_prompts if isinstance(e, dict) and _str(e.get("prompt")).strip()
-    ] if isinstance(raw_prompts, list) else []
+    # Prompt items freeze with the section/checkpoint like the image manifest.
+    # An explicit prompt clear is recorded so a checkpoint cannot resurrect
+    # the folder; a merely empty field is stale data (mirrors snapshot.js).
+    prompt_cleared = bool(active.get("prompt_cleared", base.get("prompt_cleared")))
+    # Pending prompts ride beside empty active fields; a permanent clear or
+    # an explicitly loaded folder drops them, so they never refill active.
+    pending_prompt = _pending_prompt({
+        "prompt_pending_clear": bool(active.get("prompt_pending_clear", base.get("prompt_pending_clear"))),
+        "prompt_cleared": prompt_cleared,
+        "pending_prompt_directory": active.get("pending_prompt_directory") or base.get("pending_prompt_directory", ""),
+        "pending_prompt_file": active.get("pending_prompt_file") or base.get("pending_prompt_file", ""),
+        "pending_prompt_items": active.get("pending_prompt_items") or base.get("pending_prompt_items") or [],
+    })
+    active_prompt_dir = normalize_path(active.get("prompt_directory") or base.get("prompt_directory", ""))
+    active_prompt_items = _normalize_prompt_items(
+        active.get("prompt_items") or base.get("prompt_items") or base.get("promptItems") or [])
+    live_pending = pending_prompt if pending_prompt and not active_prompt_dir and not active_prompt_items else None
+    prompt_items = [] if prompt_cleared or live_pending else active_prompt_items
     # A cleared Loader keeps no counts; stale total/index must not look like a sequence.
-    prompt_directory = normalize_path(active.get("prompt_directory", base.get("prompt_directory", _obj(base.get("params")).get("prompt_directory", ""))))
-    prompt_file = _str(active.get("prompt_file", base.get("prompt_file", "")))
-    has_sequence = bool(directory or files or prompt_items or prompt_directory)
+    prompt_directory = "" if prompt_cleared or live_pending else (
+        active_prompt_dir or normalize_path(_obj(base.get("params")).get("prompt_directory", "")))
+    prompt_file = "" if prompt_cleared or live_pending else _str(active.get("prompt_file") or base.get("prompt_file", ""))
+    has_sequence = bool(directory or files or prompt_items or prompt_directory or live_pending)
     # A stored section carries source_kind at the top level; keep it on re-normalize.
     kind_raw = _str(
         active.get("source_kind") or active.get("sourceKind") or active.get("sourceType")
@@ -313,6 +343,17 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
     )
     stored_label = _str(active.get("source_label") or active.get("sourceLabel") or base.get("source_label"))
     explicit_label = "" if kind_raw in ("upload", "uploaded") and stored_label in ("upload", "iseq") and is_synthetic_upload_path(directory) else stored_label
+    params = _params_field("loader", base, {
+        "directory": directory,
+        "include_subfolders": bool(active.get("include_subfolders", active.get("includeSubfolders", base.get("include_subfolders", False)))),
+        "file_types": _str(active.get("file_types") or active.get("fileTypes") or base.get("file_types") or "all") or "all",
+        "sort_order": _str(active.get("sort_order") or active.get("sortOrder") or base.get("sort_order") or "natural") or "natural",
+        "output_method": _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") or "sequence",
+        "prompt_directory": prompt_directory,
+    } if has_sequence else None)
+    # A stale params copy must not undo a prompt clear, pending or permanent.
+    if (prompt_cleared or live_pending) and params.get("params"):
+        params["params"]["prompt_directory"] = ""
     return {
         "directory": directory,
         "include_subfolders": bool(active.get("include_subfolders", active.get("includeSubfolders", base.get("include_subfolders", False)))),
@@ -332,19 +373,85 @@ def normalize_loader_section(payload: Any = None) -> dict[str, Any]:
         "files": files,
         "signature": sequence_signature(files),
         "pending": bool(is_pending and files),
-        "total": len(files) if files else max(0, _int(active.get("total", base.get("total")))) if has_sequence else 0,
+        "total": len(files) if files else max(0, _int(active.get("total", base.get("total")))) if (directory or prompt_directory or prompt_items) else 0,
         "current_index": max(0, _int(base.get("current_index", base.get("currentIndex", active.get("current_index"))))) if has_sequence else 0,
         "cleared_count": max(0, _int(base.get("cleared_count", base.get("clearedCount")))),
-        **_params_field("loader", base, {
-            "directory": directory,
-            "include_subfolders": bool(active.get("include_subfolders", active.get("includeSubfolders", base.get("include_subfolders", False)))),
-            "file_types": _str(active.get("file_types") or active.get("fileTypes") or base.get("file_types") or "all") or "all",
-            "sort_order": _str(active.get("sort_order") or active.get("sortOrder") or base.get("sort_order") or "natural") or "natural",
-            "output_method": _str(active.get("output_method") or active.get("outputMethod") or base.get("output_method") or "sequence") or "sequence",
-            "prompt_directory": prompt_directory,
-        } if has_sequence else None),
+        **({"prompt_cleared": True} if prompt_cleared else {}),
+        **({
+            "prompt_pending_clear": True,
+            "pending_prompt_directory": live_pending["directory"],
+            "pending_prompt_file": live_pending["file"],
+            "pending_prompt_items": live_pending["items"],
+            "pending_prompt_total": len(live_pending["items"]),
+        } if live_pending else {}),
+        **params,
         "updated_at": _int(base.get("updated_at", base.get("updatedAt")), int(time.time() * 1000)) or int(time.time() * 1000),
     }
+
+
+def preserve_loader_prompt(existing: Any, normalized: dict[str, Any]) -> dict[str, Any]:
+    """Disk guard: an empty prompt field never empties a loaded folder.
+
+    A writer that never saw the loaded folder must not erase it on disk;
+    only an explicit prompt_cleared write may. A pending write parks the
+    folder instead of loading it, and stale empty writes keep it pending.
+    """
+    old = _obj(existing)
+    if normalized.get("prompt_cleared"):
+        return normalized
+    if normalized.get("prompt_pending_clear"):
+        # Pending is deliberate: keep active empty, never refill from disk.
+        out = dict(normalized)
+        out["prompt_directory"] = ""
+        out["prompt_file"] = ""
+        out["prompt_items"] = []
+        out["prompt_total"] = 0
+        if not _pending_prompt(out):
+            old_pending = _pending_prompt(old)
+            if old_pending:
+                out["pending_prompt_directory"] = old_pending["directory"]
+                out["pending_prompt_file"] = old_pending["file"]
+                out["pending_prompt_items"] = copy.deepcopy(old_pending["items"])
+                out["pending_prompt_total"] = len(old_pending["items"])
+        params = dict(_obj(out.get("params")))
+        if params:
+            params["prompt_directory"] = ""
+            out["params"] = params
+        return out
+    if normalize_path(normalized.get("prompt_directory", "")):
+        return normalized
+    old_pending = _pending_prompt(old)
+    if old_pending and not normalized.get("prompt_items"):
+        # A stale writer that never saw the pending clear keeps it pending.
+        out = dict(normalized)
+        out["prompt_pending_clear"] = True
+        out["pending_prompt_directory"] = old_pending["directory"]
+        out["pending_prompt_file"] = old_pending["file"]
+        out["pending_prompt_items"] = copy.deepcopy(old_pending["items"])
+        out["pending_prompt_total"] = len(old_pending["items"])
+        out["prompt_directory"] = ""
+        out["prompt_file"] = ""
+        out["prompt_items"] = []
+        out["prompt_total"] = 0
+        params = dict(_obj(out.get("params")))
+        if params:
+            params["prompt_directory"] = ""
+            out["params"] = params
+        return out
+    old_dir = normalize_path(old.get("prompt_directory") or _obj(old.get("params")).get("prompt_directory", ""))
+    if not old_dir:
+        return normalized
+    out = dict(normalized)
+    out["prompt_directory"] = old_dir
+    out["prompt_file"] = _str(out.get("prompt_file") or old.get("prompt_file", ""))
+    if not out.get("prompt_items") and isinstance(old.get("prompt_items"), list):
+        out["prompt_items"] = copy.deepcopy(old["prompt_items"])
+        out["prompt_total"] = len(out["prompt_items"])
+    params = dict(_obj(out.get("params")))
+    if params:
+        params["prompt_directory"] = params.get("prompt_directory") or old_dir
+        out["params"] = params
+    return out
 
 
 def normalize_queuer_section(payload: Any = None) -> dict[str, Any]:

@@ -2,7 +2,7 @@
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core
-// @version v1.1.0.20261227.3 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
+// @version v1.1.2.20261229.3 | @date 2026-12-29 | Prompt-only pending mirrors image pending
 
 import { canonicalNodeUid, isUnsavedPlaceholderPath, normalizeBoundPath } from "./identity.js";
 import { normalizeMemberParams } from "./member_params.js";
@@ -140,6 +140,47 @@ export function sequenceSignature(files = []) {
   return fnv1aUtf8(normalized.map((f) => `${f.rel}|${f.size ?? ""}`).join("\n"));
 }
 
+// Prompt items keep only name/prompt; blank prompts never count.
+export function normalizePromptItems(raw) {
+  return (Array.isArray(raw) ? raw : [])
+    .filter((e) => e && typeof e === "object" && str(e.prompt).trim())
+    .map((e) => ({ name: str(e.name), prompt: str(e.prompt) }));
+}
+
+// A pending prompt clear keeps folder/file/items beside the empty active fields.
+export function pendingPromptFromSection(section = {}) {
+  const s = obj(section);
+  if (!s.prompt_pending_clear || s.prompt_cleared) return null;
+  const directory = normalizePath(s.pending_prompt_directory || "");
+  const items = normalizePromptItems(s.pending_prompt_items);
+  if (!directory && items.length === 0) return null;
+  return { directory, file: str(s.pending_prompt_file || ""), items };
+}
+
+// First prompt Clear parks loaded prompts as pending; Clear again is permanent.
+export function planPromptClear({ directory = "", file = "", items = [], pending = null } = {}) {
+  const dir = normalizePath(directory);
+  const loaded = normalizePromptItems(items);
+  if (dir || loaded.length > 0) {
+    return { action: "pending", pending: { directory: dir, file: str(file), items: loaded } };
+  }
+  if (pending?.directory || (pending?.items || []).length > 0) {
+    return { action: "permanent", pending: null };
+  }
+  return { action: "noop", pending: null };
+}
+
+// Prompt Reload re-reads disk while loaded and restores pending while empty.
+export function planPromptReload({ directory = "", items = [], pending = null } = {}) {
+  if (normalizePath(directory) || normalizePromptItems(items).length > 0) {
+    return { action: "refresh", pending: null };
+  }
+  if (pending?.directory || (pending?.items || []).length > 0) {
+    return { action: "restore", pending };
+  }
+  return { action: "noop", pending: null };
+}
+
 function loaderSource(payload, seq) {
   const pendingRaw = payload.pending_clear ?? payload.pendingClear ?? null;
   const pendingSeq = obj(pendingRaw?.sequence || pendingRaw);
@@ -159,10 +200,25 @@ export function normalizeLoaderSection(payload = {}) {
   const rawFiles = active.files || active.items || base.files || base.items ||
     active.uploadedFiles || active.uploaded_files || [];
   const files = normalizeFiles(rawFiles, directory);
-  const rawPrompts = active.prompt_items || base.prompt_items || base.promptItems || [];
-  const prompt_items = (Array.isArray(rawPrompts) ? rawPrompts : [])
-    .filter((e) => e && typeof e === "object" && str(e.prompt).trim())
-    .map((e) => ({ name: str(e.name), prompt: str(e.prompt) }));
+  // An explicit prompt clear is recorded so a checkpoint cannot resurrect
+  // the folder; a merely empty field is stale data and falls back to params.
+  const prompt_cleared = Boolean(active.prompt_cleared ?? base.prompt_cleared);
+  // Pending prompts ride beside empty active fields; a permanent clear or
+  // an explicitly loaded folder drops them, so they never refill active.
+  const pendingPrompt = pendingPromptFromSection({
+    prompt_pending_clear: Boolean(active.prompt_pending_clear ?? base.prompt_pending_clear),
+    prompt_cleared,
+    pending_prompt_directory: active.pending_prompt_directory || base.pending_prompt_directory || "",
+    pending_prompt_file: active.pending_prompt_file || base.pending_prompt_file || "",
+    pending_prompt_items: active.pending_prompt_items || base.pending_prompt_items || [],
+  });
+  // A params-only folder must not undo the pending clear either.
+  const activePromptDir = normalizePath(active.prompt_directory || base.prompt_directory || "");
+  const activePromptItems = normalizePromptItems(
+    active.prompt_items || base.prompt_items || base.promptItems || []);
+  const livePendingPrompt = pendingPrompt && !activePromptDir && activePromptItems.length === 0
+    ? pendingPrompt : null;
+  const prompt_items = prompt_cleared || livePendingPrompt ? [] : activePromptItems;
   // A stored section carries source_kind at the top level; dropping it turned
   // restored uploads into references with no uploaded file list to delete.
   const sourceKindRaw = str(
@@ -171,13 +227,28 @@ export function normalizeLoaderSection(payload = {}) {
   );
   const source_kind = sourceKindRaw === "upload" || sourceKindRaw === "uploaded" ? "upload" : "reference";
   // A cleared Loader keeps no counts; stale total/index must not look like a sequence.
-  const prompt_directory = normalizePath(active.prompt_directory ?? base.prompt_directory ?? base.params?.prompt_directory ?? "");
-  const prompt_file = str(active.prompt_file ?? base.prompt_file ?? "");
-  const hasSequence = Boolean(directory || files.length > 0 || prompt_items.length > 0 || prompt_directory);
+  const prompt_directory = prompt_cleared || livePendingPrompt
+    ? ""
+    : activePromptDir || normalizePath(base.params?.prompt_directory || "");
+  const prompt_file = prompt_cleared || livePendingPrompt
+    ? "" : str(active.prompt_file || base.prompt_file || "");
+  // Pending alone still counts as section content while it is recoverable.
+  const hasSequence = Boolean(directory || files.length > 0 || prompt_items.length > 0 ||
+    prompt_directory || livePendingPrompt);
   const storedLabel = str(active.source_label || active.sourceLabel || base.source_label);
   const explicitLabel = source_kind === "upload" &&
     ["upload", "iseq"].includes(storedLabel) &&
     isSyntheticUploadPath(directory) ? "" : storedLabel;
+  const params = paramsField("loader", base, hasSequence ? {
+    directory,
+    include_subfolders: Boolean(active.include_subfolders ?? active.includeSubfolders ?? base.include_subfolders ?? false),
+    file_types: str(active.file_types || active.fileTypes || base.file_types || "all") || "all",
+    sort_order: str(active.sort_order || active.sortOrder || base.sort_order || "natural") || "natural",
+    output_method: str(active.output_method || active.outputMethod || base.output_method || "sequence") || "sequence",
+    prompt_directory,
+  } : {});
+  // A stale params copy must not undo a prompt clear, pending or permanent.
+  if ((prompt_cleared || livePendingPrompt) && params.params) params.params.prompt_directory = "";
   return {
     directory,
     include_subfolders: Boolean(active.include_subfolders ?? active.includeSubfolders ?? base.include_subfolders ?? false),
@@ -199,21 +270,24 @@ export function normalizeLoaderSection(payload = {}) {
     pending: isPending && files.length > 0,
     total: files.length > 0
       ? files.length
-      : hasSequence
+      : directory || prompt_directory || prompt_items.length > 0
         ? Math.max(0, int(active.total ?? base.total))
         : 0,
     current_index: hasSequence
       ? Math.max(0, int(base.current_index ?? base.currentIndex ?? active.current_index))
       : 0,
     cleared_count: Math.max(0, int(base.cleared_count ?? base.clearedCount)),
-    ...paramsField("loader", base, hasSequence ? {
-      directory,
-      include_subfolders: Boolean(active.include_subfolders ?? active.includeSubfolders ?? base.include_subfolders ?? false),
-      file_types: str(active.file_types || active.fileTypes || base.file_types || "all") || "all",
-      sort_order: str(active.sort_order || active.sortOrder || base.sort_order || "natural") || "natural",
-      output_method: str(active.output_method || active.outputMethod || base.output_method || "sequence") || "sequence",
-      prompt_directory,
-    } : {}),
+    ...(prompt_cleared ? { prompt_cleared: true } : {}),
+    ...(livePendingPrompt
+      ? {
+          prompt_pending_clear: true,
+          pending_prompt_directory: livePendingPrompt.directory,
+          pending_prompt_file: livePendingPrompt.file,
+          pending_prompt_items: livePendingPrompt.items,
+          pending_prompt_total: livePendingPrompt.items.length,
+        }
+      : {}),
+    ...params,
     updated_at: int(base.updated_at ?? base.updatedAt, Date.now()) || Date.now(),
   };
 }
@@ -278,6 +352,11 @@ export function loaderSectionToSequence(section = {}) {
     prompt_directory: s.prompt_directory,
     prompt_file: s.prompt_file,
     prompt_items: s.prompt_items,
+    prompt_cleared: Boolean(s.prompt_cleared),
+    prompt_pending_clear: Boolean(s.prompt_pending_clear),
+    pending_prompt_directory: s.pending_prompt_directory || "",
+    pending_prompt_file: s.pending_prompt_file || "",
+    pending_prompt_items: s.pending_prompt_items || [],
     sourceType: s.source_kind === "upload" ? "uploaded" : "local_path",
     source_label: s.source_label,
     total: items.length,
@@ -291,6 +370,47 @@ export function loaderSectionToSequence(section = {}) {
     seq_signature: s.signature,
     pending: s.pending,
     updatedAt: s.updated_at,
+  };
+}
+
+// Reopen rescue for live sections clobbered by Queuer-built entries that
+// once omitted prompt fields: the frozen checkpoint folder is the live one
+// whenever the user never cleared the prompts, pending or permanent.
+export function rescueLoaderPromptDirectory(state, doc, uid) {
+  if (!state || typeof state !== "object" || state.prompt_cleared ||
+      state.prompt_pending_clear) return state;
+  if (normalizePath(state.prompt_directory || state.params?.prompt_directory || "")) return state;
+  const checkpoint = obj(doc?.checkpoint);
+  const candidates = [];
+  const collect = (raw) => {
+    if (Array.isArray(raw)) candidates.push(...raw);
+    else if (raw && typeof raw === "object") {
+      if (raw[uid]) candidates.push({ ...obj(raw[uid]), node_uid: uid });
+      candidates.push(raw);
+    }
+  };
+  collect(checkpoint.loaders);
+  collect(checkpoint.loader);
+  collect(obj(checkpoint.loader).loaders);
+  collect(obj(checkpoint.members).loaders);
+  collect(obj(checkpoint.members).loader);
+  const entry = candidates.find((e) => e && typeof e === "object" &&
+    (e.node_uid === uid || e.nodeUid === uid) &&
+    normalizePath(e.prompt_directory || e.params?.prompt_directory || ""))
+    || candidates.find((e) => e && typeof e === "object" && !e.node_uid && !e.nodeUid &&
+      normalizePath(e.prompt_directory || e.params?.prompt_directory || ""));
+  if (!entry || entry.prompt_cleared) return state;
+  const dir = normalizePath(entry.prompt_directory || entry.params?.prompt_directory || "");
+  if (!dir) return state;
+  const items = Array.isArray(entry.prompt_items) ? entry.prompt_items : [];
+  return {
+    ...state,
+    prompt_directory: dir,
+    prompt_file: state.prompt_file || entry.prompt_file || "",
+    ...(items.length && !(state.prompt_items || []).length
+      ? { prompt_items: items, prompt_total: items.length }
+      : {}),
+    params: { ...obj(state.params), prompt_directory: dir },
   };
 }
 
@@ -552,7 +672,8 @@ export function loaderPresence({
         (Array.isArray(snap.files) && snap.files.length > 0) ||
         (Array.isArray(ckpt.files) && ckpt.files.length > 0 && !ckpt.canReload)),
   );
-  const pending = Boolean(!cleared && !reloading && (ckpt.canReload || pendingHint));
+  const pending = Boolean(!cleared && !reloading &&
+    (ckpt.canReload || pendingHint || ckpt.promptPendingClear));
   return { loaded, pending };
 }
 
@@ -561,7 +682,8 @@ export function loaderPresence({
 export function loaderSectionHasSequence(section) {
   if (!section || typeof section !== "object") return false;
   const normalized = normalizeLoaderSection(section);
-  return Boolean(normalized.directory || normalized.files.length > 0 || normalized.pending);
+  return Boolean(normalized.directory || normalized.files.length > 0 || normalized.pending ||
+    normalized.prompt_pending_clear);
 }
 
 // Any member loader sequence or pending list keeps the file; a saved-only sequence blocks deletion.
@@ -1035,6 +1157,10 @@ export function gradedMatch(expectedRaw, currentRaw) {
 export const CHECKPOINT_SEQUENCE_NOT_FOUND =
   "Matching sequence not found. Reload the matching sequence, or Reset to clear the checkpoint.";
 
+// Mirror of the image count-mismatch refusal, for the prompt sequence.
+export const CHECKPOINT_PROMPTS_CLEARED =
+  "Prompts cleared permanently; checkpoint cannot resume. Reset or reload the matching prompts.";
+
 // Resolve one frozen Loader entry by node UID across stored and compat shapes.
 export function checkpointLoaderEntry(checkpoint, nodeUid) {
   const ckpt = obj(checkpoint);
@@ -1066,10 +1192,18 @@ export function checkpointLoaderEntry(checkpoint, nodeUid) {
   return null;
 }
 
-function loaderSectionHasPayload(section) {
+// Image payload is a directory or a file list, never a bare total: a
+// prompt-only Loader entry carries the Queuer total (the prompt count) in
+// its total field, and grading that as an image sequence made pending
+// prompts read as a missing sequence instead of a pending restore.
+export function loaderEntryHasImagePayload(section) {
   if (!section || typeof section !== "object") return false;
   const normalized = normalizeLoaderSection(section);
-  return Boolean(normalized.directory || normalized.files.length > 0 || normalized.total > 0);
+  return Boolean(normalized.directory || normalized.files.length > 0);
+}
+
+function loaderSectionHasPayload(section) {
+  return loaderEntryHasImagePayload(section);
 }
 
 // A candidate list needs files or a directory; residual counts never qualify.
@@ -1079,13 +1213,72 @@ function loaderCandidateHasPayload(section) {
   return Boolean(normalized.directory || normalized.files.length > 0);
 }
 
+// Prompt payload of a frozen entry: loaded items only, never a pending
+// copy (a checkpoint saved while prompts were pending excluded them).
+function checkpointPromptCount(section) {
+  if (!section || typeof section !== "object") return 0;
+  const normalized = normalizeLoaderSection(section);
+  return normalized.prompt_items.length ||
+    Math.max(0, int(section.prompt_total ?? section.promptTotal));
+}
+
+// Current prompt state beside the image state: loaded, pending (first
+// Clear, flag/Reload restores), cleared (second Clear, permanent), or
+// none (never loaded, or a folder with no usable prompts right now).
+function currentPromptSource(state) {
+  const raw = state?.prompt && typeof state.prompt === "object"
+    ? state.prompt
+    : state?.active && typeof state.active === "object"
+      ? state.active
+      : state?.pending && typeof state.pending === "object"
+        ? state.pending
+        : null;
+  if (!raw) return "none";
+  const normalized = normalizeLoaderSection(raw);
+  if (normalized.prompt_items.length > 0) return "active";
+  if (pendingPromptFromSection(normalized)) return "pending";
+  if (normalized.prompt_cleared) return "cleared";
+  return "none";
+}
+
 // Grade every member Loader before any reload so one mismatch reloads nothing.
+// Images and prompts grade side by side: a checkpoint saved with prompts
+// whose prompts were then cleared permanently blocks exactly like a
+// permanently cleared sequence, while pending prompts plan a flag restore.
 export function planCheckpointLoaderRestore(checkpoint, loaderStates = []) {
   const decisions = (Array.isArray(loaderStates) ? loaderStates : []).map((state) => {
     const nodeUid = str(state?.nodeUid || state?.node_uid);
     const expected = checkpointLoaderEntry(checkpoint, nodeUid);
-    if (!expected || !loaderSectionHasPayload(expected)) {
-      return { nodeUid, source: "none", level: "exact", ok: true, needsConfirm: false, reason: "" };
+    const promptCount = checkpointPromptCount(expected);
+    const promptSource = promptCount > 0 ? currentPromptSource(state) : "none";
+    const promptFields = { promptSource, promptCount };
+    if (!expected || (!loaderSectionHasPayload(expected) && promptCount === 0)) {
+      return {
+        nodeUid, source: "none", level: "exact", ok: true,
+        needsConfirm: false, reason: "", ...promptFields,
+      };
+    }
+    // A permanently cleared prompt sequence can never resume promptless,
+    // even when the image slot alone still matches the checkpoint total.
+    if (promptSource === "cleared") {
+      return {
+        nodeUid,
+        source: loaderCandidateHasPayload(state?.active)
+          ? "active"
+          : loaderCandidateHasPayload(state?.pending) ? "pending" : "missing",
+        level: "prompt_cleared",
+        ok: false,
+        needsConfirm: false,
+        reason: CHECKPOINT_PROMPTS_CLEARED,
+        ...promptFields,
+      };
+    }
+    if (!loaderSectionHasPayload(expected)) {
+      // Prompt-only checkpoint: pending prompts restore, loaded prompts pass.
+      return {
+        nodeUid, source: "none", level: "exact", ok: true,
+        needsConfirm: false, reason: "", ...promptFields,
+      };
     }
     const source = loaderCandidateHasPayload(state?.active)
       ? "active"
@@ -1100,10 +1293,11 @@ export function planCheckpointLoaderRestore(checkpoint, loaderStates = []) {
         ok: false,
         needsConfirm: false,
         reason: CHECKPOINT_SEQUENCE_NOT_FOUND,
+        ...promptFields,
       };
     }
     const match = gradedMatch(expected, state[source]);
-    return { nodeUid, source, ...match };
+    return { nodeUid, source, ...match, ...promptFields };
   });
   const blocked = decisions.find((decision) => !decision.ok);
   const confirmations = decisions.filter((decision) => decision.ok && decision.needsConfirm);
@@ -1115,6 +1309,11 @@ export function planCheckpointLoaderRestore(checkpoint, loaderStates = []) {
       ? []
       : decisions
           .filter((decision) => decision.ok && decision.source === "pending")
+          .map((decision) => decision.nodeUid),
+    promptReloadNodeUids: blocked
+      ? []
+      : decisions
+          .filter((decision) => decision.ok && decision.promptSource === "pending")
           .map((decision) => decision.nodeUid),
     decisions,
   };
@@ -1156,14 +1355,21 @@ export function checkpointDisplayNotice({ check, plan, checkpoint, confirmed = f
         : "Sequence changed since checkpoint. Click 🚩 to review.",
     };
   }
-  if (decisions.some((decision) => decision.ok && decision.source === "pending")) {
+  const sequencePending = decisions.some(
+    (decision) => decision.ok && decision.source === "pending");
+  const promptsPending = decisions.some(
+    (decision) => decision.ok && decision.promptSource === "pending");
+  if (sequencePending || promptsPending) {
     const total = Math.max(0, int(checkpoint?.total));
     const step = Math.max(0, Math.min(total,
       int(checkpoint?.completed_count ?? checkpoint?.completedCount ?? checkpoint?.index)));
+    const what = sequencePending && promptsPending
+      ? "Sequence and prompts pending"
+      : promptsPending ? "Prompts pending" : "Sequence pending";
     return {
       mismatchMessage: "",
       checkpointHint:
-        `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [${step}/${total}].`,
+        `${what} (cleared). Click 🚩 to reload and resume checkpoint [${step}/${total}].`,
     };
   }
   if (check && !check.valid && !(check.needsConfirm && confirmed)) {

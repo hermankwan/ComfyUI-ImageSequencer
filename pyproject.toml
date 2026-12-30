@@ -4,7 +4,7 @@
 dependencies = ["aiohttp", "Pillow"]
 name = "comfyui-imagesequencer"
 description = "An all-purpose batch image generation toolkit for ComfyUI: text-to-image and image-to-image with prompt sequences, checkpoint resume, preview, timing, and saving."
-version = "1.1.1"
+version = "1.1.2"
 license = "MIT"
 
 [project.urls]

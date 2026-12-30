@@ -2,7 +2,7 @@
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.1.0.20261227.7 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
+// @version v1.1.2.20261229.3 | @date 2026-12-29 | Permanent prompt clear blocks checkpoint resume
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -47,7 +47,10 @@ import {
   loaderSectionToSequence,
   normalizeLoaderSection,
   parseUploadScope,
+  pendingPromptFromSection,
   planCheckpointLoaderRestore,
+  planPromptClear,
+  planPromptReload,
   planLoaderClearUploadCleanup,
   planUnreferencedUploadCleanup,
   promptSourceLabelFor,
@@ -1316,6 +1319,8 @@ export function registerLoaderLogic(nodeType) {
     node._iseqPendingMismatchToast = "";
     node._iseqUploadScopeOwnerUid = "";
     node._iseqLoaderTotalState = null;
+    node._iseqPromptPending = null;
+    node._iseqPromptCleared = false;
     node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: initialSourceType });
 
     const beginOp = () => ++node._iseqOpSeq;
@@ -1428,6 +1433,17 @@ export function registerLoaderLogic(nodeType) {
       );
     };
 
+    // Pending prompts mirror the pending image list: empty in the editor
+    // and count, recoverable until a second Clear makes it permanent.
+    const getPromptPending = () => pendingPromptFromSection({
+      prompt_pending_clear: Boolean(node._iseqPromptPending),
+      prompt_cleared: Boolean(node._iseqPromptCleared),
+      pending_prompt_directory: node._iseqPromptPending?.directory || "",
+      pending_prompt_file: node._iseqPromptPending?.file || "",
+      pending_prompt_items: node._iseqPromptPending?.items || [],
+    });
+    node.hasPendingPrompts = () => Boolean(getPromptPending());
+
     // Timer sibling link reads this directly; it is not member or snapshot state.
     const publishLoaderTotalState = (reason = "updated", dispatch = true) => {
       const snap = node._sequenceSnapshot || sequenceEngine.buildSequenceSnapshot();
@@ -1443,6 +1459,7 @@ export function registerLoaderLogic(nodeType) {
         hasActiveSequence: Boolean(snap.directory) || (Number(snap.total) || 0) > 0,
         pending: Boolean(pending?.sequence),
         canReload: Boolean(pending?.sequence),
+        promptPendingClear: Boolean(getPromptPending()),
         reason,
         updatedAt: Date.now(),
       };
@@ -1498,18 +1515,35 @@ export function registerLoaderLogic(nodeType) {
       if (!uid) return;
       try {
         const promptDir = sequenceEngine.normalizePath(findWidgetValue("prompt_directory") || "");
-        if (!effectiveSeq && !effectivePending && !promptDir && !(node._iseqPromptItems || []).length) {
+        const promptPending = !promptDir && !(node._iseqPromptItems || []).length
+          ? getPromptPending() : null;
+        if (!effectiveSeq && !effectivePending && !promptDir &&
+            !(node._iseqPromptItems || []).length && !promptPending &&
+            !node._iseqPromptCleared) {
           // Empty state is a legal write; the clear must land on disk.
           await writeSnapshotSectionState(node, HUB_SECTIONS.LOADER, uid, {}, node);
           return;
         }
+        if (promptDir) { node._iseqPromptCleared = false; node._iseqPromptPending = null; }
         const source = effectivePending?.sequence || effectiveSeq || {};
+        // Pending/permanent prompt state is explicit in every write, so a
+        // source record carrying the old folder cannot resurrect it.
         const entry = normalizeLoaderSection({
           ...source,
           files: source.items?.length ? source.items : source.files || source.uploadedFiles || [],
-          prompt_directory: promptDir || source.prompt_directory || "",
-          prompt_file: node._iseqPromptFile || source.prompt_file || "",
-          prompt_items: node._iseqPromptItems || source.prompt_items || [],
+          prompt_directory: promptPending ? "" : promptDir || source.prompt_directory || "",
+          prompt_file: promptPending ? "" : node._iseqPromptFile || source.prompt_file || "",
+          prompt_items: promptPending ? [] : node._iseqPromptItems || source.prompt_items || [],
+          prompt_cleared: Boolean(node._iseqPromptCleared) && !promptDir &&
+            !(node._iseqPromptItems || []).length,
+          ...(promptPending
+            ? {
+                prompt_pending_clear: true,
+                pending_prompt_directory: promptPending.directory,
+                pending_prompt_file: promptPending.file,
+                pending_prompt_items: promptPending.items,
+              }
+            : {}),
           pending: Boolean(effectivePending),
           cleared_count: effectiveClearedCount,
         });
@@ -1927,17 +1961,35 @@ export function registerLoaderLogic(nodeType) {
         if (typeof outMethod === "string" && outMethod) {
           setWidgetValueSilent("output_method", outMethod.toLowerCase());
         }
-        if (typeof seq.prompt_directory === "string" && seq.prompt_directory) {
-          setWidgetValueSilent("prompt_directory", sequenceEngine.normalizePath(seq.prompt_directory));
-        }
-        if (typeof seq.prompt_file === "string" && seq.prompt_file) {
-          node._iseqPromptFile = seq.prompt_file;
-          node.properties = node.properties || {};
-          node.properties.iseqPromptFile = seq.prompt_file;
-        }
-        if (Array.isArray(seq.prompt_items) && seq.prompt_items.length) {
-          node._iseqPromptItems = seq.prompt_items;
-          node._iseqPromptTotal = seq.prompt_items.length;
+        // Pending/permanent prompts stay parked: applying a sequence must
+        // not refill the editor from a record carrying the cleared folder.
+        const seqPendingPrompt = pendingPromptFromSection(seq);
+        if (seqPendingPrompt) {
+          node._iseqPromptPending = seqPendingPrompt;
+          node._iseqPromptCleared = false;
+          setWidgetValueSilent("prompt_directory", "");
+          node._iseqPromptItems = [];
+          node._iseqPromptTotal = 0;
+        } else if (seq.prompt_cleared || node._iseqPromptCleared) {
+          node._iseqPromptPending = null;
+          node._iseqPromptCleared = true;
+          setWidgetValueSilent("prompt_directory", "");
+          node._iseqPromptItems = [];
+          node._iseqPromptTotal = 0;
+        } else if (!getPromptPending()) {
+          if (typeof seq.prompt_directory === "string" && seq.prompt_directory) {
+            setWidgetValueSilent("prompt_directory", sequenceEngine.normalizePath(seq.prompt_directory));
+            node._iseqPromptCleared = false;
+          }
+          if (typeof seq.prompt_file === "string" && seq.prompt_file) {
+            node._iseqPromptFile = seq.prompt_file;
+            node.properties = node.properties || {};
+            node.properties.iseqPromptFile = seq.prompt_file;
+          }
+          if (Array.isArray(seq.prompt_items) && seq.prompt_items.length) {
+            node._iseqPromptItems = seq.prompt_items;
+            node._iseqPromptTotal = seq.prompt_items.length;
+          }
         }
         const rawUploads = Array.isArray(seq.uploadedFiles)
           ? seq.uploadedFiles
@@ -2303,6 +2355,24 @@ export function registerLoaderLogic(nodeType) {
         sortOrder: String(findWidgetValue("sort_order") || "natural"),
         sort_order: String(findWidgetValue("sort_order") || "natural"),
         outputMethod: String(findWidgetValue("output_method") || "sequence"),
+        // Prompt fields ride the checkpoint state too; omitting them
+        // emptied the live section when the checkpoint was saved.
+        prompt_directory: sequenceEngine.normalizePath(findWidgetValue("prompt_directory") || ""),
+        prompt_file: node._iseqPromptFile || "",
+        prompt_items: [...(node._iseqPromptItems || [])],
+        prompt_total: Math.max(0, Math.floor(Number(node._iseqPromptTotal) || 0)),
+        prompt_cleared: Boolean(node._iseqPromptCleared) &&
+          !findWidgetValue("prompt_directory") && !(node._iseqPromptItems || []).length,
+        // Pending prompts freeze as pending, never as loaded prompts.
+        promptPendingClear: Boolean(getPromptPending()),
+        ...(getPromptPending()
+          ? {
+              prompt_pending_clear: true,
+              pending_prompt_directory: getPromptPending().directory,
+              pending_prompt_file: getPromptPending().file,
+              pending_prompt_items: getPromptPending().items,
+            }
+          : {}),
         sourceType: activeSeq?.sourceType || node._iseqSourceType || "local_path",
         total: getSnapshotEntryCount(activeSeq),
         current_index: Number(activeSeq?.current_index ?? activeSeq?.currentIndex ?? 0) || 0,
@@ -2333,14 +2403,31 @@ export function registerLoaderLogic(nodeType) {
       // Only the frozen entry for this node UID may match or reload this Loader.
       const expected = checkpointLoaderEntry(checkpoint, nodeUid) ||
         checkpointLoaderEntry({ loader: meta }, nodeUid);
-      if (!expected) return mismatch();
-      if (Array.isArray(expected.prompt_items) && expected.prompt_items.length > 0) {
+      if (!expected) {
+        // A prompt-only checkpoint may carry no image payload; the flag
+        // still restores pending prompts instead of mismatching.
+        if (getPromptPending() && await node.restorePendingPrompts?.()) {
+          return {
+            ok: true,
+            status: "reloaded_sequence",
+            canResumeImmediately: true,
+            waitForQueueAll: false,
+            sequence: node.getSequenceSnapshot(),
+            message: "Pending prompts restored for checkpoint resume.",
+          };
+        }
+        return mismatch();
+      }
+      if (!node._iseqPromptCleared &&
+          Array.isArray(expected.prompt_items) && expected.prompt_items.length > 0) {
         node._iseqFrozenPromptItems = expected.prompt_items;
         void node._iseqRefreshPrompts?.();
       }
+      // The image snapshot carries no prompt fields; grade prompts from
+      // the checkpoint state so a permanent prompt Clear blocks here too.
       const planFor = (active, pending) => planCheckpointLoaderRestore(
         { loaders: { [nodeUid]: expected } },
-        [{ nodeUid, active, pending }],
+        [{ nodeUid, active, pending, prompt: node.getLoaderCheckpointState() }],
       );
       const syncSubfoldersToWidget = () => {
         const targetSub = expected.include_subfolders ?? expected.includeSubfolders;
@@ -2354,6 +2441,9 @@ export function registerLoaderLogic(nodeType) {
         hasSequencePayload(currentSnap) ? currentSnap : null,
         pending?.sequence || null,
       );
+      // A permanent prompt Clear blocks before any manifest restore can
+      // rebuild the images and resume promptless.
+      if (plan.level === "prompt_cleared") return mismatch(plan.reason);
       // Frozen params already restored include_subfolders silently, but no
       // widget callback rescans. An active list emptied by toggling it off
       // is rebuilt from the frozen manifest, then validated by a rescan of
@@ -2384,6 +2474,12 @@ export function registerLoaderLogic(nodeType) {
             "checkpoint_manifest_validate",
             { restoreValidate: true },
           );
+          const promptsRestored = await node.restorePendingPrompts?.();
+          if (plan.decisions[0]?.promptSource === "pending" && !promptsRestored) {
+            return mismatch(
+              "Pending prompts could not be restored; checkpoint cannot resume. Reload the prompts or Reset.",
+            );
+          }
           return {
             ok: true,
             status: "reloaded_sequence",
@@ -2395,8 +2491,19 @@ export function registerLoaderLogic(nodeType) {
         }
       }
       if (plan.action === "blocked") return mismatch(plan.reason);
-      if (plan.decisions[0]?.source === "active") {
+      // "none" is a prompt-only (or empty) frozen entry: no image list to
+      // grade, so pending prompts restore and loaded prompts match.
+      if (plan.decisions[0]?.source === "active" ||
+          plan.decisions[0]?.source === "none") {
         syncSubfoldersToWidget();
+        // The flag restores pending prompts like a pending sequence; a
+        // planned restore that fails must not resume promptless.
+        const promptsRestored = await node.restorePendingPrompts?.();
+        if (plan.decisions[0]?.promptSource === "pending" && !promptsRestored) {
+          return mismatch(
+            "Pending prompts could not be restored; checkpoint cannot resume. Reload the prompts or Reset.",
+          );
+        }
         // The Queuer already emitted the full checkpoint resume detail.
         return {
           ok: true,
@@ -2416,6 +2523,13 @@ export function registerLoaderLogic(nodeType) {
         );
         if (reloaded && restoredPlan.action !== "blocked") {
           syncSubfoldersToWidget();
+          const promptsRestored = await node.restorePendingPrompts?.();
+          if (restoredPlan.decisions[0]?.promptSource === "pending" &&
+              !promptsRestored) {
+            return mismatch(
+              "Pending prompts could not be restored; checkpoint cannot resume. Reload the prompts or Reset.",
+            );
+          }
           // Member counts come from the Queuer resume detail, not the sequence.
           return {
             ok: true,
@@ -2456,6 +2570,8 @@ export function registerLoaderLogic(nodeType) {
         node._iseqSequenceRecord = null;
         node._iseqPendingRecord = null;
         node._iseqHubPendingClear = null;
+        node._iseqPromptPending = null;
+        node._iseqPromptCleared = false;
         node._iseqClearedCount = 0;
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: "local_path" });
         node._iseqExplicitMismatch = null;
@@ -2486,6 +2602,15 @@ export function registerLoaderLogic(nodeType) {
         });
         node._iseqPendingRecord = pending;
         node._iseqHubPendingClear = pending;
+        // Prompt pending/permanent state survives reopen beside the images.
+        node._iseqPromptPending = pendingPromptFromSection(hubSection);
+        node._iseqPromptCleared = Boolean(hubSection.prompt_cleared);
+        if (node._iseqPromptPending || node._iseqPromptCleared) {
+          setWidgetValueSilent("prompt_directory", "");
+          node._iseqPromptItems = [];
+          node._iseqPromptTotal = 0;
+          void node._iseqRefreshPrompts?.();
+        }
         node._sequenceSnapshot = sequenceEngine.buildSequenceSnapshot({ sourceType: "local_path" });
         pushStatus(loaderStatusEngine.emptyState(), opId);
         dispatchSequenceChanged(notifyReason, extraDetail);
@@ -2493,14 +2618,15 @@ export function registerLoaderLogic(nodeType) {
         return;
       }
       captureLegacyLoaderState(node);
-      const hubSeq = hubSection && (hubSection.files?.length || hubSection.directory || hubSection.prompt_directory || hubSection.params?.prompt_directory)
+      const hubSeq = hubSection && (hubSection.files?.length || hubSection.directory || hubSection.prompt_directory || hubSection.params?.prompt_directory || hubSection.prompt_pending_clear || hubSection.prompt_cleared)
         ? loaderSectionToSequence(hubSection)
         : null;
       const legacySeq = node._iseqLegacySequence || null;
       const legacyPending = normalizePendingRecord(node._iseqLegacyPending);
       node._iseqLegacySequence = null;
       node._iseqLegacyPending = null;
-      const chosen = hubSeq && (hasSequencePayload(hubSeq) || hubSeq.prompt_directory)
+      const chosen = hubSeq && (hasSequencePayload(hubSeq) || hubSeq.prompt_directory ||
+          hubSeq.prompt_pending_clear || hubSeq.prompt_cleared)
         ? hubSeq
         : legacySeq && hasSequencePayload(legacySeq)
           ? legacySeq
@@ -3366,14 +3492,28 @@ export function registerLoaderLogic(nodeType) {
     const refreshPrompts = async () => {
       // Prompt folder only: never probe or adopt the image directory.
       const dir = promptDirValue();
+      if (!dir && (node._iseqPromptItems || []).length > 0) {
+        // Loaded prompts survive a folder cleared underneath the editor;
+        // the explicit clear action empties the items itself first.
+        return null;
+      }
       if (!dir) {
         node._iseqPromptItems = [];
         node._iseqPromptTotal = 0;
-        node.setPromptEditorState?.({ dir: "", promptFile: node._iseqPromptFile || "", files: [], items: [], total: 0, error: "", warning: "", notice: "" });
+        // Pending prompts show as empty; Reload/Clear stay usable on them.
+        node.setPromptEditorState?.({ dir: "", promptFile: "", files: [], items: [], total: 0, error: "", warning: "", notice: "", pendingPrompt: Boolean(getPromptPending()) });
         return null;
       }
+      const pendingAtStart = node._iseqPromptPending;
       const res = await coreApi.listPrompts(dir);
       if (node._iseqDisposed) return null;
+      // A Clear (or folder change) while this read was in flight wins:
+      // the stale result must not null the pending prompts or flip the
+      // editor back to pendingPrompt:false, which left Reload disabled
+      // after the first Clear. Re-run for the current state instead.
+      if (promptDirValue() !== dir || node._iseqPromptPending !== pendingAtStart) {
+        return refreshPrompts();
+      }
       if (!res?.ok) {
         // A failed reload (e.g. an external edit broke the JSON) must
         // not unload prompts that are already loaded and in use: keep
@@ -3394,6 +3534,9 @@ export function registerLoaderLogic(nodeType) {
       }
       node._iseqPromptItems = Array.isArray(res.items) ? res.items : [];
       node._iseqPromptTotal = Math.max(0, Math.floor(Number(res.total) || 0));
+      // A successfully loaded folder wins over pending/permanent clear state.
+      node._iseqPromptCleared = false;
+      node._iseqPromptPending = null;
       // Checkpoint froze the prompt sequence; a changed/deleted JSON since
       // then must be visible, and the frozen count keeps Queuer total sane
       // until the files are restored (execution reads the folder live).
@@ -3416,14 +3559,53 @@ export function registerLoaderLogic(nodeType) {
         error: "",
         warning: res.error || promptWarning,
         notice: "",
+        pendingPrompt: false,
       });
       syncDiagnostics();
       publishLoaderTotalState("prompts_refreshed");
       return res;
     };
     node._iseqRefreshPrompts = refreshPrompts;
+    // Reload/flag restore: pending prompts become the loaded prompts
+    // again; an already-loaded folder simply drops the pending copy.
+    const restorePendingPrompts = async () => {
+      const pending = getPromptPending();
+      if (!pending || node._iseqDisposed) return false;
+      if (promptDirValue() || (node._iseqPromptItems || []).length > 0) {
+        node._iseqPromptPending = null;
+        await refreshPrompts();
+        return true;
+      }
+      node._iseqPromptPending = null;
+      node._iseqPromptCleared = false;
+      node._iseqPromptFile = pending.file || "";
+      node.properties = node.properties || {};
+      node.properties.iseqPromptFile = node._iseqPromptFile;
+      node._iseqPromptItems = [...pending.items];
+      node._iseqPromptTotal = pending.items.length;
+      setPromptDirValue(pending.directory);
+      cancelPendingMemberParamWrites(node, HUB_SECTIONS.LOADER);
+      await refreshPrompts();
+      syncDiagnostics();
+      publishLoaderTotalState("prompts_reloaded");
+      dispatchSequenceChanged("prompts_reloaded");
+      await persistSequenceNow(null, node._iseqOpSeq);
+      return true;
+    };
+    node.restorePendingPrompts = restorePendingPrompts;
     node.onPromptEditorAction = async (action, payload = {}) => {
-      if (action === "refresh") { await refreshPrompts(); return true; }
+      if (action === "refresh") {
+        // Loaded prompts re-read disk as before; empty-after-Clear
+        // restores the pending prompts on the explicit Reload click.
+        const plan = planPromptReload({
+          directory: promptDirValue(),
+          items: node._iseqPromptItems || [],
+          pending: getPromptPending(),
+        });
+        if (plan.action === "restore" && payload.restorePending) await restorePendingPrompts();
+        else await refreshPrompts();
+        return true;
+      }
       if (action === "select-file") {
         node._iseqPromptFile = String(payload.file || "");
         node.properties = node.properties || {};
@@ -3490,17 +3672,26 @@ export function registerLoaderLogic(nodeType) {
         return outcome;
       }
       if (action === "clear-prompts") {
-        // Unload the prompt folder: back to no JSON loaded, Prompts: 0.
-        // The JSON files on disk are never touched; choosing the folder
-        // again reloads them. A saved checkpoint keeps its frozen copy,
-        // so loading it (red flag) still restores its prompts.
-        if (!promptDirValue() && !(node._iseqPromptItems || []).length) return { ok: true };
+        // First Clear parks the prompts as pending (Prompts: 0; Reload or
+        // the Queuer flag restores them); Clear again while pending is
+        // permanent and never resurrects. JSON files stay on disk and a
+        // saved checkpoint keeps its frozen copy untouched.
+        const plan = planPromptClear({
+          directory: promptDirValue(),
+          file: node._iseqPromptFile || "",
+          items: node._iseqPromptItems || [],
+          pending: getPromptPending(),
+        });
+        if (plan.action === "noop") return { ok: true };
         node.setPromptEditorState?.({ notice: "Clearing loaded prompts..." });
         const gate = await awaitDestructiveGate("prompt_editor_clear");
         if (!gate.ok) {
           node.setPromptEditorState?.({ notice: "Restore has not settled yet; nothing was changed." });
           return { ok: false, error: "Restore has not settled yet; nothing was changed." };
         }
+        const permanent = plan.action === "permanent";
+        node._iseqPromptPending = permanent ? null : plan.pending;
+        node._iseqPromptCleared = permanent;
         setPromptDirValue("");
         // The widget callback debounced a member-param section write; the
         // authoritative persist below supersedes it, so cancel the duplicate.
@@ -3511,19 +3702,25 @@ export function registerLoaderLogic(nodeType) {
         node._iseqPromptItems = [];
         node._iseqPromptTotal = 0;
         node._iseqPromptWarning = "";
-        // Strip prompt fields from every in-memory record the snapshot
-        // write falls back to, or the cleared folder would resurrect.
+        // Strip active prompt fields from every in-memory record the
+        // snapshot write falls back to, or the folder would resurrect;
+        // pending fields ride only in the live section write itself.
+        const strip = {
+          prompt_directory: "", prompt_file: "", prompt_items: [],
+          prompt_cleared: permanent,
+          prompt_pending_clear: !permanent,
+          pending_prompt_directory: permanent ? "" : plan.pending.directory,
+          pending_prompt_file: permanent ? "" : plan.pending.file,
+          pending_prompt_items: permanent ? [] : plan.pending.items,
+        };
         if (node._iseqSequenceRecord) {
-          node._iseqSequenceRecord = {
-            ...node._iseqSequenceRecord,
-            prompt_directory: "", prompt_file: "", prompt_items: [],
-          };
+          node._iseqSequenceRecord = { ...node._iseqSequenceRecord, ...strip };
         }
         const pending = getPendingClearRecord();
         if (pending?.sequence) {
           const stripped = {
             ...pending,
-            sequence: { ...pending.sequence, prompt_directory: "", prompt_file: "", prompt_items: [] },
+            sequence: { ...pending.sequence, ...strip },
           };
           node._iseqHubPendingClear = stripped;
           node._iseqPendingRecord = stripped;
@@ -3535,7 +3732,16 @@ export function registerLoaderLogic(nodeType) {
         publishLoaderTotalState("prompts_cleared");
         dispatchSequenceChanged("prompts_cleared");
         await persistSequenceNow(null, node._iseqOpSeq);
-        return { ok: true };
+        // The Clear owns the pending state until the user acts: if an
+        // async sync overwrote it during the persist, restore it and
+        // re-assert the editor so Reload/Clear stay active at once.
+        if (!permanent && !getPromptPending()) node._iseqPromptPending = plan.pending;
+        node.setPromptEditorState?.({
+          dir: "", promptFile: "", files: [], items: [], total: 0,
+          error: "", warning: "", notice: "",
+          pendingPrompt: !permanent && Boolean(getPromptPending()),
+        });
+        return { ok: true, pending: !permanent };
       }
       if (action === "save") {
         const dir = promptDirValue();

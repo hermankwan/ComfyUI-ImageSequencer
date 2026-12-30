@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.1.1.20261228.1 | @date 2026-12-28 | Executed intake reads total_counts echo
+// @version v1.1.2.20261229.3 | @date 2026-12-29 | Prompt-only pending mirrors image pending
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -61,6 +61,7 @@ import {
   decideResetSnapshotAction,
   gradedMatch,
   directoryInUploadScope,
+  loaderEntryHasImagePayload,
   loaderPresence,
   loaderSectionHasSequence,
   normalizeLoaderSection,
@@ -323,6 +324,30 @@ export class QueueSequenceLogic {
     if (!ckpt || typeof ckpt !== "object") {
       return { valid: false, level: "missing", needsConfirm: false, reason: MSG_SEQ_MISMATCH };
     }
+    // A checkpoint saved with prompts never resumes after a permanent
+    // prompt Clear, even when images alone still match the total; the
+    // graded plan names it before the total check can misreport it as an
+    // image count change. Pending prompts pass: the flag restores them.
+    if (Array.isArray(loaderSections) && loaderSections.length > 0) {
+      const promptPlan = planCheckpointLoaderRestore(
+        ckpt,
+        loaderSections.map((section) => ({
+          nodeUid: String(section?.node_uid || section?.nodeUid || ""),
+          active: section?.pending ? null : section,
+          pending: section?.pending ? section : null,
+          prompt: section,
+        })),
+      );
+      const promptBlocked = promptPlan.decisions.find(
+        (decision) => decision.level === "prompt_cleared",
+      );
+      if (promptBlocked) {
+        return {
+          valid: false, level: "prompt_cleared",
+          needsConfirm: false, reason: promptBlocked.reason,
+        };
+      }
+    }
     const ckptTotal = Math.max(0, Math.floor(Number(ckpt.total) || 0));
     const effectiveTotal =
       total > 0
@@ -366,6 +391,11 @@ export class QueueSequenceLogic {
     );
     let worst = { level: "exact", ok: true, needsConfirm: false, reason: "" };
     for (let i = 0; i < expectedLoaders.length; i += 1) {
+      // A prompt-only frozen entry has no image sequence to grade; its
+      // total is the prompt count, already checked above and by the
+      // prompt plan. Grading it as images read pending/reloaded prompts
+      // as a missing sequence and kept the checkpoint red after Reload.
+      if (!loaderEntryHasImagePayload(expectedLoaders[i])) continue;
       const expectedUid = String(expectedLoaders[i]?.node_uid || expectedLoaders[i]?.nodeUid || "");
       // A section without a UID is the legacy single-Loader fallback only.
       const current = currentByUid.get(expectedUid) ||
@@ -814,6 +844,8 @@ function inspectLoaderKeepSnapshotState(queuerNode) {
       pendingHint: Boolean(
         (typeof loader.hasReloadableSequence === "function" &&
           loader.hasReloadableSequence()) ||
+        (typeof loader.hasPendingPrompts === "function" &&
+          loader.hasPendingPrompts()) ||
           loader.properties?.iseq_pending_clear_sequence?.markedForDelete ||
           loader._iseqHubPendingClear?.markedForDelete ||
           readLoaderPendingClearFromStorage(loader),
@@ -932,6 +964,17 @@ function buildLoaderSnapshotEntry(loaderNode, fallbackTotal, activeStep) {
     file_types: source.fileTypes ?? source.file_types ?? loaderState?.fileTypes ?? "all",
     sort_order: source.sortOrder ?? source.sort_order ?? loaderState?.sortOrder ?? "natural",
     output_method: loaderState?.outputMethod ?? source.outputMethod ?? "sequence",
+    // Prompt fields are part of the Loader section; omitting them emptied
+    // the live prompt folder at checkpoint save and sequence sync.
+    prompt_directory: loaderState?.prompt_directory ?? source.prompt_directory ?? "",
+    prompt_file: loaderState?.prompt_file ?? source.prompt_file ?? "",
+    prompt_items: loaderState?.prompt_items ?? source.prompt_items ?? [],
+    prompt_cleared: Boolean(loaderState?.prompt_cleared ?? source.prompt_cleared),
+    // Pending prompts stay pending in Queuer-built entries and checkpoints.
+    prompt_pending_clear: Boolean(loaderState?.prompt_pending_clear ?? source.prompt_pending_clear),
+    pending_prompt_directory: loaderState?.pending_prompt_directory ?? source.pending_prompt_directory ?? "",
+    pending_prompt_file: loaderState?.pending_prompt_file ?? source.pending_prompt_file ?? "",
+    pending_prompt_items: loaderState?.pending_prompt_items ?? source.pending_prompt_items ?? [],
     sourceType: source.sourceType ?? loaderState?.sourceType ?? "local_path",
     source_label: source.source_label ?? source.sourceLabel ?? "",
     files,
@@ -2099,6 +2142,8 @@ export function registerQueuerLogic(nodeType) {
             nodeUid,
             active: entry && !entry.pending ? entry : null,
             pending: entry?.pending ? entry : null,
+            // Prompt state rides the same entry, pending image or not.
+            prompt: entry,
           };
         }),
       );
@@ -2143,6 +2188,35 @@ export function registerQueuerLogic(nodeType) {
         reloaded = true;
       }
       if (reloaded) {
+        seqState = await syncSequenceFromLoader({ allowPendingReload: false });
+        if (!seqState || node._iseqDisposed) {
+          return { ok: false, reloaded, seqState, reason: MSG_SEQ_MISMATCH, plan };
+        }
+      }
+      // The flag also restores pending prompts once the graded plan has
+      // passed; a permanent prompt clear never reaches here (the plan
+      // blocks it), and a planned pending restore that fails blocks too
+      // instead of resuming promptless.
+      let promptsRestored = false;
+      const plannedPromptUids = new Set(plan.promptReloadNodeUids || []);
+      for (const loader of findConnectedLoaderNodes(node)) {
+        const uid = readNodeUid(loader, "loader");
+        const restored = typeof loader.restorePendingPrompts === "function"
+          ? Boolean(await loader.restorePendingPrompts())
+          : false;
+        if (restored) promptsRestored = true;
+        if (plannedPromptUids.has(uid) && !restored) {
+          return {
+            ok: false,
+            reloaded,
+            seqState,
+            reason: "Pending prompts could not be restored; checkpoint cannot resume. Reload the prompts or Reset.",
+            plan,
+          };
+        }
+      }
+      if (promptsRestored) {
+        reloaded = true;
         seqState = await syncSequenceFromLoader({ allowPendingReload: false });
         if (!seqState || node._iseqDisposed) {
           return { ok: false, reloaded, seqState, reason: MSG_SEQ_MISMATCH, plan };
@@ -3257,12 +3331,29 @@ export function registerQueuerLogic(nodeType) {
       if (!seqState) return;
 
       const savedCkpt = node._iseqCheckpoint || null;
+      // A checkpoint saved with prompts blocks Queue all outright after a
+      // permanent prompt Clear, armed or not: a fresh promptless run is
+      // not a way around it. Reload the prompts or Reset to clear it.
+      if (savedCkpt) {
+        const promptPlan = planCheckpointRestore(savedCkpt, seqState);
+        const promptBlocked = promptPlan.decisions.find(
+          (decision) => decision.level === "prompt_cleared",
+        );
+        if (promptBlocked) {
+          node._iseqMismatchMessage = promptBlocked.reason;
+          node._iseqCheckpointHint = "";
+          pushView();
+          return;
+        }
+      }
       // An armed checkpoint resumes directly; no checkpoint or a consumed arm starts fresh.
       const useRestoredCheckpoint = node._iseqResumeArm.isArmedFor(savedCkpt);
       if (useRestoredCheckpoint) {
-        // A sequence cleared after the flag load must be active again before running.
+        // A sequence or prompts cleared after the flag load must be
+        // active again before running; pending copies restore here.
         const plan = planCheckpointRestore(savedCkpt, seqState);
-        if (plan.action === "blocked" || plan.reloadNodeUids.length > 0) {
+        if (plan.action === "blocked" || plan.reloadNodeUids.length > 0 ||
+            (plan.promptReloadNodeUids || []).length > 0) {
           const resolved = await resolveCheckpointSequenceState(savedCkpt);
           if (!resolved.ok) {
             failRestoreOrMismatch(resolved.reason);

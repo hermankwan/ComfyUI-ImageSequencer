@@ -2,7 +2,7 @@
 // web/js/nodes/loader_ui.js
 // Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
 // @layer ui
-// @version v1.1.0.20261227.3 | @date 2026-12-27 | Clearing feedback; release comment polish
+// @version v1.1.0.20261227.4 | @date 2026-12-29 | Prompt editor resync on rebuild keeps pending Reload active
 
 import {
   createNodeUIDOMBox,
@@ -555,6 +555,9 @@ export function setupLoaderUI(nodeType) {
     });
     node._iseqPromptEditor = promptEditor;
     node.setPromptEditorState = (state) => promptEditor.setState(state);
+    // A rebuilt editor (renderer remount) starts blank; resync it from
+    // logic state so a pending prompt Clear keeps Reload active.
+    void node._iseqRefreshPrompts?.();
     node.followPromptEditor = (frameIndex) => promptEditor.followPrompt(frameIndex);
 
     // No reserved blank: the prompt field fills this space until a warning shows.

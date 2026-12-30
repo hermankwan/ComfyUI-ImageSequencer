@@ -2,7 +2,7 @@
 # routes.py
 # HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
 # @layer backend
-# @version v1.1.0.20261227.7 | @date 2026-12-27 | Folder-less uploads store directly in the node scope
+# @version v1.1.2.20261229.1 | @date 2026-12-29 | Disk guard preserves loaded and pending prompts
 
 from __future__ import annotations
 
@@ -54,6 +54,7 @@ from .modules.snapshot_store import (
     normalize_members,
     normalize_section,
     parse_legacy_section_key,
+    preserve_loader_prompt,
     write_json_atomic,
 )
 from .modules import cache_store, upload_store
@@ -1636,6 +1637,7 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
         )
 
         def apply(doc: dict[str, Any]) -> None:
+            nonlocal normalized
             if action == "clear_sections":
                 for sec, uid in batch_clears:
                     doc["sections"].setdefault(sec, {})[uid] = {
@@ -1665,6 +1667,11 @@ def _snapshot_state_sync(payload: dict[str, Any]) -> web.Response:
                         for field in ("checkpoint_confirm", "active_tab"):
                             if field not in state_payload and field not in normalized and existing.get(field):
                                 normalized[field] = existing[field]
+                if section == "loader" and normalized is not None:
+                    # Final disk guard: an empty prompt field cannot erase a
+                    # stored folder or pending copy; only prompt_cleared may.
+                    normalized = preserve_loader_prompt(
+                        doc["sections"].get(section, {}).get(node_uid), normalized)
                 doc["sections"].setdefault(section, {})[node_uid] = normalized
             elif clear_section_flag:
                 doc["sections"][section] = {}

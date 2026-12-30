@@ -2,7 +2,7 @@
 // web/js/core/hub.js
 // Snapshot hub: schema v2 persistence, envelope bus, and prompt claims on the identity layer.
 // @layer core
-// @version v1.1.0.20261227.9 | @date 2026-12-27 | Subgraph identity delegates to root; fork toast deduped
+// @version v1.1.2.20261229.1 | @date 2026-12-29 | Prompt pending clear guards and reopen rescue
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -66,6 +66,7 @@ import {
   normalizeWorkflowName as normalizeSnapshotWorkflowName,
   parseLegacySectionKey,
   readCheckpointEntry,
+  rescueLoaderPromptDirectory,
   sectionHasSnapshotContent,
   uploadCleanupFailureDetail,
 } from "./snapshot.js";
@@ -2332,11 +2333,18 @@ function applyLiveMemberParams(node, section, state, authority = "snapshot") {
   if (node._iseqParamsCheckpointId) return;
   const uid = readNodeUid(node, section);
   const widgetParams = collectMemberParams(node, section);
-  const { params, missingKeys } = resolveMemberParams(section, {
+  const resolved = resolveMemberParams(section, {
     live: state.params,
     widget: widgetParams,
     authority,
   });
+  const params = { ...resolved.params };
+  const { missingKeys } = resolved;
+  // A pending/permanent prompt clear outranks a workflow widget folder.
+  if (section === HUB_SECTIONS.LOADER &&
+      (state.prompt_pending_clear || state.prompt_cleared)) {
+    params.prompt_directory = "";
+  }
   node._iseqParamsSynced = true;
   node._iseqParamsWasMember = true;
   afterMemberParamsApplied(node, section, applyMemberParams(node, section, params));
@@ -2366,10 +2374,17 @@ function applyLiveMemberParams(node, section, state, authority = "snapshot") {
 // fallbacks that restore from the checkpoint because no live section exists.
 export function applyCheckpointMemberParamsToNode(node, section, entry, checkpointId = "") {
   if (!node || !entry || typeof entry !== "object" || nodeRole(node) !== section) return [];
-  const { params } = resolveMemberParams(section, {
+  const resolved = resolveMemberParams(section, {
     checkpoint: entry.params,
     widget: collectMemberParams(node, section),
   });
+  const params = { ...resolved.params };
+  // A permanent prompt clear outranks the frozen folder; a pending clear
+  // is restored by the flag path itself, so frozen params may still load.
+  if (section === HUB_SECTIONS.LOADER && node._iseqPromptCleared &&
+      !node._iseqPromptPending) {
+    params.prompt_directory = "";
+  }
   node._iseqParamsSynced = true;
   node._iseqParamsCheckpointId = String(checkpointId || entry.checkpoint_id || "checkpoint");
   const applied = applyMemberParams(node, section, params);
@@ -2505,8 +2520,10 @@ export async function readSnapshotSectionState(node, section, nodeKey = "", opts
   if (!validateIdentityContext(node.graph, context, node)) return null;
   if (!doc) return null;
   rememberSnapshotVersion(id, doc.version ?? 0);
-  const state = doc.sections?.[sec]?.[uid];
+  let state = doc.sections?.[sec]?.[uid];
   if (state && typeof state === "object") {
+    // A live section clobbered by a prompt-less entry recovers its folder.
+    if (sec === HUB_SECTIONS.LOADER) state = rescueLoaderPromptDirectory(state, doc, uid);
     rememberSectionState(node, sec, uid, state);
     applyLiveMemberParams(node, sec, state, opts.paramsAuthority || "snapshot");
     return { ...state, node_uid: uid };
@@ -2567,6 +2584,46 @@ export async function writeSnapshotSectionState(
   ) {
     const collected = collectMemberParams(effectiveTarget, sec);
     if (Object.keys(collected).length) payload = { ...payload, params: collected };
+  }
+  // Empty never clobbers a loaded prompt folder or a pending prompt clear;
+  // only an explicit pending/permanent clear write may empty the active side.
+  if (sec === HUB_SECTIONS.LOADER && Object.keys(payload).length > 0 &&
+      !payload.prompt_cleared && !payload.prompt_pending_clear) {
+    const last = _lastSectionStates.get(memberParamsKey(effectiveTarget, sec, uid)) || {};
+    const widgetDir = collectMemberParams(effectiveTarget, sec).prompt_directory || "";
+    const promptDir = payload.prompt_directory || widgetDir ||
+      last.prompt_directory || last.params?.prompt_directory || "";
+    // A stale empty write keeps pending pending: no refill, no dropped copy.
+    if (!payload.prompt_directory && last.prompt_pending_clear &&
+        !(Array.isArray(payload.prompt_items) && payload.prompt_items.length)) {
+      payload = {
+        ...payload,
+        prompt_directory: "",
+        prompt_file: "",
+        prompt_items: [],
+        prompt_pending_clear: true,
+        pending_prompt_directory: last.pending_prompt_directory || "",
+        pending_prompt_file: last.pending_prompt_file || "",
+        pending_prompt_items: last.pending_prompt_items || [],
+        ...(payload.params
+          ? { params: { ...payload.params, prompt_directory: "" } }
+          : {}),
+      };
+    } else if (promptDir && (!payload.prompt_directory || payload.params?.prompt_directory === "")) {
+      payload = {
+        ...payload,
+        prompt_directory: promptDir,
+        prompt_file: payload.prompt_file || last.prompt_file || "",
+        ...(Array.isArray(payload.prompt_items) && payload.prompt_items.length
+          ? {}
+          : Array.isArray(last.prompt_items) && last.prompt_items.length
+            ? { prompt_items: last.prompt_items }
+            : {}),
+        ...(payload.params
+          ? { params: { ...payload.params, prompt_directory: payload.params.prompt_directory || promptDir } }
+          : {}),
+      };
+    }
   }
   const state = Object.keys(statePayload).length === 0
     ? { ...emptySection(sec), params: {}, node_uid: uid }

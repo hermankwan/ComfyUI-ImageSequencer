@@ -45,7 +45,7 @@
   * Interrupt 或自然完成后显示 `💾`（Save checkpoint）；运行中、Hold 中或手动 Prev/Next 后保存会被拒绝并说明原因。断点把成员状态冻结进工作流快照（`snapshots/ss_<workflowUid>_<queuerUid>_<nameCode>.json`）。
   * 存在断点时变为粉色 `🚩`；点击载入（冻结值优先），下一次 `Queue all` 从 `index + 1` 续跑。Reset 前可重复载入。
   * 检测到序列内容或长度与已固定断点不一致时变为黄色警告态。
-  * 成员 Loader Clear 一次后点 🚩，会先自动载回匹配的 pending 序列，再等待 Queue All 续跑；Clear 两次彻底清除后点 🚩 会报错找不到匹配序列，断点保留，可重新载入匹配序列或 Reset 清除。
+  * 成员 Loader Clear 一次后点 🚩，会先自动载回匹配的 pending 序列，再等待 Queue All 续跑；Clear 两次彻底清除后点 🚩 会报错找不到匹配序列，断点保留，可重新载入匹配序列或 Reset 清除。提示词同理：pending 提示词（提示词 Clear 一次）可经 🚩 或已 arm 的 **Queue all** 恢复；提示词 Clear 两次后，带提示词保存的断点拒绝无提示词续跑——🚩 与 **Queue all** 都会报 `Prompts cleared permanently; checkpoint cannot resume. Reset or reload the matching prompts.`，重新载入提示词或 Reset 清除断点后才解除。保存时无提示词的断点不受影响。
 * **主控制行：**
   * **Queue all / Stop / Stopping...：** 运行整个序列，或在载入断点后从断点续跑；未载入断点时永远从第 1 帧开始。Stop 让当前帧跑完后中断，且只移除本次运行自己的挂起 prompt，绝不清整个 ComfyUI 队列。
   * **‹ Prev / Next ›：** 空闲状态下手动向前或向后单步切换 `index`。
@@ -55,7 +55,7 @@
   * **Reset：** 清除断点与成员 Viewer/Saver/Timer 状态及成员 Viewer 缓存。它永不清 Loader 序列/pending、通用（未连线）节点、其他工作流或 Saver 输出图。
 * **底部状态摘要与提示区：**
   * 第一行显示各槽位长度与提示词数，例如 `Slot: s1= 54; i2= 1; s3= 0; s4= 0; s5= 0 | Prompts: 6`——槽位间分号。第二行显示 `Index: N | Total: N (auto)`，`total` 连线时显示 `(max)`，因为 Total 包括提示词数量。每槽前缀按连入类型实时显示：序列 `s`、图像 tensor `i`。
-  * 第二行在存在断点时显示 `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear`；在序列变化导致断点不匹配时显示红色警告 `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.`。若任一成员 Loader 只是 Clear 一次（不论槽位大小），则显示琥珀色提示 `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].`，进度保持断点位置；序列已与断点不同时提示 `Sequence pending, changed since checkpoint. Click 🚩 to review.`（仍载入时为 `Sequence changed since checkpoint. Click 🚩 to review.`），图片数量改变或第二次 Clear 则保持红色警告。
+  * 第二行在存在断点时显示 `Checkpoint saved at X / Y, click 🚩 to load or Reset to clear`；在序列变化导致断点不匹配时显示红色警告 `Sequence mismatch detected. Click Rescan after reloading the matched one, or Reset to clear.`。若任一成员 Loader 只是 Clear 一次（不论槽位大小），则显示琥珀色提示 `Sequence pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].`，进度保持断点位置；序列已与断点不同时提示 `Sequence pending, changed since checkpoint. Click 🚩 to review.`（仍载入时为 `Sequence changed since checkpoint. Click 🚩 to review.`），pending 提示词则提示 `Prompts pending (cleared). Click 🚩 to reload and resume checkpoint [X/Y].`（两者都 pending 时为 `Sequence and prompts pending (cleared). ...`），图片数量改变、图片第二次 Clear，或带提示词断点的提示词第二次 Clear，则保持红色警告。
 
 ### 2.4 尺寸归一化策略（SizePolicy）细节
 当启用 `uniform_max_side = true` 时，节点会对所有有效槽位输出执行 `ImageTransformer.apply_size_policy_tensor`：

@@ -2,7 +2,7 @@
 // web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 // @layer core
-// @version v1.1.0.20261227.1 | @date 2026-12-27 | Legacy bottom gap equals sides all nodes; release comment polish
+// @version v1.1.2.20261229.1 | @date 2026-12-29 | Dombox row fills spare node height in Vue nodes
 
 const STYLE_ID = "iseq-node-ui-dombox-style";
 const DEFAULT_SIDE_GAP = 10;
@@ -25,7 +25,7 @@ export const QUEUER_INITIAL_HEIGHT = 520;
 export const LOADER_DROPZONE_EMPTY_TEXT = "Drag & drop folder / files here";
 
 // Inline wrapper properties owned by the Vue fill path.
-const WRAPPER_GEOMETRY_PROPS = ["position", "min-height", "min-width", "overflow"];
+const WRAPPER_GEOMETRY_PROPS = ["position", "min-height", "min-width", "overflow", "height", "flex"];
 
 // Inline dombox properties owned by the sizing paths.
 const DOMBOX_GEOMETRY_PROPS = [
@@ -296,6 +296,24 @@ export function computeVueHeightCap({
   const available = Math.floor((nodeBottom - wrapperTop) / usableScale - pad);
   if (available <= 0) return 0;
   return available < wrapperHeight - 1 ? available : null;
+}
+
+// Pure Vue fill height: the dombox row owns every pixel from its top to the
+// node bottom pad, so stretching the node stretches the flex container
+// instead of leaving dead space under a content-sized (or saved-height) row.
+export function computeVueFillHeight({
+  nodeBottom,
+  wrapperTop,
+  scale = 1,
+  bottomPad = VUE_BOTTOM_PAD,
+  minHeight = 0,
+} = {}) {
+  if (!Number.isFinite(nodeBottom) || !Number.isFinite(wrapperTop)) return null;
+  const usableScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const pad = Number.isFinite(bottomPad) && bottomPad > 0 ? bottomPad : 0;
+  const floor = Number.isFinite(minHeight) && minHeight > 0 ? minHeight : 0;
+  const available = Math.floor((nodeBottom - wrapperTop) / usableScale - pad);
+  return Math.max(floor, available);
 }
 
 const WHEEL_LINE_PX = 16;
@@ -720,6 +738,12 @@ export function createNodeUIDOMBox(node, options = {}) {
       // Content min-width must never widen the node past its initial width.
       setStyleIfChanged(wrapperEl, "min-width", "0px");
       setStyleIfChanged(wrapperEl, "overflow", "hidden");
+      // The dombox is the last widget row on every node, so it takes all
+      // spare height: flex-grow for the frontend column layout, plus an
+      // explicit fill height below once the node box is measurable. A
+      // content-sized or saved widget height must not strand dead space
+      // under the flex container when the node is stretched taller.
+      setStyleIfChanged(wrapperEl, "flex", "1 1 auto");
     }
     // Absolute fill removes content height from row sizing, unlike percentage heights on an auto row.
     setStyleIfChanged(domboxEl, "position", "absolute");
@@ -743,6 +767,18 @@ export function createNodeUIDOMBox(node, options = {}) {
         scale,
         wrapperHeight: wrapperEl.clientHeight,
       });
+      // Fill to the node bottom pad so node resize stretches the dombox
+      // (and its flex container) in both directions; the floor keeps
+      // a too-short node scrolling internally instead of collapsing.
+      const fill = computeVueFillHeight({
+        nodeBottom: nodeRect.bottom,
+        wrapperTop: wrapperRect.top,
+        scale,
+        minHeight: getEffectiveMinHeight(),
+      });
+      if (fill !== null && Math.abs(fill - wrapperEl.clientHeight) > 1) {
+        setStyleIfChanged(wrapperEl, "height", `${fill}px`);
+      }
     }
     if (cap === null) {
       if (domboxEl.style.getPropertyValue("max-height")) {
@@ -831,7 +867,17 @@ export function createNodeUIDOMBox(node, options = {}) {
       // Only a minimum height is declared so the frontend layout treats this row as growable.
       // A computeSize override would reclassify the row as fixed height in Vue nodes.
       getMinHeight: () => getEffectiveMinHeight(),
+      // No cap: spare node height belongs to this row (flex container).
+      getMaxHeight: () => undefined,
     });
+    // Some frontend builds only treat a row as growable when the widget
+    // itself carries computeLayoutSize; declare it if the host did not.
+    if (widget && typeof widget.computeLayoutSize !== "function") {
+      widget.computeLayoutSize = () => ({
+        minHeight: getEffectiveMinHeight(),
+        maxHeight: undefined,
+      });
+    }
   }
 
   const applyInitialSize = () => {
