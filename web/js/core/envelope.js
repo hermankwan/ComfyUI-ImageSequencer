@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/envelope.js
 // Pure event envelope and prompt-claim logic shared by all ImageSequencer nodes.
 // @layer core

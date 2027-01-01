@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/timer_state.js
 // Pure per-instance Timer state: one object per Timer node, never shared between nodes.
 // @layer core

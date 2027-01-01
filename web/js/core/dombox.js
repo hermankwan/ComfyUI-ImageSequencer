@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/dombox.js
 // Shared DOM box container with independently configurable upperDOM and lowerDOM.
 // @layer core

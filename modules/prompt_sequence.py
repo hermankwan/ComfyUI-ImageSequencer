@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/prompt_sequence.py
 # Strict prompt JSON parsing: prompts.json plus single-prompt files merged into one sequence.
 # @layer backend

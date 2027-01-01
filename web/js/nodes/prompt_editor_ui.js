@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/prompt_editor_ui.js
 // Prompt sequence editor view: compact editor in the Loader lower container plus expand modal.
 // @layer ui

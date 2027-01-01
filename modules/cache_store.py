@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/cache_store.py
 # Scoped Viewer display-cache store: owner manifest, quotas, eviction, exact deletion.
 # @layer backend

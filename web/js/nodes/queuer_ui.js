@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view

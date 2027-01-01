@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/membership.js
 // Pure topology membership: connected nodes are Queuer members, others are generic.
 // @layer core

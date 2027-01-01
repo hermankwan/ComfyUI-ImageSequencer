@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "turnaround_01_front_fullbody",
+      "prompt": "Use image 1 as the exact character reference. Show the same person full body from head to feet, standing straight and facing the camera directly, arms relaxed at the sides, neutral expression, looking into the camera. Keep the identical face, hairstyle, hair color, body proportions, outfit, colors and accessories from image 1. Plain light grey studio background, even soft lighting, no shadows on the face, photorealistic, sharp details, character reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "turnaround_02_front_three_quarter",
+      "prompt": "Use image 1 as the exact character reference. Show the same person full body from head to feet, body turned 45 degrees to the left in a front three-quarter view, head turned slightly toward the camera, arms relaxed, neutral expression. Keep the identical face, hairstyle, hair color, body proportions, outfit, colors and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, sharp details, character reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "turnaround_03_side_profile",
+      "prompt": "Use image 1 as the exact character reference. Show the same person full body from head to feet in a strict 90 degree side profile view facing left, standing straight, arms relaxed at the sides, neutral expression, eyes looking straight ahead. Keep the identical face structure, hairstyle, hair color, body proportions, outfit, colors and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, sharp details, character reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "turnaround_04_back_three_quarter",
+      "prompt": "Use image 1 as the exact character reference. Show the same person full body from head to feet from a back three-quarter view, body turned 135 degrees away from the camera so the back and one side are visible, head facing away, arms relaxed. Keep the identical hairstyle, hair color, body proportions, outfit design, colors and accessories from image 1, showing the back of the outfit accurately. Plain light grey studio background, even soft lighting, photorealistic, sharp details, character reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "turnaround_05_back_fullbody",
+      "prompt": "Use image 1 as the exact character reference. Show the same person full body from head to feet directly from behind, standing straight, arms relaxed at the sides, head facing away from the camera. Keep the identical hairstyle, hair color, body proportions, outfit design, colors and accessories from image 1, showing the back of the outfit and hair accurately. Plain light grey studio background, even soft lighting, photorealistic, sharp details, character reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "turnaround_06_face_closeup_front",
+      "prompt": "Use image 1 as the exact character reference. A close-up portrait of the same person's head and shoulders facing the camera directly, neutral expression, eyes looking into the camera, hair arranged exactly as in image 1. Keep the identical face, skin tone, hairstyle, hair color and accessories. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, character reference sheet style, no text, no watermark."
+    }
+  ]
+}

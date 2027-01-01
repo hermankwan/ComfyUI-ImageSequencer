@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/viewer_inputs.js
 // Shared ImageSeqViewer input checks, legacy slot migration, and internal step assignment.
 // @layer engine

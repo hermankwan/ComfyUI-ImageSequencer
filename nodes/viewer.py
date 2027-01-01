@@ -1,8 +1,8 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/viewer.py
 # A/B image preview node; sourceless frames cache as scoped display copies.
 # @layer backend
-# @version v1.1.0.20261227.1 | @date 2026-12-27 | Prompt folder DIRECTORY label; release comment polish
+# @version v1.1.3.20261231.1 | @date 2026-12-31 | Every widget carries its own tooltip
 
 from __future__ import annotations
 
@@ -159,10 +159,10 @@ class ImageSeqViewer:
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
-            "required": {"image_a": ("IMAGE",)},
+            "required": {"image_a": ("IMAGE", {"tooltip": "Main image to review (A side)."})},
             "optional": {
-                "image_b": ("IMAGE",),
-                "directory": ("STRING", {"default": "", "forceInput": True}),
+                "image_b": ("IMAGE", {"tooltip": "Compare image for A/B wipe/toggle (B side)."}),
+                "directory": ("STRING", {"default": "", "forceInput": True, "tooltip": "Source folder: wire Loader DIRECTORY here."}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",

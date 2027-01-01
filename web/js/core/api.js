@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/api.js
 // Sole HTTP client for /iseq/* endpoints plus ComfyUI queue/history reads.
 // @layer core

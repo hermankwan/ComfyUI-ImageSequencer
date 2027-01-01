@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # routes.py
 # HTTP endpoints for ImageSequencer; schema v2 snapshots live under snapshots/.
 # @layer backend

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "product_01_front_studio",
+      "prompt": "Use image 1 as the exact product reference. Show the same product from the front, centered, on a clean white studio background with soft even lighting and a subtle natural shadow beneath it. Keep the identical product design, shape, colors, materials, logo and all details from image 1, do not redesign or add anything. Professional e-commerce product photography, sharp focus, no people, no extra objects, no text, no watermark."
+    },
+    {
+      "name": "product_02_three_quarter",
+      "prompt": "Use image 1 as the exact product reference. Show the same product from a 45 degree three-quarter angle, centered, on a clean white studio background with soft even lighting and a subtle natural shadow beneath it. Keep the identical product design, shape, colors, materials, logo and all details from image 1, do not redesign or add anything. Professional e-commerce product photography, sharp focus, no people, no extra objects, no text, no watermark."
+    },
+    {
+      "name": "product_03_side_profile",
+      "prompt": "Use image 1 as the exact product reference. Show the same product in a strict side profile view, centered, on a clean white studio background with soft even lighting and a subtle natural shadow beneath it. Keep the identical product design, shape, colors, materials, logo and all details from image 1, do not redesign or add anything. Professional e-commerce product photography, sharp focus, no people, no extra objects, no text, no watermark."
+    },
+    {
+      "name": "product_04_back_view",
+      "prompt": "Use image 1 as the exact product reference. Show the same product from directly behind, centered, on a clean white studio background with soft even lighting and a subtle natural shadow beneath it. Keep the identical product design, shape, colors and materials from image 1, showing the back accurately, do not redesign or add anything. Professional e-commerce product photography, sharp focus, no people, no extra objects, no text, no watermark."
+    },
+    {
+      "name": "product_05_lifestyle_in_use",
+      "prompt": "Use image 1 as the exact product reference. Show the same product being used naturally in a bright, realistic lifestyle scene with soft daylight and a softly blurred background, the product remaining the clear focus of the image. Keep the identical product design, shape, colors, materials, logo and all details from image 1, do not redesign it. Professional lifestyle product photography, sharp focus on the product, no readable text, no watermark."
+    },
+    {
+      "name": "product_06_hero_advertising",
+      "prompt": "Use image 1 as the exact product reference. A dramatic hero advertising shot of the same product on a dark reflective surface, cinematic side lighting, fine water droplets or a soft glow accent around it, dark gradient background. Keep the identical product design, shape, colors, materials, logo and all details from image 1, do not redesign or add anything. Premium advertising product photography, sharp focus, no people, no text, no watermark."
+    }
+  ]
+}

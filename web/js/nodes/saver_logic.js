@@ -1,8 +1,8 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/saver_logic.js
 // State merge, widget sync, field config, and member snapshot restore for ImageSeqSaver.
 // @layer engine+controller
-// @version v1.1.1.20261228.1 | @date 2026-12-28 | Preview %date always today, legacy widget values migrate
+// @version v1.1.3.20261231.1 | @date 2026-12-31 | Every widget carries its own tooltip
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -2076,6 +2076,12 @@ export function registerSaverLogic(nodeType) {
   };
 
   const WIDGET_TOOLTIPS = {
+    directory: "Source folder: wire Loader DIRECTORY here for %source_folder.",
+    index: "Current frame index: wire Queuer INDEX here.",
+    suffix: "Text for %suffix in filename_template.",
+    format: "original keeps the source format; or convert to png/jpg/webp.",
+    quality: "JPG/WebP quality; ignored for PNG/original PNG.",
+    state_json: "Internal saver state; managed by the node.",
     prefix: "Subfolder under output/. %source_folder %date %time %index %counter",
     filename_template: "File name. %filename %suffix %index %counter %counter<N> %date %time",
     counter: "Counter seed: edit to reset next | 0 = off | linked input wins",
@@ -2091,8 +2097,13 @@ export function registerSaverLogic(nodeType) {
       w._iseqSaverBound = true;
       if (w.name === "state_json") w.hidden = true;
       if (WIDGET_TOOLTIPS[w.name]) {
+        // Unconditional: a tooltip-less string widget makes the host
+        // fall back to showing its default value (e.g. the
+        // filename_template default) as the hover text.
         w.options = w.options || {};
-        if (!w.options.tooltip) w.options.tooltip = WIDGET_TOOLTIPS[w.name];
+        w.tooltip = WIDGET_TOOLTIPS[w.name];
+        w.options.tooltip = WIDGET_TOOLTIPS[w.name];
+        if (w.element) w.element.title = WIDGET_TOOLTIPS[w.name];
       }
       const origCb = w.callback;
       w.callback = function () {

@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/timer_logic.js
 // Engine and controller layer for ImageSeqTimer with one isolated state per node.
 // @layer engine+controller

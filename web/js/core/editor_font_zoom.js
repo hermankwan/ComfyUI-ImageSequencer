@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/editor_font_zoom.js
 // Ctrl+mouse-wheel text zoom for prompt and embed editors, size remembered.
 // @layer core

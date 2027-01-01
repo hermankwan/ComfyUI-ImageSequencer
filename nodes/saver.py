@@ -1,8 +1,8 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/saver.py
 # Batch image saver node with template naming, overwrite modes, and IMAGE / REPORT outputs.
 # @layer backend
-# @version v1.1.1.20261228.1 | @date 2026-12-28 | Parameter order fixed, date_override removed, %date always today
+# @version v1.1.3.20261231.1 | @date 2026-12-31 | Every widget carries its own tooltip
 
 from __future__ import annotations
 
@@ -1054,13 +1054,13 @@ class ImageSeqSaver:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "images": ("IMAGE",),
-                "directory": ("STRING", {"default": ""}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
-                "counter": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1}),
-                "prefix": ("STRING", {"default": "images/%date/%source_folder"}),
-                "suffix": ("STRING", {"default": "_generated"}),
-                "filename_template": ("STRING", {"default": "%filename%suffix"}),
+                "images": ("IMAGE", {"tooltip": "Images to save; a batch saves every image."}),
+                "directory": ("STRING", {"default": "", "tooltip": "Source folder: wire Loader DIRECTORY here for %source_folder."}),
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1, "tooltip": "Current frame index: wire Queuer INDEX here."}),
+                "counter": ("INT", {"default": 1, "min": 0, "max": 999999, "step": 1, "tooltip": "Counter seed: edit to reset next | 0 = off."}),
+                "prefix": ("STRING", {"default": "images/%date/%source_folder", "tooltip": "Subfolder under output/. %source_folder %date %time %index %counter"}),
+                "suffix": ("STRING", {"default": "_generated", "tooltip": "Text for %suffix in filename_template."}),
+                "filename_template": ("STRING", {"default": "%filename%suffix", "tooltip": "File name. %filename %suffix %index %counter %counter<N> %date %time"}),
                 # Parameter order after filename_template is fixed:
                 # embed_text, overwrite_mode, format, quality, and
                 # save_workflow always last. Old workflows migrate their
@@ -1080,15 +1080,15 @@ class ImageSeqSaver:
                 ),
                 "overwrite_mode": (
                     ["unique", "overwrite", "skip"],
-                    {"default": "unique"},
+                    {"default": "unique", "tooltip": "unique: _1/_2 | overwrite: replace | skip: keep | Hold: overwrite"},
                 ),
-                "format": (["original", "png", "jpg", "webp"], {"default": "original"}),
-                "quality": ("INT", {"default": 95, "min": 1, "max": 100, "step": 1}),
-                "save_workflow": ("BOOLEAN", {"default": False}),
+                "format": (["original", "png", "jpg", "webp"], {"default": "original", "tooltip": "original keeps the source format; or convert to png/jpg/webp."}),
+                "quality": ("INT", {"default": 95, "min": 1, "max": 100, "step": 1, "tooltip": "JPG/WebP quality; ignored for PNG/original PNG."}),
+                "save_workflow": ("BOOLEAN", {"default": False, "tooltip": "Embed prompt+workflow in the saved image (PNG full; JPG/WebP backend-dependent)."}),
             },
             "optional": {
                 # Per-node state JSON: source_label, fields, base counts, and total.
-                "state_json": ("STRING", {"default": ""}),
+                "state_json": ("STRING", {"default": "", "tooltip": "Internal saver state; managed by the node."}),
             },
             "hidden": {
                 "prompt": "PROMPT",

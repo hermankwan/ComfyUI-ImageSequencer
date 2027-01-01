@@ -1,8 +1,8 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/loader_logic.js
 // Engine and controller layer for ImageSeqLoader: sequence state and member snapshot sync.
 // @layer engine+controller
-// @version v1.1.2.20261229.3 | @date 2026-12-29 | Permanent prompt clear blocks checkpoint resume
+// @version v1.1.3.20261231.1 | @date 2026-12-31 | Clear residual widget hover text; every widget carries its own tooltip
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -1195,7 +1195,14 @@ export function registerLoaderLogic(nodeType) {
     }
     for (const widget of node.widgets || []) {
       const tip = LOADER_TOOLTIPS[widget?.name];
-      if (!tip) continue;
+      if (!tip) {
+        // Clear any residual hover text a reused host element carried
+        // over from another node (e.g. a Saver default value).
+        if (widget) widget.tooltip = "";
+        if (widget?.options && typeof widget.options === "object") widget.options.tooltip = "";
+        if (widget?.element) widget.element.title = "";
+        continue;
+      }
       widget.tooltip = tip;
       if (widget.options && typeof widget.options === "object") widget.options.tooltip = tip;
       if (widget.element) widget.element.title = tip;

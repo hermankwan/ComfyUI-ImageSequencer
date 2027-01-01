@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/__init__.py
 # Core data models and image processing exports for ComfyUI-ImageSequencer.
 # @layer backend

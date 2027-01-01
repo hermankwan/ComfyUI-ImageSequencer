@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/image_processor.py
 # Image scanning, sorting, validation, loading, and size/crop policy transformations.
 # @layer backend

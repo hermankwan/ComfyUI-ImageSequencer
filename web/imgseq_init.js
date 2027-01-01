@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/imgseq_init.js
 // Frontend extension entry point for ComfyUI-ImageSequencer.
 // @layer entry

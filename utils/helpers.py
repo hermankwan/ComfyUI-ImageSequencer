@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # utils/helpers.py
 # Pure utility helpers for natural sorting, path normalization, extension checks, and clamping.
 # @layer backend

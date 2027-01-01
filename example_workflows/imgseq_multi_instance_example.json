@@ -149,7 +149,7 @@
           "links": null
         }
       ],
-      "title": "Loader A · image sequence + prompt sequence",
+      "title": "Loader A | image sequence + prompt sequence",
       "widgets_values": [
         "sequence",
         "",
@@ -285,7 +285,7 @@
           "links": null
         }
       ],
-      "title": "Loader B · single/batch reference image",
+      "title": "Loader B | single/batch reference image",
       "widgets_values": [
         "image",
         "",
@@ -489,7 +489,7 @@
           ]
         }
       ],
-      "title": "Queuer · mixed slots wrap to the longest",
+      "title": "Queuer | mixed slots wrap to the longest",
       "widgets_values": [
         0,
         0,
@@ -617,7 +617,7 @@
           ]
         }
       ],
-      "title": "Viewer 1 · processed (A) vs original (B)",
+      "title": "Viewer 1 | processed (A) vs original (B)",
       "widgets_values": [
         ""
       ],
@@ -679,7 +679,7 @@
           ]
         }
       ],
-      "title": "Viewer 2 · scaled reference (A) vs full (B)",
+      "title": "Viewer 2 | scaled reference (A) vs full (B)",
       "widgets_values": [
         ""
       ],
@@ -838,7 +838,7 @@
           "links": null
         }
       ],
-      "title": "Saver 1 · WebP, source + prompt name",
+      "title": "Saver 1 | WebP, source + prompt name",
       "widgets_values": [
         "",
         0,
@@ -1021,7 +1021,7 @@
           "links": null
         }
       ],
-      "title": "Saver 2 · reference branch, original format",
+      "title": "Saver 2 | reference branch, original format",
       "widgets_values": [
         "",
         0,

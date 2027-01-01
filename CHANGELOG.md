@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3
+
+- **Every widget carries its own tooltip.** Saver, Queuer, Viewer, and Timer inputs that had no backend tooltip (Saver `directory`/`index`/`counter`/`prefix`/`suffix`/`filename_template`/`overwrite_mode`/`format`/`quality`/`save_workflow`/`state_json`, Queuer parameters and slots, Viewer `directory`, Timer `total_counts`/`passthrough`, among others) now declare one, and the frontend syncs it unconditionally. In Nodes 2.0 a tooltip-less string widget fell back to showing its default value as hover text — for example the Saver `filename_template` default `%filename%suffix` could appear over the Loader `directory` box. Hover text now always matches the widget under the cursor, in both renderers.
+- **Prompt templates.** `prompts/` now ships six ready-made template folders beside the example `prompts.json`, each with 6 entries: character turnaround, outfit variations, background variations, expression sheet, and product angles (one reference image × prompt sequence), plus a pure-txt2img model-compare set. `prompts/README.md` tables each template's use and reference images and walks through the Loader/Queuer wiring (`output_method` `image`, wrap, `%prompt_name` naming); the main README's Prompt sequences section points to it.
+- **Docs.** README points batch-video users to the sister pack [ComfyUI-VideoSequencer](https://github.com/hermankwan/ComfyUI-VideoSequencer); both packs can be installed together.
+
 ## 1.1.2
 
 - **Node panels stretch with the node in Nodes 2.0.** The shared DOM panel row on all five nodes (Loader, Queuer, Viewer, Timer, Saver) is now declared growable with no height cap and fills to the node bottom pad, so dragging a node taller stretches its flexible area — the Loader prompt editor, the Queuer info/warning area, the Viewer stage, the Timer clock, and the Saver Image/Status/History panels — instead of leaving dead space under a content-sized row; dragging shorter keeps each panel's usable floor with internal scrolling. The Queuer lower info wrap now flexes with its container as well. Initial and saved/manual node sizes are unchanged, fixed rows (dropzone/buttons, progress/buttons, filmstrip, tab bar, single-line `Example:`/`embed_text`) stay fixed, and the legacy canvas already sized panels from the node height.

@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/member_source.py
 # Resolve the current member frame's source file from the prompt graph.
 # @layer backend

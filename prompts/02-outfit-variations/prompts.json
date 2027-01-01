@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "outfit_01_business_suit",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to a tailored charcoal business suit with a white shirt and black leather shoes, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic fabric texture and lighting matching the scene, no extra people, no text, no watermark."
+    },
+    {
+      "name": "outfit_02_casual_summer",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to a casual summer look: a plain white t-shirt, light blue jeans and white sneakers, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic fabric texture and lighting matching the scene, no extra people, no text, no watermark."
+    },
+    {
+      "name": "outfit_03_evening_gown",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to an elegant floor-length evening gown in deep emerald satin with a tasteful neckline, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic satin sheen and lighting matching the scene, no extra people, no text, no watermark."
+    },
+    {
+      "name": "outfit_04_winter_coat",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to a warm winter look: a long camel wool coat, a cream knit sweater, dark trousers, a soft scarf and ankle boots, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic wool texture and lighting matching the scene, no extra people, no text, no watermark."
+    },
+    {
+      "name": "outfit_05_sportswear",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to modern sportswear: a fitted black athletic top, matching leggings or training pants and running shoes, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic fabric texture and lighting matching the scene, no extra people, no text, no watermark."
+    },
+    {
+      "name": "outfit_06_traditional_hanfu",
+      "prompt": "Use image 1 as the reference for the person, identity, face, hairstyle, body proportions, pose, hand positions, background and camera angle. Change only the outfit to an elegant traditional Chinese hanfu in soft ivory and pale blue with delicate embroidered details and flowing wide sleeves, fitted naturally to the body. Keep the face, expression, hairstyle and background completely unchanged. Photorealistic, natural anatomy and hands, realistic silk texture and lighting matching the scene, no extra people, no text, no watermark."
+    }
+  ]
+}

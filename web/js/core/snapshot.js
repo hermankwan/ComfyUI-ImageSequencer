@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/snapshot.js
 // Pure snapshot schema v2 logic: normalization, v1 migration, matching, and write coordination.
 // @layer core

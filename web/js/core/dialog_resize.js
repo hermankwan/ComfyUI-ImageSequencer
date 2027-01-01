@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/dialog_resize.js
 // Drag-to-resize for centred expand-editor dialogs, with remembered size.
 // @layer core

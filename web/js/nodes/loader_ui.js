@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/loader_ui.js
 // Pure view layer for ImageSeqLoader: dropzone, browse controls, hints, errors, and server browser drawer.
 // @layer ui

@@ -1,8 +1,8 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/queuer.py
 # Multi-slot sequence and image queue controller node for ImageSequencer.
 # @layer backend
-# @version v1.1.1.20261228.1 | @date 2026-12-28 | Executed return echoes total_counts
+# @version v1.1.3.20261231.1 | @date 2026-12-31 | Every widget carries its own tooltip
 
 from __future__ import annotations
 
@@ -226,12 +226,12 @@ class ImageSeqQueuer:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1}),
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "step": 1, "tooltip": "Current frame index; Queue all advances it, Hold locks it."}),
                 "delay_sec": (
                     "FLOAT",
-                    {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1},
+                    {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1, "tooltip": "Wait between frames, in seconds."},
                 ),
-                "uniform_max_side": ("BOOLEAN", {"default": False}),
+                "uniform_max_side": ("BOOLEAN", {"default": False, "tooltip": "On: size every slot image proportionally to a common long side (target_max_side)."}),
                 "target_max_side": (
                     "INT",
                     {
@@ -239,36 +239,37 @@ class ImageSeqQueuer:
                         "min": 64,
                         "max": 8192,
                         "step": 8,
+                        "tooltip": "Long-side cap when uniform_max_side is on.",
                     },
                 ),
-                "proportional_only": ("BOOLEAN", {"default": True}),
+                "proportional_only": ("BOOLEAN", {"default": True, "tooltip": "On (recommended): keep aspect ratio, align to a multiple of 8. Off: stretch to the exact size."}),
             },
             # display_name labels the socket where the host supports it; the
             # frontend sets the same label for hosts that ignore the option.
             "optional": {
                 "sequence_image_1": (
                     "*",
-                    {"forceInput": True, "display_name": "sequence / image_1"},
+                    {"forceInput": True, "display_name": "sequence / image_1", "tooltip": "Slot 1: Loader SEQUENCE/IMAGE or an IMAGE batch. Shorter slots wrap."},
                 ),
                 "sequence_image_2": (
                     "*",
-                    {"forceInput": True, "display_name": "sequence / image_2"},
+                    {"forceInput": True, "display_name": "sequence / image_2", "tooltip": "Slot 2: Loader SEQUENCE/IMAGE or an IMAGE batch. Shorter slots wrap."},
                 ),
                 "sequence_image_3": (
                     "*",
-                    {"forceInput": True, "display_name": "sequence / image_3"},
+                    {"forceInput": True, "display_name": "sequence / image_3", "tooltip": "Slot 3: Loader SEQUENCE/IMAGE or an IMAGE batch. Shorter slots wrap."},
                 ),
                 "sequence_image_4": (
                     "*",
-                    {"forceInput": True, "display_name": "sequence / image_4"},
+                    {"forceInput": True, "display_name": "sequence / image_4", "tooltip": "Slot 4: Loader SEQUENCE/IMAGE or an IMAGE batch. Shorter slots wrap."},
                 ),
                 "sequence_image_5": (
                     "*",
-                    {"forceInput": True, "display_name": "sequence / image_5"},
+                    {"forceInput": True, "display_name": "sequence / image_5", "tooltip": "Slot 5: Loader SEQUENCE/IMAGE or an IMAGE batch. Shorter slots wrap."},
                 ),
                 "prompts": (
                     "STRING",
-                    {"forceInput": True, "display_name": "prompts"},
+                    {"forceInput": True, "display_name": "prompts", "tooltip": "Prompt sequence: wire Loader PROMPTS here."},
                 ),
                 "total": (
                     "INT",
@@ -278,6 +279,7 @@ class ImageSeqQueuer:
                         "max": 999999,
                         "step": 1,
                         "forceInput": True,
+                        "tooltip": "Optional total cap; empty or 0 follows the longest slot.",
                     },
                 ),
             },

@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/identity.js
 // Pure identity layer: workflow/node UIDs, runtime sessions, fork detection, async context checks.
 // @layer core

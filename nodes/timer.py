@@ -1,8 +1,8 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/timer.py
 # Batch execution timer node with an optional ANY pass-through slot.
 # @layer backend
-# @version v1.1.1.20261228.1 | @date 2026-12-28 | total_images renamed total_counts, legacy kwarg honoured
+# @version v1.1.3.20261231.1 | @date 2026-12-31 | Every widget carries its own tooltip
 
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ class ImageSeqTimer:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "total_counts": ("INT", {"default": 0, "min": 0, "max": 999999}),
+                "total_counts": ("INT", {"default": 0, "min": 0, "max": 999999, "tooltip": "Total items: wire Queuer MAX_TOTAL or Loader TOTAL here."}),
             },
             "optional": {
-                "passthrough": ("*",),
+                "passthrough": ("*", {"tooltip": "Any value passed through unchanged."}),
             },
         }
 

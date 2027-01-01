@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/__init__.py
 # Node class and display name registry for ComfyUI-ImageSequencer nodes.
 # @layer backend

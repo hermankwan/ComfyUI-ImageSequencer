@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/saver_ui.js
 // View layer for ImageSeqSaver with Image, Status, and History tabs plus a path preview.
 // @layer ui

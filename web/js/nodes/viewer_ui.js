@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/viewer_ui.js
 // View and UI layer for ImageSeqViewer (Stage + Filmstrip + A/B Wipe/Toggle + High-Res Zoom/Pan).
 // @layer ui

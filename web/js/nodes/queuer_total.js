@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/queuer_total.js
 // Pure Queuer total readout text shared by the logic layer and its tests.
 // @layer engine

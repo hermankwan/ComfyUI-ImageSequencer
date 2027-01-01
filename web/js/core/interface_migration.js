@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/interface_migration.js
 // Legacy slot migration: removed IMAGE_PATH, directory rename, mixed Queuer slots, Loader output order, Saver order, Timer total rename.
 // @layer core

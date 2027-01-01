@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/viewer_logic.js
 // Engine and controller layer for ImageSeqViewer: playlist, A/B compare, member restore.
 // @layer engine+controller

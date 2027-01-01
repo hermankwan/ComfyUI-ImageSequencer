@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/legacy.js
 // Legacy migration helpers: old properties, browser keys, graph extra, upload scopes.
 // @layer core

@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/snapshot_store.py
 # Pure snapshot schema v2 store logic: name code, normalization, v1 migration, version lock.
 # @layer backend

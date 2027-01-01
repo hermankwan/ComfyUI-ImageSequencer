@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "expression_01_neutral",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person facing the camera with a calm neutral expression, relaxed mouth, eyes looking into the camera. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, expression reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "expression_02_gentle_smile",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person facing the camera with a warm gentle closed-lip smile and softly smiling eyes, looking into the camera. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, expression reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "expression_03_laughing",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person facing the camera laughing joyfully with a natural open smile and crinkled happy eyes. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details and natural teeth, expression reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "expression_04_serious",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person facing the camera with a serious, focused expression, lips closed, steady gaze into the camera. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, expression reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "expression_05_surprised",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person facing the camera with a surprised expression, eyebrows raised, eyes wide, mouth slightly open. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, expression reference sheet style, no text, no watermark."
+    },
+    {
+      "name": "expression_06_thinking",
+      "prompt": "Use image 1 as the exact character reference. A head-and-shoulders portrait of the same person in a thoughtful expression, eyes looking up and to the side, one eyebrow slightly raised, lips pressed in concentration, head tilted slightly. Keep the identical face, hairstyle, hair color, outfit and accessories from image 1. Plain light grey studio background, even soft lighting, photorealistic, very sharp facial details, expression reference sheet style, no text, no watermark."
+    }
+  ]
+}

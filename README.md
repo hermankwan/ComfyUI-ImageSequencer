@@ -1,6 +1,6 @@
 # ComfyUI ImageSequencer
 
-![Version](https://img.shields.io/badge/version-1.1.2-blue)
+![Version](https://img.shields.io/badge/version-1.1.3-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-custom%20node-orange)
 
@@ -15,6 +15,15 @@ time, and save in one graph.
 > save a checkpoint, resume at the next unfinished frame.
 
 ![ImageSequencer txt2img batch workflow](assets/imgseq_single_instance_pure_prompts.png)
+
+## Need batch video instead?
+
+Try [ComfyUI-VideoSequencer](https://github.com/hermankwan/ComfyUI-VideoSequencer),
+the sister pack for batch video generation: first/last-frame
+and reference-video segments stepped by prompt sequences,
+with the same checkpoint resume, preview, timing, and saving.
+Both packs can be installed together (separate `vseq`
+namespace).
 
 ## What it can run
 
@@ -56,11 +65,11 @@ Then press **Queue all** on the Queuer.
 
 | Node | What it does | Guide |
 |---|---|---|
-| **ImageSeq Loader** | Loads image folders/files and a prompt sequence | [EN](docs/imageseq_loader_user_guide_en.md) · [CN](docs/imageseq_loader_user_guide_cn.md) |
-| **ImageSeq Queuer** | Steps five image slots + prompts, wraps, holds checkpoints | [EN](docs/imageseq_queuer_user_guide_en.md) · [CN](docs/imageseq_queuer_user_guide_cn.md) |
-| **ImageSeq Viewer** | Filmstrip review, A/B wipe/toggle, Keep/Rework/Reject flags | [EN](docs/imageseq_viewer_user_guide_en.md) · [CN](docs/imageseq_viewer_user_guide_cn.md) |
-| **ImageSeq Timer** | Compute / total clocks and ETA, `[x / N]` progress | [EN](docs/imageseq_timer_user_guide_en.md) · [CN](docs/imageseq_timer_user_guide_cn.md) |
-| **ImageSeq Saver** | Templated saving, embedded info, history and REPORT | [EN](docs/imageseq_saver_user_guide_en.md) · [CN](docs/imageseq_saver_user_guide_cn.md) |
+| **ImageSeq Loader** | Loads image folders/files and a prompt sequence | [EN](docs/imgseq_loader_user_guide_en.md) \| [CN](docs/imgseq_loader_user_guide_cn.md) |
+| **ImageSeq Queuer** | Steps five image slots + prompts, wraps, holds checkpoints | [EN](docs/imgseq_queuer_user_guide_en.md) \| [CN](docs/imgseq_queuer_user_guide_cn.md) |
+| **ImageSeq Viewer** | Filmstrip review, A/B wipe/toggle, Keep/Rework/Reject flags | [EN](docs/imgseq_viewer_user_guide_en.md) \| [CN](docs/imgseq_viewer_user_guide_cn.md) |
+| **ImageSeq Timer** | Compute / total clocks and ETA, `[x / N]` progress | [EN](docs/imgseq_timer_user_guide_en.md) \| [CN](docs/imgseq_timer_user_guide_cn.md) |
+| **ImageSeq Saver** | Templated saving, embedded info, history and REPORT | [EN](docs/imgseq_saver_user_guide_en.md) \| [CN](docs/imgseq_saver_user_guide_cn.md) |
 
 ## Member vs generic
 
@@ -104,8 +113,12 @@ Then press **Queue all** on the Queuer.
   from paste or `.txt` / `.csv` / `.json`, split/join files,
   reload after external edits.
 - `name` names the saved image (`%prompt_name`).
+- Ready-made templates ship in `prompts/` (character
+  turnaround, outfit and background variations, expression
+  sheet, product angles, txt2img model compare) — see
+  [prompts/README.md](prompts/README.md) for wiring.
 
-Details: [Loader guide](docs/imageseq_loader_user_guide_en.md).
+Details: [Loader guide](docs/imgseq_loader_user_guide_en.md).
 
 ## Example workflows
 
@@ -188,3 +201,9 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## Support
+
+These nodes are free and open source. If they save you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/hermankwan). Thank you!
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-ff5f5f?logo=ko-fi&logoColor=white)](https://ko-fi.com/hermankwan)

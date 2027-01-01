@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "background_01_paris_cafe",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to an elegant Parisian cafe terrace at golden hour, with blurred cafe tables and classic stone architecture behind. Adjust the lighting, shadows and color temperature on the person to match the warm sunlight. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no text, no watermark."
+    },
+    {
+      "name": "background_02_tropical_beach",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to a bright tropical beach with white sand, turquoise sea and a clear blue sky, softly blurred behind the person. Adjust the lighting and shadows on the person to match bright daylight. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no text, no watermark."
+    },
+    {
+      "name": "background_03_modern_office",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to a bright modern office interior with large windows, soft daylight and blurred desks and plants behind. Adjust the lighting on the person to match the indoor daylight. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no text, no watermark."
+    },
+    {
+      "name": "background_04_mountain_sunrise",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to a mountain viewpoint at sunrise, with layered misty peaks and a soft orange sky behind. Adjust the lighting, shadows and color temperature on the person to match the early morning light. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no text, no watermark."
+    },
+    {
+      "name": "background_05_neon_city_night",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to a rainy city street at night with colorful neon signs reflecting on wet pavement, softly blurred behind. Adjust the lighting on the person with subtle neon rim light matching the scene. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no readable text, no watermark."
+    },
+    {
+      "name": "background_06_studio_gradient",
+      "prompt": "Use image 1 as the exact reference for the person, identity, face, hairstyle, outfit, pose, hand positions and camera angle. Change only the background to a clean professional studio backdrop with a smooth dark grey gradient, softly lit from one side. Adjust the lighting on the person to clean studio portrait lighting with a gentle rim light. Photorealistic, natural anatomy and hands, sharp facial details, no extra people, no text, no watermark."
+    }
+  ]
+}

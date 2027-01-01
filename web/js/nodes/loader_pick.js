@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/loader_pick.js
 // Pure Native folder pick outcome decision for ImageSeqLoader; no DOM, no HTTP.
 // @layer engine

@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/path_registry.py
 # Configurable material roots and registered source paths gating browse/list/image/thumb.
 # @layer backend

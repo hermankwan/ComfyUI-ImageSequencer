@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/saver_open.py
 # Gated system-viewer opening for Saver history images.
 # @layer backend

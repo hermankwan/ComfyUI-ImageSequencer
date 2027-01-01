@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # utils/__init__.py
 # Utility helper exports for ComfyUI-ImageSequencer.
 # @layer backend

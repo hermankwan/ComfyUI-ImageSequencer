@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/core/member_params.js
 // Member node parameters in the snapshot: whitelist, collect, silent apply.
 // @layer core

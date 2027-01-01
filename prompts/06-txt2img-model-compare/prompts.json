@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "name": "compare_01_portrait",
+      "prompt": "A photorealistic portrait of a young woman with freckles and curly auburn hair, wearing a green knitted sweater, soft window light from the left, shallow depth of field, detailed skin texture and individual hair strands, 85mm lens look"
+    },
+    {
+      "name": "compare_02_landscape",
+      "prompt": "A calm mountain lake at sunrise, mist over still water, snow-capped peaks reflected perfectly on the surface, golden light touching the summits, landscape photography, ultra detailed"
+    },
+    {
+      "name": "compare_03_interior",
+      "prompt": "A cozy reading corner with a worn leather armchair, warm lamp light, tall bookshelves and a cup of tea on a wooden side table,\nrain running down the window behind, quiet afternoon atmosphere, interior photography"
+    },
+    {
+      "name": "compare_04_product",
+      "prompt": "A luxury wristwatch product photograph on dark slate, dramatic side lighting, water droplets on the glass, visible dial texture and polished metal reflections, macro detail, advertising style"
+    },
+    {
+      "name": "compare_05_animal",
+      "prompt": "A red fox standing in fresh snow at dawn, breath visible in the cold air, frost on its whiskers, soft pink sky behind, wildlife photography, sharp fur detail, shallow depth of field"
+    },
+    {
+      "name": "compare_06_architecture_night",
+      "prompt": "A rainy cyberpunk street at night, neon signs reflecting on wet pavement, a lone figure with a transparent umbrella walking away, steam rising from a vent, cinematic lighting, detailed reflections"
+    }
+  ]
+}

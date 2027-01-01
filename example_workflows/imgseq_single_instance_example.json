@@ -147,7 +147,7 @@
           "links": null
         }
       ],
-      "title": "1 · Prompt sequence (choose the prompts folder)",
+      "title": "1 | Prompt sequence (choose the prompts folder)",
       "widgets_values": [
         "sequence",
         "",
@@ -344,7 +344,7 @@
           ]
         }
       ],
-      "title": "2 · Queue all / Hold / checkpoint 💾 🚩",
+      "title": "2 | Queue all / Hold / checkpoint 💾 🚩",
       "widgets_values": [
         0,
         0,
@@ -472,7 +472,7 @@
           ]
         }
       ],
-      "title": "3 · Review: filmstrip, flags, A/B wipe",
+      "title": "3 | Review: filmstrip, flags, A/B wipe",
       "widgets_values": [
         ""
       ],
@@ -631,7 +631,7 @@
           "links": null
         }
       ],
-      "title": "4 · Save by prompt name + embed prompt",
+      "title": "4 | Save by prompt name + embed prompt",
       "widgets_values": [
         "",
         0,
@@ -936,7 +936,7 @@
                 ]
               }
             ],
-            "title": "Native sample scene · sky (replace with your model chain)",
+            "title": "Native sample scene | sky (replace with your model chain)",
             "widgets_values": [
               1024,
               640,
@@ -1017,7 +1017,7 @@
                 ]
               }
             ],
-            "title": "Native sample scene · meadow",
+            "title": "Native sample scene | meadow",
             "widgets_values": [
               1024,
               190,
@@ -1098,7 +1098,7 @@
                 ]
               }
             ],
-            "title": "Native sample scene · sun",
+            "title": "Native sample scene | sun",
             "widgets_values": [
               150,
               150,
@@ -1189,7 +1189,7 @@
                 ]
               }
             ],
-            "title": "Native sample scene · compose meadow",
+            "title": "Native sample scene | compose meadow",
             "widgets_values": [
               0,
               450,
@@ -1278,7 +1278,7 @@
                 ]
               }
             ],
-            "title": "Native sample scene · compose sun",
+            "title": "Native sample scene | compose sun",
             "widgets_values": [
               760,
               70,

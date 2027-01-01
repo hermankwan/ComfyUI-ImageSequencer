@@ -1,4 +1,4 @@
-// © 2026 Herman Kwan | Released under the MIT License
+// © 2027 Herman Kwan | Released under the MIT License
 // web/js/nodes/timer_ui.js
 // View layer for ImageSeqTimer with member and generic clock hints.
 // @layer ui

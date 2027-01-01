@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # modules/atomic_file.py
 # Atomic file replacement with Windows sharing-violation retry and fallback.
 # @layer backend

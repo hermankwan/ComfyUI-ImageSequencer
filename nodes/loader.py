@@ -1,4 +1,4 @@
-# © 2026 Herman Kwan | Released under the MIT License
+# © 2027 Herman Kwan | Released under the MIT License
 # nodes/loader.py
 # Directory/sequence scanner, server browser helper, and batch image/sequence provider node for ImageSequencer.
 # @layer backend
