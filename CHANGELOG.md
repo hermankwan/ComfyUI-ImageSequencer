@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Queuer warning sits at the panel bottom.** The warning/hint box in the Queuer lower panel is now anchored to the bottom edge (`margin-top: auto`), with the slot/index summary staying at the top — matching the Loader layout. Stretching the node taller keeps the warning at the bottom instead of floating mid-panel.
+- **Lost-frame warning covers backend disconnects.** When the in-flight frame is found neither in the queue nor in history after a workflow switch or a backend disconnect/restart, the Queuer stops and now says so accurately: `The in-flight prompt was lost (workflow switch or backend disconnect); run stopped. Queue All to continue.`
+
 ## 1.1.3
 
 - **Every widget carries its own tooltip.** Saver, Queuer, Viewer, and Timer inputs that had no backend tooltip (Saver `directory`/`index`/`counter`/`prefix`/`suffix`/`filename_template`/`overwrite_mode`/`format`/`quality`/`save_workflow`/`state_json`, Queuer parameters and slots, Viewer `directory`, Timer `total_counts`/`passthrough`, among others) now declare one, and the frontend syncs it unconditionally. In Nodes 2.0 a tooltip-less string widget fell back to showing its default value as hover text — for example the Saver `filename_template` default `%filename%suffix` could appear over the Loader `directory` box. Hover text now always matches the widget under the cursor, in both renderers.

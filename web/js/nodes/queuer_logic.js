@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_logic.js
 // Engine and controller layer for ImageSeqQueuer: member dispatch and prompt-claimed driving.
 // @layer engine+controller
-// @version v1.1.2.20261229.3 | @date 2026-12-29 | Prompt-only pending mirrors image pending
+// @version v1.1.4.20270102.1 | @date 2027-01-02 | Lost-prompt warning covers backend disconnect
 
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
@@ -2993,7 +2993,7 @@ export function registerQueuerLogic(nodeType) {
         return;
       }
       node._iseqMismatchMessage =
-        "The in-flight prompt was lost across the workflow switch; run stopped. Queue All to continue.";
+        "The in-flight prompt was lost (workflow switch or backend disconnect); run stopped. Queue All to continue.";
         node._iseqCheckpointHint = "";
       interruptRun("prompt_lost_after_switch");
       pushView();

@@ -2,7 +2,7 @@
 // web/js/nodes/queuer_ui.js
 // Pure view layer for ImageSeqQueuer: progress, checkpoint controls, and status readout.
 // @layer view
-// @version v1.1.2.20261229.1 | @date 2026-12-29 | Lower info area stretches with node height
+// @version v1.1.4.20270102.1 | @date 2027-01-02 | Warning box anchored to lower container bottom
 
 import { MODE } from "../core/hub.js";
 import {
@@ -206,6 +206,7 @@ function ensureQueuerStyles() {
     }
     .iseq-q-warning-box {
       display: none;
+      margin-top: auto;
       align-items: flex-start;
       gap: 6px;
       width: 100%;
